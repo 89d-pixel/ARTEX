@@ -70,7 +70,25 @@ export function ThemeBootScript() {
           return value;
         }
 
-        var rawMode = readPreference("theme_mode", DEFAULTS.theme_mode);
+        function readQueryTheme() {
+          try {
+            var sp = new URLSearchParams(window.location.search);
+            var q = sp.get("theme");
+            if (q === "dark" || q === "light" || q === "system") {
+              document.cookie = "theme_mode=" + encodeURIComponent(q) + "; path=/; max-age=31536000; SameSite=Lax";
+              try { window.localStorage.setItem("theme_mode", q); } catch (e) {}
+              sp.delete("theme");
+              var clean = window.location.pathname + (sp.toString() ? "?" + sp.toString() : "") + window.location.hash;
+              if (window.history && window.history.replaceState) {
+                window.history.replaceState(null, "", clean);
+              }
+              return q;
+            }
+          } catch (e) {}
+          return null;
+        }
+
+        var rawMode = readQueryTheme() || readPreference("theme_mode", DEFAULTS.theme_mode);
         var rawPreset = readPreference("theme_preset", DEFAULTS.theme_preset);
         var rawFont = readPreference("font", DEFAULTS.font);
         var rawContentLayout = readPreference("content_layout", DEFAULTS.content_layout);

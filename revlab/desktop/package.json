@@ -1,0 +1,17 @@
+{
+  "name": "artex-revlab-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "ARTEX RevLab cross-platform native desktop shell (Tauri v2) with embedded revlab-hostd sidecar",
+  "scripts": {
+    "sync:ui": "node -e \"const fs=require('fs');fs.mkdirSync('dist',{recursive:true});fs.copyFileSync('index.html','dist/index.html');\"",
+    "tauri": "tauri",
+    "dev": "npm run sync:ui && tauri dev",
+    "build": "npm run sync:ui && tauri build",
+    "build:mac": "npm run sync:ui && tauri build --target aarch64-apple-darwin --bundles app,dmg",
+    "build:win": "npm run sync:ui && tauri build --target x86_64-pc-windows-msvc --bundles msi,nsis"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.2.0"
+  }
+}

@@ -17,10 +17,10 @@ func load(t *testing.T) *Pack {
 func TestLoadSources(t *testing.T) {
 	p := load(t)
 	names := p.SourceNames()
-	if len(names) != 3 {
-		t.Fatalf("sources = %v, want attack, cwe, wstg", names)
+	if len(names) != 5 {
+		t.Fatalf("sources = %v, want attack, cwe, mastg, masvs, wstg", names)
 	}
-	want := map[string]int{"attack": 600, "wstg": 100, "cwe": 900}
+	want := map[string]int{"attack": 600, "wstg": 100, "cwe": 900, "mastg": 40, "masvs": 40}
 	for _, name := range names {
 		info, ok := p.SourceInfo(name)
 		if !ok {

@@ -17,7 +17,7 @@ import (
 // custom tools, MCP. All are host tools, seeded into the tools table, bound to auto by default, and injected via hostTools. They reuse the existing db/filesystem logic.
 
 func (s *Server) platformTools() []actool.CoreTool {
-	return []actool.CoreTool{
+	return append([]actool.CoreTool{
 		s.toolMCPStatus(),
 		s.toolAskOperator(),
 		s.toolCreateSkill(),
@@ -27,7 +27,7 @@ func (s *Server) platformTools() []actool.CoreTool {
 		s.toolCreateMCP(),
 		s.toolUpdateMCP(),
 		s.toolDeleteAssetsByHost(),
-	}
+	}, s.revlabAgentTools()...)
 }
 
 // platformToolKeys are the tool keys the Auto agent gets bound by default.
@@ -36,6 +36,8 @@ var platformToolKeys = []string{
 	"create_custom_tool", "update_custom_tool",
 	"create_mcp", "update_mcp",
 	"delete_assets_by_host",
+	"revlab_callgraph_analyze_static", "revlab_callgraph_upsert", "revlab_callgraph_paths",
+	"revlab_research_append", "revlab_symbols_query",
 }
 
 // ---- assets ----

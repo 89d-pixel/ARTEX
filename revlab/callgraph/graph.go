@@ -1,0 +1,2464 @@
+// Package callgraph models cross-layer static and dynamic call graphs for
+// reverse-engineered targets (Java/Kotlin <-> JNI <-> native, Obj-C/Swift <->
+// native, Dart/Flutter, C#/IL2CPP, JS, and PE native).
+//
+// It supports deduplicating multi-analyzer static graphs (JADX, IDA, Ghidra,
+// Blutter), replaying runtime hits (Frida Stalker, LLDB, x64dbg) with automatic
+// dynamic edge synthesis, shortest-path queries from entrypoints to sinks,
+// package-level clustering for large @antv/g6 views, and local neighborhood
+// extraction for @xyflow/react views.
+package callgraph
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+)
+
+// MethodLang identifies the source or binary layer of a call graph node.
+type MethodLang string
+
+const (
+	LangJava     MethodLang = "java"
+	LangKotlin   MethodLang = "kotlin"
+	LangNative   MethodLang = "native"
+	LangObjC     MethodLang = "objc"
+	LangSwift    MethodLang = "swift"
+	LangDart     MethodLang = "dart"
+	LangCSharp   MethodLang = "csharp"
+	LangJS       MethodLang = "js"
+	LangPENative MethodLang = "pe_native"
+)
+
+// EdgeKind classifies how a call relationship was established.
+type EdgeKind string
+
+const (
+	EdgeStatic         EdgeKind = "static"
+	EdgeJNI            EdgeKind = "jni"
+	EdgeReflect        EdgeKind = "reflect"
+	EdgeDynamic        EdgeKind = "dynamic"
+	EdgeVMHandler      EdgeKind = "vm_handler"
+	EdgeDeobfRecovered EdgeKind = "deobf_recovered"
+
+	// Behavior-oriented kinds used by the static skeleton extractor and by
+	// analysts annotating cross-process / kernel / data-flow relationships.
+	EdgeIPC      EdgeKind = "ipc"
+	EdgeHook     EdgeKind = "hook"
+	EdgeMemRW    EdgeKind = "mem_rw"
+	EdgeSyscall  EdgeKind = "syscall"
+	EdgeNetwork  EdgeKind = "network"
+	EdgeDataFlow EdgeKind = "data_flow"
+)
+
+// Valid reports whether k is one of the known edge kinds.
+func (k EdgeKind) Valid() bool {
+	switch k {
+	case EdgeStatic, EdgeJNI, EdgeReflect, EdgeDynamic, EdgeVMHandler, EdgeDeobfRecovered,
+		EdgeIPC, EdgeHook, EdgeMemRW, EdgeSyscall, EdgeNetwork, EdgeDataFlow:
+		return true
+	}
+	return false
+}
+
+// Node is one function, method, handler, or package cluster in a call graph.
+type Node struct {
+	ID       string         `json:"id"`
+	Name     string         `json:"name"`
+	Lang     MethodLang     `json:"lang"`
+	Pkg      string         `json:"pkg,omitempty"`
+	Addr     string         `json:"addr,omitempty"`
+	FilePath string         `json:"file_path,omitempty"`
+	HitCount int64          `json:"hit_count"`
+	Meta     map[string]any `json:"meta,omitempty"`
+}
+
+func cloneNode(n Node) Node {
+	out := n
+	if n.Meta != nil {
+		out.Meta = make(map[string]any, len(n.Meta))
+		maps.Copy(out.Meta, n.Meta)
+	}
+	return out
+}
+
+// Edge is one directed caller -> callee relationship.
+type Edge struct {
+	SrcID      string     `json:"src_id"`
+	DstID      string     `json:"dst_id"`
+	Kind       EdgeKind   `json:"kind"`
+	HitCount   int64      `json:"hit_count"`
+	FirstHitAt *time.Time `json:"first_hit_at,omitempty"`
+	SampleArgs string     `json:"sample_args,omitempty"`
+}
+
+func cloneEdge(e Edge) Edge {
+	out := e
+	if e.FirstHitAt != nil {
+		ts := e.FirstHitAt.UTC()
+		out.FirstHitAt = &ts
+	}
+	return out
+}
+
+// EdgeKey uniquely identifies an edge in a graph.
+type EdgeKey struct {
+	SrcID string
+	DstID string
+	Kind  EdgeKind
+}
+
+// DynamicHit is one runtime execution observation from Frida Stalker, LLDB,
+// x64dbg, or an emulator trace.
+type DynamicHit struct {
+	SrcID      string     `json:"src_id,omitempty"`
+	DstID      string     `json:"dst_id"`
+	Kind       EdgeKind   `json:"kind,omitempty"`
+	Count      int64      `json:"count,omitempty"`
+	Timestamp  time.Time  `json:"timestamp,omitempty"`
+	SampleArgs string     `json:"sample_args,omitempty"`
+	SrcName    string     `json:"src_name,omitempty"`
+	SrcLang    MethodLang `json:"src_lang,omitempty"`
+	SrcPkg     string     `json:"src_pkg,omitempty"`
+	DstName    string     `json:"dst_name,omitempty"`
+	DstLang    MethodLang `json:"dst_lang,omitempty"`
+	DstPkg     string     `json:"dst_pkg,omitempty"`
+}
+
+// ApplySummary summarizes the mutations made by ApplyDynamicHits.
+type ApplySummary struct {
+	NodesTouched int `json:"nodes_touched"`
+	EdgesUpdated int `json:"edges_updated"`
+	EdgesAdded   int `json:"edges_added"`
+}
+
+// Graph is a thread-safe hybrid static + dynamic call graph for one target.
+type Graph struct {
+	mu       sync.RWMutex
+	targetID string
+	nodes    map[string]*Node
+	edges    map[EdgeKey]*Edge
+	out      map[string]map[EdgeKey]struct{}
+	in       map[string]map[EdgeKey]struct{}
+}
+
+// New creates an empty call graph scoped to targetID.
+func New(targetID string) *Graph {
+	return &Graph{
+		targetID: targetID,
+		nodes:    make(map[string]*Node),
+		edges:    make(map[EdgeKey]*Edge),
+		out:      make(map[string]map[EdgeKey]struct{}),
+		in:       make(map[string]map[EdgeKey]struct{}),
+	}
+}
+
+// TargetID returns the owning target identifier.
+func (g *Graph) TargetID() string {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.targetID
+}
+
+// NodeCount returns the number of nodes in the graph.
+func (g *Graph) NodeCount() int {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return len(g.nodes)
+}
+
+// EdgeCount returns the number of directed edges in the graph.
+func (g *Graph) EdgeCount() int {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return len(g.edges)
+}
+
+// Node returns a copy of the node with id, if present.
+func (g *Graph) Node(id string) (Node, bool) {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	n, ok := g.nodes[id]
+	if !ok {
+		return Node{}, false
+	}
+	return cloneNode(*n), true
+}
+
+// Edge returns a copy of the edge matching (srcID, dstID, kind), if present.
+func (g *Graph) Edge(srcID, dstID string, kind EdgeKind) (Edge, bool) {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	e, ok := g.edges[EdgeKey{SrcID: srcID, DstID: dstID, Kind: kind}]
+	if !ok {
+		return Edge{}, false
+	}
+	return cloneEdge(*e), true
+}
+
+// Nodes returns all nodes sorted deterministically by ID.
+func (g *Graph) Nodes() []Node {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	res := make([]Node, 0, len(g.nodes))
+	for _, n := range g.nodes {
+		res = append(res, cloneNode(*n))
+	}
+	sort.Slice(res, func(i, j int) bool {
+		return res[i].ID < res[j].ID
+	})
+	return res
+}
+
+// Edges returns all edges sorted deterministically by (SrcID, DstID, Kind).
+func (g *Graph) Edges() []Edge {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	res := make([]Edge, 0, len(g.edges))
+	for _, e := range g.edges {
+		res = append(res, cloneEdge(*e))
+	}
+	sort.Slice(res, func(i, j int) bool {
+		if res[i].SrcID != res[j].SrcID {
+			return res[i].SrcID < res[j].SrcID
+		}
+		if res[i].DstID != res[j].DstID {
+			return res[i].DstID < res[j].DstID
+		}
+		return res[i].Kind < res[j].Kind
+	})
+	return res
+}
+
+// Snapshot is the JSON-serializable representation of a Graph.
+type Snapshot struct {
+	TargetID  string `json:"target_id,omitempty"`
+	Clustered bool   `json:"clustered,omitempty"`
+	Nodes     []Node `json:"nodes"`
+	Edges     []Edge `json:"edges"`
+}
+
+// Snapshot returns a deterministic, JSON-ready snapshot of the graph.
+func (g *Graph) Snapshot() Snapshot {
+	return Snapshot{
+		TargetID: g.TargetID(),
+		Nodes:    g.Nodes(),
+		Edges:    g.Edges(),
+	}
+}
+
+// MarshalJSON serializes the graph as a deterministic Snapshot object.
+func (g *Graph) MarshalJSON() ([]byte, error) {
+	return json.Marshal(g.Snapshot())
+}
+
+// MergeStatic deduplicates and merges static nodes and edges from multiple
+// analyzers (JADX, IDA, Ghidra, Blutter, etc.) into the graph without losing
+// previously recorded dynamic hit counts.
+func (g *Graph) MergeStatic(nodes []Node, edges []Edge) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	for _, n := range nodes {
+		if n.ID == "" {
+			continue
+		}
+		g.upsertNodeLocked(n)
+	}
+	for _, e := range edges {
+		if e.SrcID == "" || e.DstID == "" {
+			continue
+		}
+		if e.Kind == "" {
+			e.Kind = EdgeStatic
+		}
+		if _, ok := g.nodes[e.SrcID]; !ok {
+			g.upsertNodeLocked(Node{ID: e.SrcID, Name: e.SrcID})
+		}
+		if _, ok := g.nodes[e.DstID]; !ok {
+			g.upsertNodeLocked(Node{ID: e.DstID, Name: e.DstID})
+		}
+		g.upsertEdgeLocked(e)
+	}
+}
+
+func (g *Graph) upsertNodeLocked(in Node) {
+	existing, ok := g.nodes[in.ID]
+	if !ok {
+		cp := cloneNode(in)
+		if cp.Name == "" {
+			cp.Name = cp.ID
+		}
+		g.nodes[cp.ID] = &cp
+		return
+	}
+	if in.Name != "" && (existing.Name == "" || existing.Name == existing.ID) {
+		existing.Name = in.Name
+	}
+	if in.Lang != "" && existing.Lang == "" {
+		existing.Lang = in.Lang
+	}
+	if in.Pkg != "" && existing.Pkg == "" {
+		existing.Pkg = in.Pkg
+	}
+	if in.Addr != "" && existing.Addr == "" {
+		existing.Addr = in.Addr
+	}
+	if in.FilePath != "" && existing.FilePath == "" {
+		existing.FilePath = in.FilePath
+	}
+	if in.HitCount > existing.HitCount {
+		existing.HitCount = in.HitCount
+	}
+	if len(in.Meta) > 0 {
+		if existing.Meta == nil {
+			existing.Meta = make(map[string]any, len(in.Meta))
+		}
+		for k, v := range in.Meta {
+			if _, exists := existing.Meta[k]; !exists {
+				existing.Meta[k] = v
+			}
+		}
+	}
+}
+
+func (g *Graph) upsertEdgeLocked(in Edge) {
+	key := EdgeKey{SrcID: in.SrcID, DstID: in.DstID, Kind: in.Kind}
+	existing, ok := g.edges[key]
+	if !ok {
+		cp := cloneEdge(in)
+		g.edges[key] = &cp
+		g.indexEdgeLocked(key)
+		return
+	}
+	if in.HitCount > existing.HitCount {
+		existing.HitCount = in.HitCount
+	}
+	if in.FirstHitAt != nil {
+		ts := in.FirstHitAt.UTC()
+		if existing.FirstHitAt == nil || ts.Before(*existing.FirstHitAt) {
+			existing.FirstHitAt = &ts
+		}
+	}
+	if in.SampleArgs != "" && existing.SampleArgs == "" {
+		existing.SampleArgs = in.SampleArgs
+	}
+}
+
+func (g *Graph) indexEdgeLocked(key EdgeKey) {
+	if g.out[key.SrcID] == nil {
+		g.out[key.SrcID] = make(map[EdgeKey]struct{})
+	}
+	g.out[key.SrcID][key] = struct{}{}
+	if g.in[key.DstID] == nil {
+		g.in[key.DstID] = make(map[EdgeKey]struct{})
+	}
+	g.in[key.DstID][key] = struct{}{}
+}
+
+// ApplyDynamicHits replays runtime execution hits onto matching static nodes
+// and edges. When a hit observes a caller -> callee pair that has no static
+// edge (for example reflection, dynamic JNI registration, or a VM handler
+// dispatch), it synthesizes a new EdgeDynamic edge and records its hit count.
+func (g *Graph) ApplyDynamicHits(hits []DynamicHit) ApplySummary {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	var summary ApplySummary
+	touchedNodes := make(map[string]struct{})
+
+	for _, hit := range hits {
+		if hit.SrcID == "" && hit.DstID == "" {
+			continue
+		}
+		count := clampHitCount(hit.Count)
+		ts := hit.Timestamp.UTC()
+		if hit.Timestamp.IsZero() {
+			ts = time.Now().UTC()
+		}
+
+		if hit.SrcID != "" {
+			src := g.ensureHitNodeLocked(hit.SrcID, hit.SrcName, hit.SrcLang, hit.SrcPkg)
+			src.HitCount = addHitCount(src.HitCount, count)
+			touchedNodes[hit.SrcID] = struct{}{}
+		}
+		if hit.DstID != "" {
+			dst := g.ensureHitNodeLocked(hit.DstID, hit.DstName, hit.DstLang, hit.DstPkg)
+			if hit.DstID != hit.SrcID {
+				dst.HitCount = addHitCount(dst.HitCount, count)
+			}
+			touchedNodes[hit.DstID] = struct{}{}
+		}
+
+		if hit.SrcID != "" && hit.DstID != "" {
+			targetEdge := g.findEdgeForHitLocked(hit.SrcID, hit.DstID, hit.Kind)
+			if targetEdge != nil {
+				targetEdge.HitCount = addHitCount(targetEdge.HitCount, count)
+				if targetEdge.FirstHitAt == nil || ts.Before(*targetEdge.FirstHitAt) {
+					tCopy := ts
+					targetEdge.FirstHitAt = &tCopy
+				}
+				if hit.SampleArgs != "" {
+					targetEdge.SampleArgs = hit.SampleArgs
+				}
+				summary.EdgesUpdated++
+			} else {
+				kind := hit.Kind
+				if kind == "" {
+					kind = EdgeDynamic
+				}
+				tCopy := ts
+				newEdge := Edge{
+					SrcID:      hit.SrcID,
+					DstID:      hit.DstID,
+					Kind:       kind,
+					HitCount:   count,
+					FirstHitAt: &tCopy,
+					SampleArgs: hit.SampleArgs,
+				}
+				key := EdgeKey{SrcID: newEdge.SrcID, DstID: newEdge.DstID, Kind: newEdge.Kind}
+				g.edges[key] = &newEdge
+				g.indexEdgeLocked(key)
+				summary.EdgesAdded++
+			}
+		}
+	}
+
+	summary.NodesTouched = len(touchedNodes)
+	return summary
+}
+
+func (g *Graph) ensureHitNodeLocked(id, name string, lang MethodLang, pkg string) *Node {
+	if existing, ok := g.nodes[id]; ok {
+		if name != "" && (existing.Name == "" || existing.Name == existing.ID) {
+			existing.Name = name
+		}
+		if lang != "" && existing.Lang == "" {
+			existing.Lang = lang
+		}
+		if pkg != "" && existing.Pkg == "" {
+			existing.Pkg = pkg
+		}
+		return existing
+	}
+	if name == "" {
+		name = id
+	}
+	n := &Node{
+		ID:   id,
+		Name: name,
+		Lang: lang,
+		Pkg:  pkg,
+	}
+	g.nodes[id] = n
+	return n
+}
+
+func (g *Graph) findEdgeForHitLocked(srcID, dstID string, preferredKind EdgeKind) *Edge {
+	if preferredKind != "" {
+		if e, ok := g.edges[EdgeKey{SrcID: srcID, DstID: dstID, Kind: preferredKind}]; ok {
+			return e
+		}
+	}
+	// Look for any existing edge connecting srcID -> dstID with deterministic priority.
+	outKeys := g.out[srcID]
+	if len(outKeys) == 0 {
+		return nil
+	}
+	var matching []EdgeKey
+	for k := range outKeys {
+		if k.DstID == dstID {
+			matching = append(matching, k)
+		}
+	}
+	if len(matching) == 0 {
+		return nil
+	}
+	sort.Slice(matching, func(i, j int) bool {
+		return edgeKindPriority(matching[i].Kind) < edgeKindPriority(matching[j].Kind)
+	})
+	return g.edges[matching[0]]
+}
+
+func edgeKindPriority(k EdgeKind) int {
+	switch k {
+	case EdgeJNI:
+		return 0
+	case EdgeStatic:
+		return 1
+	case EdgeReflect:
+		return 2
+	case EdgeVMHandler:
+		return 3
+	case EdgeDeobfRecovered:
+		return 4
+	case EdgeDynamic:
+		return 5
+	case EdgeIPC:
+		return 6
+	case EdgeHook:
+		return 7
+	case EdgeMemRW:
+		return 8
+	case EdgeSyscall:
+		return 9
+	case EdgeNetwork:
+		return 10
+	case EdgeDataFlow:
+		return 11
+	default:
+		return 12
+	}
+}
+
+// ShortestPath finds a shortest directed call chain from srcID to dstID via
+// deterministic BFS. It returns the ordered node IDs, the traversed edges, and
+// whether a path was found.
+func (g *Graph) ShortestPath(srcID, dstID string) ([]string, []Edge, bool) {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+
+	if _, ok := g.nodes[srcID]; !ok {
+		return nil, nil, false
+	}
+	if _, ok := g.nodes[dstID]; !ok {
+		return nil, nil, false
+	}
+	if srcID == dstID {
+		return []string{srcID}, nil, true
+	}
+
+	visited := map[string]bool{srcID: true}
+	parent := make(map[string]bfsStep)
+	queue := []string{srcID}
+
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+
+		outKeys := g.sortedOutKeysLocked(cur)
+		for _, k := range outKeys {
+			next := k.DstID
+			if visited[next] {
+				continue
+			}
+			visited[next] = true
+			parent[next] = bfsStep{prev: cur, edge: cloneEdge(*g.edges[k])}
+			if next == dstID {
+				return reconstructPath(srcID, dstID, parent)
+			}
+			queue = append(queue, next)
+		}
+	}
+	return nil, nil, false
+}
+
+func (g *Graph) sortedOutKeysLocked(nodeID string) []EdgeKey {
+	outSet := g.out[nodeID]
+	keys := make([]EdgeKey, 0, len(outSet))
+	for k := range outSet {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].DstID != keys[j].DstID {
+			return keys[i].DstID < keys[j].DstID
+		}
+		return edgeKindPriority(keys[i].Kind) < edgeKindPriority(keys[j].Kind)
+	})
+	return keys
+}
+
+// bfsStep records how BFS reached a node so the path can be rebuilt backwards.
+// Package-level (not function-local) so reconstructPath can share the type.
+type bfsStep struct {
+	prev string
+	edge Edge
+}
+
+func reconstructPath(srcID, dstID string, parent map[string]bfsStep) ([]string, []Edge, bool) {
+	var revNodes []string
+	var revEdges []Edge
+	cur := dstID
+	for cur != srcID {
+		st, ok := parent[cur]
+		if !ok {
+			return nil, nil, false
+		}
+		revNodes = append(revNodes, cur)
+		revEdges = append(revEdges, st.edge)
+		cur = st.prev
+	}
+	revNodes = append(revNodes, srcID)
+
+	nodes := make([]string, len(revNodes))
+	for i := range revNodes {
+		nodes[i] = revNodes[len(revNodes)-1-i]
+	}
+	edges := make([]Edge, len(revEdges))
+	for i := range revEdges {
+		edges[i] = revEdges[len(revEdges)-1-i]
+	}
+	return nodes, edges, true
+}
+
+// ClusteredGraph is a collapsed graph view produced by ClusterByPackage for
+// rendering large call graphs in @antv/g6.
+type ClusteredGraph struct {
+	TargetID      string `json:"target_id,omitempty"`
+	Clustered     bool   `json:"clustered"`
+	OriginalNodes int    `json:"original_nodes"`
+	OriginalEdges int    `json:"original_edges"`
+	MaxNodes      int    `json:"max_nodes"`
+	Nodes         []Node `json:"nodes"`
+	Edges         []Edge `json:"edges"`
+}
+
+// ClusterByPackage aggregates nodes by package when the graph exceeds maxNodes,
+// producing a collapsed overview suitable for @antv/g6. If the distinct package
+// count still exceeds maxNodes, package prefixes are progressively coarsened
+// (e.g. com.example.a.b -> com.example.a) until within budget or irreducible.
+func (g *Graph) ClusterByPackage(maxNodes int) ClusteredGraph {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+
+	origNodes := len(g.nodes)
+	origEdges := len(g.edges)
+	if maxNodes <= 0 || origNodes <= maxNodes {
+		nodes := make([]Node, 0, origNodes)
+		for _, n := range g.nodes {
+			nodes = append(nodes, cloneNode(*n))
+		}
+		sort.Slice(nodes, func(i, j int) bool { return nodes[i].ID < nodes[j].ID })
+		edges := make([]Edge, 0, origEdges)
+		for _, e := range g.edges {
+			edges = append(edges, cloneEdge(*e))
+		}
+		sort.Slice(edges, func(i, j int) bool {
+			if edges[i].SrcID != edges[j].SrcID {
+				return edges[i].SrcID < edges[j].SrcID
+			}
+			if edges[i].DstID != edges[j].DstID {
+				return edges[i].DstID < edges[j].DstID
+			}
+			return edges[i].Kind < edges[j].Kind
+		})
+		return ClusteredGraph{
+			TargetID:      g.targetID,
+			Clustered:     false,
+			OriginalNodes: origNodes,
+			OriginalEdges: origEdges,
+			MaxNodes:      maxNodes,
+			Nodes:         nodes,
+			Edges:         edges,
+		}
+	}
+
+	// Map each node to its package label and iteratively coarsen depth if needed.
+	nodePkg := make(map[string]string, origNodes)
+	maxDepth := 0
+	for id, n := range g.nodes {
+		pkg := effectivePackage(n)
+		nodePkg[id] = pkg
+		if d := packageDepth(pkg); d > maxDepth {
+			maxDepth = d
+		}
+	}
+
+	distinct := countDistinctValues(nodePkg)
+	for depth := maxDepth - 1; distinct > maxNodes && depth >= 1; depth-- {
+		for id, pkg := range nodePkg {
+			nodePkg[id] = truncatePackage(pkg, depth)
+		}
+		distinct = countDistinctValues(nodePkg)
+	}
+
+	type clusterAcc struct {
+		pkg           string
+		memberCount   int
+		hitCount      int64
+		internalEdges int
+		langCounts    map[MethodLang]int
+	}
+	clusters := make(map[string]*clusterAcc, distinct)
+	for id, n := range g.nodes {
+		pkg := nodePkg[id]
+		acc, ok := clusters[pkg]
+		if !ok {
+			acc = &clusterAcc{
+				pkg:        pkg,
+				langCounts: make(map[MethodLang]int),
+			}
+			clusters[pkg] = acc
+		}
+		acc.memberCount++
+		acc.hitCount += n.HitCount
+		if n.Lang != "" {
+			acc.langCounts[n.Lang]++
+		}
+	}
+
+	edgeMap := make(map[EdgeKey]*Edge)
+	for _, e := range g.edges {
+		srcPkg := nodePkg[e.SrcID]
+		dstPkg := nodePkg[e.DstID]
+		if srcPkg == dstPkg {
+			if acc := clusters[srcPkg]; acc != nil {
+				acc.internalEdges++
+			}
+			continue
+		}
+		key := EdgeKey{
+			SrcID: "pkg:" + srcPkg,
+			DstID: "pkg:" + dstPkg,
+			Kind:  e.Kind,
+		}
+		agg, ok := edgeMap[key]
+		if !ok {
+			cp := Edge{
+				SrcID:      key.SrcID,
+				DstID:      key.DstID,
+				Kind:       key.Kind,
+				HitCount:   e.HitCount,
+				SampleArgs: e.SampleArgs,
+			}
+			if e.FirstHitAt != nil {
+				ts := e.FirstHitAt.UTC()
+				cp.FirstHitAt = &ts
+			}
+			edgeMap[key] = &cp
+			continue
+		}
+		agg.HitCount += e.HitCount
+		if e.FirstHitAt != nil {
+			ts := e.FirstHitAt.UTC()
+			if agg.FirstHitAt == nil || ts.Before(*agg.FirstHitAt) {
+				agg.FirstHitAt = &ts
+			}
+		}
+		if agg.SampleArgs == "" && e.SampleArgs != "" {
+			agg.SampleArgs = e.SampleArgs
+		}
+	}
+
+	outNodes := make([]Node, 0, len(clusters))
+	for pkg, acc := range clusters {
+		outNodes = append(outNodes, Node{
+			ID:       "pkg:" + pkg,
+			Name:     pkg,
+			Lang:     dominantLang(acc.langCounts),
+			Pkg:      pkg,
+			HitCount: acc.hitCount,
+			Meta: map[string]any{
+				"cluster":        true,
+				"member_count":   acc.memberCount,
+				"internal_edges": acc.internalEdges,
+			},
+		})
+	}
+	sort.Slice(outNodes, func(i, j int) bool { return outNodes[i].ID < outNodes[j].ID })
+
+	outEdges := make([]Edge, 0, len(edgeMap))
+	for _, e := range edgeMap {
+		outEdges = append(outEdges, cloneEdge(*e))
+	}
+	sort.Slice(outEdges, func(i, j int) bool {
+		if outEdges[i].SrcID != outEdges[j].SrcID {
+			return outEdges[i].SrcID < outEdges[j].SrcID
+		}
+		if outEdges[i].DstID != outEdges[j].DstID {
+			return outEdges[i].DstID < outEdges[j].DstID
+		}
+		return outEdges[i].Kind < outEdges[j].Kind
+	})
+
+	return ClusteredGraph{
+		TargetID:      g.targetID,
+		Clustered:     true,
+		OriginalNodes: origNodes,
+		OriginalEdges: origEdges,
+		MaxNodes:      maxNodes,
+		Nodes:         outNodes,
+		Edges:         outEdges,
+	}
+}
+
+func effectivePackage(n *Node) string {
+	if strings.TrimSpace(n.Pkg) != "" {
+		return strings.TrimSpace(n.Pkg)
+	}
+	if n.Lang != "" {
+		return string(n.Lang)
+	}
+	return "(default)"
+}
+
+func packageDepth(pkg string) int {
+	if pkg == "" {
+		return 0
+	}
+	sep := packageSeparator(pkg)
+	if sep == "" {
+		return 1
+	}
+	return len(strings.Split(pkg, sep))
+}
+
+func truncatePackage(pkg string, depth int) string {
+	sep := packageSeparator(pkg)
+	if sep == "" {
+		return pkg
+	}
+	parts := strings.Split(pkg, sep)
+	if len(parts) <= depth {
+		return pkg
+	}
+	return strings.Join(parts[:depth], sep)
+}
+
+func packageSeparator(pkg string) string {
+	if strings.Contains(pkg, ".") {
+		return "."
+	}
+	if strings.Contains(pkg, "/") {
+		return "/"
+	}
+	if strings.Contains(pkg, "::") {
+		return "::"
+	}
+	return ""
+}
+
+func countDistinctValues(m map[string]string) int {
+	seen := make(map[string]struct{}, len(m))
+	for _, v := range m {
+		seen[v] = struct{}{}
+	}
+	return len(seen)
+}
+
+func dominantLang(counts map[MethodLang]int) MethodLang {
+	var best MethodLang
+	bestCount := -1
+	for lang, c := range counts {
+		if c > bestCount || (c == bestCount && lang < best) {
+			best = lang
+			bestCount = c
+		}
+	}
+	return best
+}
+
+// SubgraphAround extracts the local k-hop neighborhood (both incoming callers
+// and outgoing callees) around nodeID for interactive @xyflow/react rendering.
+// All directed edges whose endpoints are both within the extracted node set are
+// preserved.
+func (g *Graph) SubgraphAround(nodeID string, depth int) *Graph {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+
+	sub := New(g.targetID)
+	if _, ok := g.nodes[nodeID]; !ok {
+		return sub
+	}
+	if depth < 0 {
+		depth = 0
+	}
+
+	type item struct {
+		id   string
+		dist int
+	}
+	included := map[string]bool{nodeID: true}
+	queue := []item{{id: nodeID, dist: 0}}
+
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if cur.dist >= depth {
+			continue
+		}
+		for k := range g.out[cur.id] {
+			if !included[k.DstID] {
+				included[k.DstID] = true
+				queue = append(queue, item{id: k.DstID, dist: cur.dist + 1})
+			}
+		}
+		for k := range g.in[cur.id] {
+			if !included[k.SrcID] {
+				included[k.SrcID] = true
+				queue = append(queue, item{id: k.SrcID, dist: cur.dist + 1})
+			}
+		}
+	}
+
+	for id := range included {
+		sub.upsertNodeLocked(cloneNode(*g.nodes[id]))
+	}
+	for _, e := range g.edges {
+		if included[e.SrcID] && included[e.DstID] {
+			sub.upsertEdgeLocked(cloneEdge(*e))
+		}
+	}
+	return sub
+}
+
+// Limits for DynamicHit values arriving from tracers over HTTP. They keep a
+// single bad report from poisoning a target's graph: before them, one hit with
+// count=MaxInt64 made every later hit on that node fail with "bigint out of
+// range" in Postgres (and wrap negative in memory).
+const (
+	// MaxHitCountPerEvent caps one DynamicHit.Count. Tracers batch at most a
+	// few thousand calls per report.
+	MaxHitCountPerEvent int64 = 1_000_000
+	// MaxHitCount saturates stored counters. MaxHitCount+MaxHitCountPerEvent
+	// still fits in int64/BIGINT, so the add itself can never overflow.
+	MaxHitCount int64 = 1 << 62
+	// MaxHitIDLen bounds node IDs (also the Postgres primary-key columns,
+	// whose btree entries fail above ~2.7 KB).
+	MaxHitIDLen = 512
+	// MaxHitLabelLen bounds names, packages, languages and edge kinds.
+	MaxHitLabelLen = 512
+	// MaxHitSampleArgsLen bounds the sample-arguments preview kept per edge.
+	MaxHitSampleArgsLen = 4096
+)
+
+// ErrInvalidHit marks a DynamicHit rejected by NormalizeHit; callers map it
+// to HTTP 400.
+var ErrInvalidHit = errors.New("invalid dynamic hit")
+
+// NormalizeHit validates IDs and clamps every other field of an untrusted hit.
+// IDs are rejected rather than truncated: two different long IDs truncated to
+// the same prefix would silently merge unrelated nodes.
+func NormalizeHit(h DynamicHit) (DynamicHit, error) {
+	if h.SrcID == "" && h.DstID == "" {
+		return h, fmt.Errorf("%w: src_id or dst_id is required", ErrInvalidHit)
+	}
+	for _, id := range []struct{ field, v string }{{"src_id", h.SrcID}, {"dst_id", h.DstID}} {
+		if len(id.v) > MaxHitIDLen {
+			return h, fmt.Errorf("%w: %s is %d bytes, max %d", ErrInvalidHit, id.field, len(id.v), MaxHitIDLen)
+		}
+		if strings.ContainsRune(id.v, 0) || !utf8.ValidString(id.v) {
+			return h, fmt.Errorf("%w: %s must be valid UTF-8 without NUL bytes", ErrInvalidHit, id.field)
+		}
+	}
+	h.Count = clampHitCount(h.Count)
+	h.Kind = EdgeKind(cleanHitText(string(h.Kind), MaxHitLabelLen))
+	h.SrcName = cleanHitText(h.SrcName, MaxHitLabelLen)
+	h.DstName = cleanHitText(h.DstName, MaxHitLabelLen)
+	h.SrcPkg = cleanHitText(h.SrcPkg, MaxHitLabelLen)
+	h.DstPkg = cleanHitText(h.DstPkg, MaxHitLabelLen)
+	h.SrcLang = MethodLang(cleanHitText(string(h.SrcLang), MaxHitLabelLen))
+	h.DstLang = MethodLang(cleanHitText(string(h.DstLang), MaxHitLabelLen))
+	h.SampleArgs = cleanHitText(h.SampleArgs, MaxHitSampleArgsLen)
+	return h, nil
+}
+
+func clampHitCount(n int64) int64 {
+	switch {
+	case n <= 0:
+		return 1
+	case n > MaxHitCountPerEvent:
+		return MaxHitCountPerEvent
+	default:
+		return n
+	}
+}
+
+// addHitCount accumulates with saturation at MaxHitCount.
+func addHitCount(total, n int64) int64 {
+	if total < 0 {
+		total = 0
+	}
+	if total >= MaxHitCount-n {
+		return MaxHitCount
+	}
+	return total + n
+}
+
+// cleanHitText drops NUL bytes (Postgres TEXT/JSONB reject them) and cuts to
+// maxBytes on a rune boundary so the result stays valid UTF-8.
+func cleanHitText(s string, maxBytes int) string {
+	if strings.ContainsRune(s, 0) {
+		s = strings.ReplaceAll(s, "\x00", "")
+	}
+	if !utf8.ValidString(s) {
+		s = strings.ToValidUTF8(s, "�")
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
+// ---------------------------------------------------------------------------
+// Cross-layer swimlanes and behavior sinks
+// ---------------------------------------------------------------------------
+
+// NodeLayer is one of the five swimlanes used to lay out a cross-layer graph:
+// entry -> app (Java/ObjC/.NET/...) -> bridge (JNI/ObjC runtime/exports) ->
+// native module code -> behavior sink.
+type NodeLayer string
+
+const (
+	LayerEntry  NodeLayer = "entry"
+	LayerApp    NodeLayer = "app"
+	LayerBridge NodeLayer = "bridge"
+	LayerNative NodeLayer = "native"
+	LayerSink   NodeLayer = "sink"
+)
+
+// AllNodeLayers returns the swimlanes in render order (left to right).
+func AllNodeLayers() []NodeLayer {
+	return []NodeLayer{LayerEntry, LayerApp, LayerBridge, LayerNative, LayerSink}
+}
+
+// Valid reports whether l is one of the five known swimlanes.
+func (l NodeLayer) Valid() bool {
+	switch l {
+	case LayerEntry, LayerApp, LayerBridge, LayerNative, LayerSink:
+		return true
+	}
+	return false
+}
+
+// ParseNodeLayer normalizes a user/LLM-supplied layer string. It accepts the
+// canonical values case-insensitively plus a few common aliases.
+func ParseNodeLayer(s string) (NodeLayer, bool) {
+	v := strings.ToLower(strings.TrimSpace(s))
+	switch v {
+	case "entry", "entrypoint", "entry_point":
+		return LayerEntry, true
+	case "app", "application", "java", "managed":
+		return LayerApp, true
+	case "bridge", "jni", "jni_bridge":
+		return LayerBridge, true
+	case "native", "so", "binary":
+		return LayerNative, true
+	case "sink", "behavior":
+		return LayerSink, true
+	}
+	return "", false
+}
+
+// BehaviorKind is one of ten target-agnostic behavior sink categories. The
+// same categories apply to Android .so, Windows PE and Apple Mach-O targets.
+type BehaviorKind string
+
+const (
+	BehaviorMemory       BehaviorKind = "memory"
+	BehaviorProcess      BehaviorKind = "process"
+	BehaviorHook         BehaviorKind = "hook"
+	BehaviorNetwork      BehaviorKind = "network"
+	BehaviorCrypto       BehaviorKind = "crypto"
+	BehaviorStorage      BehaviorKind = "storage"
+	BehaviorIPC          BehaviorKind = "ipc"
+	BehaviorDevice       BehaviorKind = "device"
+	BehaviorUIRender     BehaviorKind = "ui_render"
+	BehaviorKernelDriver BehaviorKind = "kernel_driver"
+)
+
+// AllBehaviorKinds returns the ten behavior categories in triage priority
+// order (most security-relevant first).
+func AllBehaviorKinds() []BehaviorKind {
+	return []BehaviorKind{
+		BehaviorHook, BehaviorMemory, BehaviorProcess, BehaviorKernelDriver, BehaviorNetwork,
+		BehaviorCrypto, BehaviorIPC, BehaviorStorage, BehaviorDevice, BehaviorUIRender,
+	}
+}
+
+// Valid reports whether b is one of the ten known behavior categories.
+func (b BehaviorKind) Valid() bool {
+	switch b {
+	case BehaviorMemory, BehaviorProcess, BehaviorHook, BehaviorNetwork, BehaviorCrypto,
+		BehaviorStorage, BehaviorIPC, BehaviorDevice, BehaviorUIRender, BehaviorKernelDriver:
+		return true
+	}
+	return false
+}
+
+// ParseBehaviorKind normalizes a behavior string ("UI-Render", "kernel",
+// "net", ...) to a canonical BehaviorKind.
+func ParseBehaviorKind(s string) (BehaviorKind, bool) {
+	v := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(s)), "-", "_")
+	switch v {
+	case "memory", "mem", "mem_rw":
+		return BehaviorMemory, true
+	case "process", "proc":
+		return BehaviorProcess, true
+	case "hook", "hooking":
+		return BehaviorHook, true
+	case "network", "net":
+		return BehaviorNetwork, true
+	case "crypto", "cryptography":
+		return BehaviorCrypto, true
+	case "storage", "file", "fs":
+		return BehaviorStorage, true
+	case "ipc":
+		return BehaviorIPC, true
+	case "device", "hardware":
+		return BehaviorDevice, true
+	case "ui_render", "ui", "render", "uirender":
+		return BehaviorUIRender, true
+	case "kernel_driver", "kernel", "driver", "syscall":
+		return BehaviorKernelDriver, true
+	}
+	return "", false
+}
+
+// layerLabelZH / behaviorLabelZH are the human labels used in reports.
+var layerLabelZH = map[NodeLayer]string{
+	LayerEntry:  "入口层",
+	LayerApp:    "应用层",
+	LayerBridge: "桥接层",
+	LayerNative: "原生层",
+	LayerSink:   "行为 Sink 层",
+}
+
+var behaviorLabelZH = map[BehaviorKind]string{
+	BehaviorMemory:       "内存读写",
+	BehaviorProcess:      "进程/动态加载",
+	BehaviorHook:         "Hook/注入",
+	BehaviorNetwork:      "网络通信",
+	BehaviorCrypto:       "加解密/摘要",
+	BehaviorStorage:      "文件/存储",
+	BehaviorIPC:          "进程间通信",
+	BehaviorDevice:       "设备/环境探测",
+	BehaviorUIRender:     "UI/渲染",
+	BehaviorKernelDriver: "内核/驱动交互",
+}
+
+// BehaviorLabelZH returns the Chinese display label for b (or b itself).
+func BehaviorLabelZH(b BehaviorKind) string {
+	if s, ok := behaviorLabelZH[b]; ok {
+		return s
+	}
+	return string(b)
+}
+
+// NodeBehavior returns the behavior category recorded in n.Meta["behavior"].
+func NodeBehavior(n Node) (BehaviorKind, bool) {
+	return ParseBehaviorKind(metaString(n.Meta, "behavior"))
+}
+
+// InferLayer returns the swimlane of n. An explicit Meta["layer"] wins; then
+// is_entry / is_sink / behavior / JNI bridge markers; then the ID prefix
+// convention of the static extractor; finally the node language.
+func InferLayer(n Node) NodeLayer {
+	if l, ok := ParseNodeLayer(metaString(n.Meta, "layer")); ok {
+		return l
+	}
+	if metaBool(n.Meta, "is_entry") {
+		return LayerEntry
+	}
+	if metaBool(n.Meta, "is_sink") {
+		return LayerSink
+	}
+	if _, ok := NodeBehavior(n); ok {
+		return LayerSink
+	}
+	if metaBool(n.Meta, "is_jni_bridge") || strings.HasPrefix(n.Name, "Java_") ||
+		n.Name == "JNI_OnLoad" || n.Name == "JNI_OnUnload" {
+		return LayerBridge
+	}
+	switch {
+	case strings.HasPrefix(n.ID, "entry:"):
+		return LayerEntry
+	case strings.HasPrefix(n.ID, "sink:"):
+		return LayerSink
+	case strings.HasPrefix(n.ID, "bridge:"), strings.HasPrefix(n.ID, "jni:"):
+		return LayerBridge
+	}
+	switch n.Lang {
+	case LangNative, LangPENative:
+		return LayerNative
+	}
+	return LayerApp
+}
+
+func metaString(m map[string]any, key string) string {
+	if m == nil {
+		return ""
+	}
+	if s, ok := m[key].(string); ok {
+		return s
+	}
+	return ""
+}
+
+func metaBool(m map[string]any, key string) bool {
+	if m == nil {
+		return false
+	}
+	switch v := m[key].(type) {
+	case bool:
+		return v
+	case string:
+		return v == "true" || v == "1"
+	case float64:
+		return v != 0
+	case int:
+		return v != 0
+	}
+	return false
+}
+
+// metaStrings flattens a []string / []any / string meta value to strings.
+func metaStrings(m map[string]any, key string) []string {
+	if m == nil {
+		return nil
+	}
+	var out []string
+	for _, v := range toAnySlice(m[key]) {
+		switch x := v.(type) {
+		case string:
+			if x != "" {
+				out = append(out, x)
+			}
+		case map[string]any:
+			b, err := json.Marshal(x)
+			if err == nil {
+				out = append(out, string(b))
+			}
+		default:
+			out = append(out, fmt.Sprint(x))
+		}
+	}
+	return out
+}
+
+// ---------------------------------------------------------------------------
+// Feature flows and path queries
+// ---------------------------------------------------------------------------
+
+// FeatureFlow is a human-readable "feature slice": an entry -> ... -> sink
+// chain grouped by behavior, e.g. "网络通信链路".
+type FeatureFlow struct {
+	ID          string    `json:"id"`
+	Title       string    `json:"title"`
+	Summary     string    `json:"summary,omitempty"`
+	Category    string    `json:"category,omitempty"`
+	EntryNodeID string    `json:"entry_node_id,omitempty"`
+	SinkNodeIDs []string  `json:"sink_node_ids,omitempty"`
+	NodeIDs     []string  `json:"node_ids,omitempty"`
+	Steps       FlowSteps `json:"steps,omitempty"`
+}
+
+// FlowSteps is the ordered, human-readable step list of a FeatureFlow. It
+// always marshals as a plain JSON string array (what the web UI and stored
+// rows expect), but unmarshals leniently: LLM agents regularly send
+// [{"order":1,"action":"点击登录","detail":"..."}] instead of strings, and a
+// strict []string turned every such upsert into a hard JSON error (Task #2
+// failed 8 upserts this way). Objects are flattened into one readable line
+// rather than rejected.
+type FlowSteps []string
+
+// UnmarshalJSON accepts null, a string array, an array mixing strings and
+// objects/numbers, a single multi-line string, or a single step object.
+func (s *FlowSteps) UnmarshalJSON(data []byte) error {
+	dec := json.NewDecoder(strings.NewReader(string(data)))
+	dec.UseNumber()
+	var raw any
+	if err := dec.Decode(&raw); err != nil {
+		return fmt.Errorf("flow steps: %w", err)
+	}
+	switch v := raw.(type) {
+	case nil:
+		*s = nil
+	case string:
+		// One string with several lines is a common shorthand for a list.
+		var out FlowSteps
+		for _, line := range strings.Split(v, "\n") {
+			if line = strings.TrimSpace(line); line != "" {
+				out = append(out, line)
+			}
+		}
+		*s = out
+	case []any:
+		out := make(FlowSteps, 0, len(v))
+		for _, item := range v {
+			if text := formatFlowStep(item); text != "" {
+				out = append(out, text)
+			}
+		}
+		*s = out
+	default:
+		if text := formatFlowStep(v); text != "" {
+			*s = FlowSteps{text}
+		} else {
+			*s = nil
+		}
+	}
+	return nil
+}
+
+// Key groups searched (in order) when flattening a step object. The first
+// non-empty key of each group wins.
+var (
+	flowStepOrderKeys  = []string{"step", "order", "index", "seq", "no", "number"}
+	flowStepTitleKeys  = []string{"title", "name", "action", "summary", "label"}
+	flowStepDetailKeys = []string{"detail", "details", "description", "desc", "evidence", "note"}
+	flowStepNodeKeys   = []string{"node_id", "node", "function", "method", "symbol"}
+)
+
+// formatFlowStep renders one step element as text, e.g.
+// {"order":1,"action":"点击登录","detail":"调用 NativeGuard.nativeCheckCardPrefix"}
+// -> "1. 点击登录 — 调用 NativeGuard.nativeCheckCardPrefix".
+func formatFlowStep(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return strings.TrimSpace(x)
+	case map[string]any:
+		return formatFlowStepObject(x)
+	default:
+		return flowStepScalar(x)
+	}
+}
+
+func formatFlowStepObject(m map[string]any) string {
+	pick := func(keys []string) (string, string) {
+		for _, k := range keys {
+			if text := flowStepScalar(m[k]); text != "" {
+				return k, text
+			}
+		}
+		return "", ""
+	}
+	_, order := pick(flowStepOrderKeys)
+	_, title := pick(flowStepTitleKeys)
+	_, node := pick(flowStepNodeKeys)
+	var details []string
+	for _, k := range flowStepDetailKeys {
+		if text := flowStepScalar(m[k]); text != "" && text != title && !containsString(details, text) {
+			details = append(details, text)
+		}
+	}
+	if title == "" && len(details) > 0 {
+		title, details = details[0], details[1:]
+	}
+	if title == "" && node != "" {
+		title, node = node, ""
+	}
+	if title == "" {
+		// Nothing recognizable: keep the information instead of dropping it.
+		// json.Marshal sorts map keys, so the output is deterministic.
+		if len(m) == 0 {
+			return ""
+		}
+		b, err := json.Marshal(m)
+		if err != nil {
+			return ""
+		}
+		return string(b)
+	}
+	var b strings.Builder
+	if order != "" {
+		b.WriteString(strings.TrimSuffix(order, "."))
+		b.WriteString(". ")
+	}
+	b.WriteString(title)
+	tail := strings.Join(details, "；")
+	if node != "" && !strings.Contains(tail, node) && !strings.Contains(title, node) {
+		if tail != "" {
+			tail += " "
+		}
+		tail += "[" + node + "]"
+	}
+	if tail != "" {
+		b.WriteString(" — ")
+		b.WriteString(tail)
+	}
+	return b.String()
+}
+
+// flowStepScalar stringifies one field value of a step object.
+func flowStepScalar(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return strings.TrimSpace(x)
+	case json.Number:
+		// "4.0" and 4 are the same step number; keep huge/odd literals verbatim.
+		if f, err := x.Float64(); err == nil && f == float64(int64(f)) {
+			return strconvFloat(f)
+		}
+		return x.String()
+	case float64:
+		return strconvFloat(x)
+	case bool:
+		if x {
+			return "true"
+		}
+		return "false"
+	case []any:
+		parts := make([]string, 0, len(x))
+		for _, item := range x {
+			if text := formatFlowStep(item); text != "" {
+				parts = append(parts, text)
+			}
+		}
+		return strings.Join(parts, ", ")
+	case map[string]any:
+		return formatFlowStepObject(x)
+	default:
+		return strings.TrimSpace(fmt.Sprint(x))
+	}
+}
+
+func strconvFloat(f float64) string {
+	if f == float64(int64(f)) {
+		return fmt.Sprintf("%d", int64(f))
+	}
+	return fmt.Sprintf("%g", f)
+}
+
+// PathResult is one simple directed path returned by FindPaths.
+type PathResult struct {
+	NodeIDs []string `json:"node_ids"`
+	Edges   []Edge   `json:"edges"`
+	Length  int      `json:"length"`
+}
+
+const (
+	defaultPathDepth = 12
+	maxPathDepth     = 20
+	defaultPathLimit = 8
+	maxPathLimit     = 32
+	// pathSearchBudget caps partial paths enqueued per query so a dense or
+	// cyclic graph cannot blow up memory/CPU (simple-path enumeration is
+	// exponential in the worst case).
+	pathSearchBudget = 50_000
+)
+
+func clampPathBounds(maxDepth, limit int) (int, int) {
+	switch {
+	case maxDepth <= 0:
+		maxDepth = defaultPathDepth
+	case maxDepth > maxPathDepth:
+		maxDepth = maxPathDepth
+	}
+	switch {
+	case limit <= 0:
+		limit = defaultPathLimit
+	case limit > maxPathLimit:
+		limit = maxPathLimit
+	}
+	return maxDepth, limit
+}
+
+type pathState struct {
+	nodes []string
+	edges []EdgeKey
+}
+
+// bestOutEdgesLocked returns one edge per distinct callee (the most-hit one,
+// then by kind priority) so parallel edges of different kinds do not multiply
+// the number of otherwise identical paths.
+func (g *Graph) bestOutEdgesLocked(id string) []EdgeKey {
+	best := make(map[string]EdgeKey)
+	for k := range g.out[id] {
+		cur, ok := best[k.DstID]
+		if !ok || g.betterEdgeLocked(k, cur) {
+			best[k.DstID] = k
+		}
+	}
+	keys := make([]EdgeKey, 0, len(best))
+	for _, k := range best {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool { return keys[i].DstID < keys[j].DstID })
+	return keys
+}
+
+func (g *Graph) betterEdgeLocked(a, b EdgeKey) bool {
+	ea, eb := g.edges[a], g.edges[b]
+	if ea.HitCount != eb.HitCount {
+		return ea.HitCount > eb.HitCount
+	}
+	return edgeKindPriority(a.Kind) < edgeKindPriority(b.Kind)
+}
+
+// searchPathsLocked runs a bounded breadth-first enumeration of simple paths
+// starting from starts. A path stops when it reaches a target. perNodeCap
+// bounds how many partial paths from the same start may pass through one
+// node, which keeps alternatives without exponential blowup.
+func (g *Graph) searchPathsLocked(starts []string, isTarget func(string) bool, maxDepth, maxResults, perNodeCap int) []pathState {
+	queue := make([]pathState, 0, len(starts))
+	for _, s := range starts {
+		queue = append(queue, pathState{nodes: []string{s}})
+	}
+	visits := make(map[[2]string]int)
+	var results []pathState
+	enqueued := 0
+	for head := 0; head < len(queue); head++ {
+		st := queue[head]
+		queue[head] = pathState{}
+		if len(st.edges) >= maxDepth {
+			continue
+		}
+		cur := st.nodes[len(st.nodes)-1]
+		for _, k := range g.bestOutEdgesLocked(cur) {
+			next := k.DstID
+			if containsString(st.nodes, next) {
+				continue
+			}
+			ns := pathState{
+				nodes: append(append(make([]string, 0, len(st.nodes)+1), st.nodes...), next),
+				edges: append(append(make([]EdgeKey, 0, len(st.edges)+1), st.edges...), k),
+			}
+			if isTarget(next) {
+				results = append(results, ns)
+				if len(results) >= maxResults {
+					return results
+				}
+				continue
+			}
+			vk := [2]string{st.nodes[0], next}
+			if visits[vk] >= perNodeCap {
+				continue
+			}
+			visits[vk]++
+			enqueued++
+			if enqueued > pathSearchBudget {
+				return results
+			}
+			queue = append(queue, ns)
+		}
+	}
+	return results
+}
+
+func containsString(list []string, s string) bool {
+	for _, v := range list {
+		if v == s {
+			return true
+		}
+	}
+	return false
+}
+
+type scoredPath struct {
+	res      PathResult
+	hitParts int
+	hitTotal int64
+	key      string
+}
+
+func (g *Graph) scorePathLocked(st pathState) scoredPath {
+	sp := scoredPath{
+		res: PathResult{
+			NodeIDs: st.nodes,
+			Edges:   make([]Edge, 0, len(st.edges)),
+			Length:  len(st.edges),
+		},
+		key: strings.Join(st.nodes, "\x00"),
+	}
+	for _, id := range st.nodes {
+		if n := g.nodes[id]; n != nil && n.HitCount > 0 {
+			sp.hitParts++
+			sp.hitTotal += n.HitCount
+		}
+	}
+	for _, k := range st.edges {
+		e := g.edges[k]
+		sp.res.Edges = append(sp.res.Edges, cloneEdge(*e))
+		if e.HitCount > 0 {
+			sp.hitParts++
+			sp.hitTotal += e.HitCount
+		}
+	}
+	return sp
+}
+
+func sortScoredPaths(ps []scoredPath) {
+	sort.SliceStable(ps, func(i, j int) bool {
+		a, b := ps[i], ps[j]
+		if a.res.Length != b.res.Length {
+			return a.res.Length < b.res.Length
+		}
+		if a.hitParts != b.hitParts {
+			return a.hitParts > b.hitParts
+		}
+		if a.hitTotal != b.hitTotal {
+			return a.hitTotal > b.hitTotal
+		}
+		return a.key < b.key
+	})
+}
+
+// FindPaths enumerates up to limit simple directed paths from fromID to toID
+// of at most maxDepth edges (defaults 12/8, capped at 20/32). Results are
+// ordered by length, then by how many nodes/edges on the path were observed
+// at runtime (dynamic hits), so confirmed chains float to the top.
+func (g *Graph) FindPaths(fromID, toID string, maxDepth, limit int) []PathResult {
+	maxDepth, limit = clampPathBounds(maxDepth, limit)
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+
+	if _, ok := g.nodes[fromID]; !ok {
+		return nil
+	}
+	if _, ok := g.nodes[toID]; !ok {
+		return nil
+	}
+	if fromID == toID {
+		return []PathResult{{NodeIDs: []string{fromID}, Edges: []Edge{}, Length: 0}}
+	}
+	// Collect a few extra candidates so same-length paths with more dynamic
+	// hits can outrank the first ones BFS happened to find.
+	states := g.searchPathsLocked([]string{fromID}, func(id string) bool { return id == toID },
+		maxDepth, limit*4, limit*4)
+	scored := make([]scoredPath, 0, len(states))
+	for _, st := range states {
+		scored = append(scored, g.scorePathLocked(st))
+	}
+	sortScoredPaths(scored)
+	if len(scored) > limit {
+		scored = scored[:limit]
+	}
+	out := make([]PathResult, len(scored))
+	for i := range scored {
+		out[i] = scored[i].res
+	}
+	return out
+}
+
+// FindPathsToSinks finds paths ending at behavior sink nodes (InferLayer ==
+// LayerSink). With a non-empty fromID it searches from that node only;
+// otherwise it starts from every entry node and every non-sink node with no
+// callers. At most one path (the best) is kept per (start, sink) pair so the
+// result covers many sinks instead of repeating one; results are sorted by
+// length then dynamic hits and capped at limit.
+func (g *Graph) FindPathsToSinks(fromID string, maxDepth, limit int) []PathResult {
+	maxDepth, limit = clampPathBounds(maxDepth, limit)
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+
+	sinks := make(map[string]bool)
+	for id, n := range g.nodes {
+		if InferLayer(*n) == LayerSink {
+			sinks[id] = true
+		}
+	}
+	if len(sinks) == 0 {
+		return nil
+	}
+
+	var starts []string
+	if fromID != "" {
+		if _, ok := g.nodes[fromID]; !ok {
+			return nil
+		}
+		if sinks[fromID] {
+			return []PathResult{{NodeIDs: []string{fromID}, Edges: []Edge{}, Length: 0}}
+		}
+		starts = []string{fromID}
+	} else {
+		for id, n := range g.nodes {
+			if sinks[id] {
+				continue
+			}
+			if InferLayer(*n) == LayerEntry || len(g.in[id]) == 0 {
+				starts = append(starts, id)
+			}
+		}
+		sort.Strings(starts)
+	}
+	if len(starts) == 0 {
+		return nil
+	}
+
+	states := g.searchPathsLocked(starts, func(id string) bool { return sinks[id] },
+		maxDepth, 2048, 4)
+	bestPerPair := make(map[[2]string]scoredPath)
+	for _, st := range states {
+		sp := g.scorePathLocked(st)
+		pair := [2]string{st.nodes[0], st.nodes[len(st.nodes)-1]}
+		cur, ok := bestPerPair[pair]
+		if !ok {
+			bestPerPair[pair] = sp
+			continue
+		}
+		tmp := []scoredPath{cur, sp}
+		sortScoredPaths(tmp)
+		bestPerPair[pair] = tmp[0]
+	}
+	scored := make([]scoredPath, 0, len(bestPerPair))
+	for _, sp := range bestPerPair {
+		scored = append(scored, sp)
+	}
+	sortScoredPaths(scored)
+	if len(scored) > limit {
+		scored = scored[:limit]
+	}
+	out := make([]PathResult, len(scored))
+	for i := range scored {
+		out[i] = scored[i].res
+	}
+	return out
+}
+
+// ---------------------------------------------------------------------------
+// Incremental merge
+// ---------------------------------------------------------------------------
+
+// semanticOverrideKeys are analyst/LLM-produced fields where a newer
+// non-empty value supersedes the old one (a re-analysis is assumed better).
+var semanticOverrideKeys = map[string]bool{
+	"semantic_name": true,
+	"summary":       true,
+	"layer":         true,
+	"behavior":      true,
+	"process_zone":  true,
+	"category":      true,
+	"pseudocode":    true,
+	"decompiler":    true,
+	"confidence":    true,
+	"role":          true,
+}
+
+// listMergeKeys accumulate across merges (union, deduplicated).
+var listMergeKeys = map[string]bool{
+	"tags":            true,
+	"static_evidence": true,
+	"trace_samples":   true,
+	"evidence_links":  true,
+}
+
+// maxMetaListLen bounds accumulated list fields; when exceeded the oldest
+// entries are dropped because trace samples / evidence get refreshed.
+const maxMetaListLen = 64
+
+// Merge incrementally merges nodes and edges, returning how many were new.
+// Unlike MergeStatic it is designed for repeated enrichment passes (static
+// extractor, decompiler, LLM annotation, tracer):
+//   - existing Meta keys are never dropped;
+//   - semantic fields (semantic_name, summary, layer, behavior, ...) take the
+//     newer non-empty value;
+//   - tags / static_evidence / trace_samples / evidence_links are unioned;
+//   - other Meta keys are only filled when missing or empty;
+//   - HitCount keeps the max, so re-merging a snapshot is idempotent.
+//
+// Edges referencing unknown nodes create placeholder nodes (counted as added).
+func (g *Graph) Merge(nodes []Node, edges []Edge) (nodesAdded, edgesAdded int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	for _, n := range nodes {
+		if n.ID == "" {
+			continue
+		}
+		existing, ok := g.nodes[n.ID]
+		if !ok {
+			g.upsertNodeLocked(n)
+			nodesAdded++
+			continue
+		}
+		mergeNodeInto(existing, n)
+	}
+	for _, e := range edges {
+		if e.SrcID == "" || e.DstID == "" {
+			continue
+		}
+		if e.Kind == "" {
+			e.Kind = EdgeStatic
+		}
+		for _, id := range []string{e.SrcID, e.DstID} {
+			if _, ok := g.nodes[id]; !ok {
+				g.upsertNodeLocked(Node{ID: id, Name: id})
+				nodesAdded++
+			}
+		}
+		if _, ok := g.edges[EdgeKey{SrcID: e.SrcID, DstID: e.DstID, Kind: e.Kind}]; !ok {
+			edgesAdded++
+		}
+		g.upsertEdgeLocked(e)
+	}
+	return nodesAdded, edgesAdded
+}
+
+func mergeNodeInto(existing *Node, in Node) {
+	if in.Name != "" && (existing.Name == "" || existing.Name == existing.ID) {
+		existing.Name = in.Name
+	}
+	if in.Lang != "" && existing.Lang == "" {
+		existing.Lang = in.Lang
+	}
+	if in.Pkg != "" && existing.Pkg == "" {
+		existing.Pkg = in.Pkg
+	}
+	if in.Addr != "" && existing.Addr == "" {
+		existing.Addr = in.Addr
+	}
+	if in.FilePath != "" && existing.FilePath == "" {
+		existing.FilePath = in.FilePath
+	}
+	if in.HitCount > existing.HitCount {
+		existing.HitCount = in.HitCount
+	}
+	if len(in.Meta) == 0 {
+		return
+	}
+	if existing.Meta == nil {
+		existing.Meta = make(map[string]any, len(in.Meta))
+	}
+	for k, v := range in.Meta {
+		if isEmptyMetaValue(v) {
+			continue
+		}
+		old, has := existing.Meta[k]
+		switch {
+		case !has || isEmptyMetaValue(old):
+			existing.Meta[k] = v
+		case listMergeKeys[k]:
+			existing.Meta[k] = mergeMetaList(old, v)
+		case semanticOverrideKeys[k]:
+			existing.Meta[k] = v
+		}
+	}
+}
+
+func isEmptyMetaValue(v any) bool {
+	switch x := v.(type) {
+	case nil:
+		return true
+	case string:
+		return strings.TrimSpace(x) == ""
+	case []any:
+		return len(x) == 0
+	case []string:
+		return len(x) == 0
+	case []map[string]any:
+		return len(x) == 0
+	case map[string]any:
+		return len(x) == 0
+	}
+	return false
+}
+
+func toAnySlice(v any) []any {
+	switch x := v.(type) {
+	case nil:
+		return nil
+	case []any:
+		return x
+	case []string:
+		out := make([]any, len(x))
+		for i, s := range x {
+			out[i] = s
+		}
+		return out
+	case []map[string]any:
+		out := make([]any, len(x))
+		for i, m := range x {
+			out[i] = m
+		}
+		return out
+	case string:
+		if x == "" {
+			return nil
+		}
+		return []any{x}
+	default:
+		return []any{x}
+	}
+}
+
+func metaListKey(v any) string {
+	switch x := v.(type) {
+	case string:
+		return "s:" + x
+	case map[string]any:
+		if id, ok := x["id"].(string); ok && id != "" {
+			return "id:" + id
+		}
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return fmt.Sprintf("v:%v", v)
+	}
+	return "j:" + string(b)
+}
+
+// mergeMetaList unions two list-ish values preserving order (old first) and
+// returns []string when every element is a string, else []any.
+func mergeMetaList(oldV, newV any) any {
+	seen := make(map[string]struct{})
+	var merged []any
+	for _, v := range append(toAnySlice(oldV), toAnySlice(newV)...) {
+		k := metaListKey(v)
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		merged = append(merged, v)
+	}
+	if len(merged) > maxMetaListLen {
+		merged = merged[len(merged)-maxMetaListLen:]
+	}
+	allStrings := true
+	for _, v := range merged {
+		if _, ok := v.(string); !ok {
+			allStrings = false
+			break
+		}
+	}
+	if allStrings {
+		out := make([]string, len(merged))
+		for i, v := range merged {
+			out[i] = v.(string)
+		}
+		return out
+	}
+	return merged
+}
+
+// ---------------------------------------------------------------------------
+// Markdown / Mermaid report
+// ---------------------------------------------------------------------------
+
+const (
+	reportMaxFlowNodes     = 40
+	reportMaxEvidenceNodes = 24
+	reportMaxListItems     = 6
+	reportMaxPseudoLines   = 24
+	mermaidLabelMaxRunes   = 48
+)
+
+// mermaidEscaper turns label text into Mermaid entity codes. Mermaid parses
+// (), [], {}, quotes, pipes and angle brackets as shape/edge syntax even in
+// many quoted contexts, so all of them are encoded. Replacer is single-pass,
+// so the '#' and ';' inside emitted entities are not re-escaped.
+var mermaidEscaper = strings.NewReplacer(
+	"#", "#35;",
+	"\"", "#quot;",
+	"(", "#40;",
+	")", "#41;",
+	"[", "#91;",
+	"]", "#93;",
+	"{", "#123;",
+	"}", "#125;",
+	"<", "#lt;",
+	">", "#gt;",
+	"|", "#124;",
+	"`", "#96;",
+	";", "#59;",
+	"&", "#38;",
+	"\n", " ",
+	"\r", " ",
+	"\t", " ",
+)
+
+// MermaidEscapeLabel returns s truncated and escaped for use inside a quoted
+// Mermaid node or edge label.
+func MermaidEscapeLabel(s string) string {
+	s = strings.TrimSpace(s)
+	if utf8.RuneCountInString(s) > mermaidLabelMaxRunes {
+		r := []rune(s)
+		s = string(r[:mermaidLabelMaxRunes-1]) + "…"
+	}
+	return mermaidEscaper.Replace(s)
+}
+
+var markdownCellEscaper = strings.NewReplacer("|", "\\|", "\n", " ", "\r", " ")
+
+func mdCell(s string) string { return markdownCellEscaper.Replace(strings.TrimSpace(s)) }
+
+func nodeDisplayName(n Node) string {
+	if s := metaString(n.Meta, "semantic_name"); s != "" {
+		return s
+	}
+	if n.Name != "" {
+		return n.Name
+	}
+	return n.ID
+}
+
+// ToMarkdownReport renders the graph as a Markdown analysis report with
+// Mermaid "flowchart LR" diagrams. flows are the feature slices to describe;
+// flowID (optional) restricts the report to one of them. When flows is empty,
+// slices are synthesized from FindPathsToSinks.
+func (g *Graph) ToMarkdownReport(targetLabel string, flows []FeatureFlow, flowID string) string {
+	nodes := g.Nodes()
+	edges := g.Edges()
+	byID := make(map[string]Node, len(nodes))
+	for _, n := range nodes {
+		byID[n.ID] = n
+	}
+	if strings.TrimSpace(targetLabel) == "" {
+		targetLabel = g.TargetID()
+	}
+
+	selected := flows
+	flowNotFound := false
+	if flowID != "" {
+		selected = nil
+		for _, f := range flows {
+			if f.ID == flowID {
+				selected = []FeatureFlow{f}
+				break
+			}
+		}
+		if selected == nil {
+			flowNotFound = true
+			selected = flows
+		}
+	}
+	if len(selected) == 0 {
+		selected = g.autoFlowsFromPaths(byID)
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "# 调用图分析报告：%s\n\n", strings.TrimSpace(targetLabel))
+
+	// 1. Overview.
+	dynNodes, dynEdges := 0, 0
+	for _, n := range nodes {
+		if n.HitCount > 0 {
+			dynNodes++
+		}
+	}
+	kindCounts := make(map[EdgeKind]int)
+	for _, e := range edges {
+		kindCounts[e.Kind]++
+		if e.HitCount > 0 || e.Kind == EdgeDynamic {
+			dynEdges++
+		}
+	}
+	kinds := make([]string, 0, len(kindCounts))
+	for k, c := range kindCounts {
+		kinds = append(kinds, fmt.Sprintf("%s×%d", k, c))
+	}
+	sort.Strings(kinds)
+	b.WriteString("## 1. 目标概览\n\n| 项 | 值 |\n| --- | --- |\n")
+	fmt.Fprintf(&b, "| 目标 | %s |\n", mdCell(targetLabel))
+	fmt.Fprintf(&b, "| 目标 ID | `%s` |\n", mdCell(g.TargetID()))
+	fmt.Fprintf(&b, "| 节点数 | %d |\n| 边数 | %d |\n", len(nodes), len(edges))
+	fmt.Fprintf(&b, "| 动态命中节点 | %d |\n| 动态命中边 | %d |\n", dynNodes, dynEdges)
+	fmt.Fprintf(&b, "| 边类型分布 | %s |\n\n", mdCell(strings.Join(kinds, ", ")))
+
+	// 2. Five-layer stats.
+	type layerAcc struct {
+		count, hits int
+		samples     []string
+	}
+	layers := make(map[NodeLayer]*layerAcc)
+	behaviors := make(map[BehaviorKind][]Node)
+	for _, n := range nodes {
+		l := InferLayer(n)
+		acc := layers[l]
+		if acc == nil {
+			acc = &layerAcc{}
+			layers[l] = acc
+		}
+		acc.count++
+		if n.HitCount > 0 {
+			acc.hits++
+		}
+		if len(acc.samples) < 3 {
+			acc.samples = append(acc.samples, nodeDisplayName(n))
+		}
+		if l == LayerSink {
+			if bk, ok := NodeBehavior(n); ok {
+				behaviors[bk] = append(behaviors[bk], n)
+			}
+		}
+	}
+	b.WriteString("## 2. 五层泳道统计\n\n| 层 | 节点数 | 动态命中 | 代表节点 |\n| --- | --- | --- | --- |\n")
+	for _, l := range AllNodeLayers() {
+		acc := layers[l]
+		if acc == nil {
+			acc = &layerAcc{}
+		}
+		fmt.Fprintf(&b, "| %s (`%s`) | %d | %d | %s |\n", layerLabelZH[l], l, acc.count, acc.hits,
+			mdCell(strings.Join(acc.samples, "、")))
+	}
+	b.WriteString("\n")
+
+	// 3. Behavior sinks.
+	if len(behaviors) > 0 {
+		b.WriteString("## 3. 行为 Sink 概览\n\n| 行为 | 类别 | Sink 节点 | 动态命中 | 证据摘录 |\n| --- | --- | --- | --- | --- |\n")
+		for _, bk := range AllBehaviorKinds() {
+			ns := behaviors[bk]
+			if len(ns) == 0 {
+				continue
+			}
+			var hits int64
+			var names, ev []string
+			for _, n := range ns {
+				hits += n.HitCount
+				names = append(names, nodeDisplayName(n))
+				for _, s := range metaStrings(n.Meta, "static_evidence") {
+					if len(ev) < 2 {
+						ev = append(ev, s)
+					}
+				}
+			}
+			fmt.Fprintf(&b, "| %s | `%s` | %s | %d | %s |\n", BehaviorLabelZH(bk), bk,
+				mdCell(strings.Join(names, "、")), hits, mdCell(truncateRunes(strings.Join(ev, "；"), 160)))
+		}
+		b.WriteString("\n")
+	}
+
+	// 4. Feature slices.
+	b.WriteString("## 4. 功能切片\n\n")
+	if flowNotFound {
+		fmt.Fprintf(&b, "> 未找到功能切片 `%s`，以下列出全部切片。\n\n", flowID)
+	}
+	if len(selected) == 0 {
+		b.WriteString("_未发现入口到行为 Sink 的链路。_\n\n")
+	}
+	evidenceIDs := make([]string, 0)
+	seenEvidence := make(map[string]bool)
+	for i, f := range selected {
+		title := f.Title
+		if title == "" {
+			title = f.ID
+		}
+		fmt.Fprintf(&b, "### 4.%d %s\n\n", i+1, title)
+		if f.ID != "" {
+			fmt.Fprintf(&b, "- 切片 ID：`%s`\n", f.ID)
+		}
+		if f.Category != "" {
+			cat := f.Category
+			if bk, ok := ParseBehaviorKind(cat); ok {
+				cat = fmt.Sprintf("%s (`%s`)", BehaviorLabelZH(bk), bk)
+			}
+			fmt.Fprintf(&b, "- 类别：%s\n", cat)
+		}
+		if f.EntryNodeID != "" {
+			fmt.Fprintf(&b, "- 入口：%s\n", refName(byID, f.EntryNodeID))
+		}
+		if len(f.SinkNodeIDs) > 0 {
+			var ss []string
+			for _, id := range f.SinkNodeIDs {
+				ss = append(ss, refName(byID, id))
+			}
+			fmt.Fprintf(&b, "- Sink：%s\n", strings.Join(ss, "、"))
+		}
+		if f.Summary != "" {
+			fmt.Fprintf(&b, "\n%s\n", f.Summary)
+		}
+		if len(f.Steps) > 0 {
+			b.WriteString("\n**步骤**\n\n")
+			for j, s := range f.Steps {
+				fmt.Fprintf(&b, "%d. %s\n", j+1, strings.ReplaceAll(s, "\n", " "))
+			}
+		}
+		flowNodes := flowNodeSet(f, byID)
+		if len(flowNodes) > 0 {
+			b.WriteString("\n")
+			b.WriteString(mermaidFlowchart(flowNodes, byID, edges))
+		}
+		b.WriteString("\n")
+		for _, id := range flowNodes {
+			if !seenEvidence[id] {
+				seenEvidence[id] = true
+				evidenceIDs = append(evidenceIDs, id)
+			}
+		}
+	}
+
+	// 5. Key node evidence.
+	keyNodes := pickEvidenceNodes(evidenceIDs, byID, nodes)
+	if len(keyNodes) > 0 {
+		b.WriteString("## 5. 关键节点证据\n\n")
+		incomingSamples := make(map[string][]string)
+		for _, e := range edges {
+			if e.SampleArgs != "" && len(incomingSamples[e.DstID]) < reportMaxListItems {
+				incomingSamples[e.DstID] = append(incomingSamples[e.DstID],
+					fmt.Sprintf("%s → %s (%s, hits=%d)：%s", e.SrcID, e.DstID, e.Kind, e.HitCount, truncateRunes(e.SampleArgs, 200)))
+			}
+		}
+		for _, n := range keyNodes {
+			fmt.Fprintf(&b, "### %s\n\n", nodeDisplayName(n))
+			fmt.Fprintf(&b, "- ID：`%s`\n", n.ID)
+			fmt.Fprintf(&b, "- 层：%s", layerLabelZH[InferLayer(n)])
+			if bk, ok := NodeBehavior(n); ok {
+				fmt.Fprintf(&b, " / 行为：%s", BehaviorLabelZH(bk))
+			}
+			b.WriteString("\n")
+			if n.Name != "" && n.Name != nodeDisplayName(n) {
+				fmt.Fprintf(&b, "- 符号：`%s`\n", n.Name)
+			}
+			if n.Lang != "" {
+				fmt.Fprintf(&b, "- 语言：%s\n", n.Lang)
+			}
+			if n.Pkg != "" {
+				fmt.Fprintf(&b, "- 模块/包：%s\n", n.Pkg)
+			}
+			if n.Addr != "" {
+				fmt.Fprintf(&b, "- 地址：`%s`\n", n.Addr)
+			}
+			if z := metaString(n.Meta, "process_zone"); z != "" {
+				fmt.Fprintf(&b, "- 执行区域：%s\n", z)
+			}
+			fmt.Fprintf(&b, "- 动态命中：%d\n", n.HitCount)
+			if s := metaString(n.Meta, "summary"); s != "" {
+				fmt.Fprintf(&b, "- 摘要：%s\n", strings.ReplaceAll(s, "\n", " "))
+			}
+			writeList(&b, "静态证据", metaStrings(n.Meta, "static_evidence"))
+			dyn := append(metaStrings(n.Meta, "trace_samples"), incomingSamples[n.ID]...)
+			writeList(&b, "动态证据", dyn)
+			writeList(&b, "关联证据", metaStrings(n.Meta, "evidence_links"))
+			if pseudo := metaString(n.Meta, "pseudocode"); strings.TrimSpace(pseudo) != "" {
+				lines := strings.Split(strings.TrimRight(pseudo, "\n"), "\n")
+				truncated := false
+				if len(lines) > reportMaxPseudoLines {
+					lines = lines[:reportMaxPseudoLines]
+					truncated = true
+				}
+				code := strings.Join(lines, "\n")
+				fence := codeFence(code)
+				lang := "c"
+				if d := metaString(n.Meta, "decompiler"); d != "" {
+					fmt.Fprintf(&b, "- 反编译器：%s\n", d)
+				}
+				fmt.Fprintf(&b, "\n%s%s\n%s\n", fence, lang, code)
+				if truncated {
+					b.WriteString("// ...（已截断）\n")
+				}
+				b.WriteString(fence + "\n")
+			}
+			b.WriteString("\n")
+		}
+	}
+	return b.String()
+}
+
+func writeList(b *strings.Builder, title string, items []string) {
+	if len(items) == 0 {
+		return
+	}
+	fmt.Fprintf(b, "- %s：\n", title)
+	for i, s := range items {
+		if i >= reportMaxListItems {
+			fmt.Fprintf(b, "  - …（共 %d 条）\n", len(items))
+			break
+		}
+		fmt.Fprintf(b, "  - %s\n", truncateRunes(strings.ReplaceAll(s, "\n", " "), 240))
+	}
+}
+
+// codeFence returns a backtick fence longer than any backtick run in code so
+// decompiler output containing ``` cannot terminate the block early.
+func codeFence(code string) string {
+	longest, run := 0, 0
+	for _, r := range code {
+		if r == '`' {
+			run++
+			if run > longest {
+				longest = run
+			}
+		} else {
+			run = 0
+		}
+	}
+	n := 3
+	if longest >= n {
+		n = longest + 1
+	}
+	return strings.Repeat("`", n)
+}
+
+func truncateRunes(s string, max int) string {
+	if utf8.RuneCountInString(s) <= max {
+		return s
+	}
+	r := []rune(s)
+	return string(r[:max-1]) + "…"
+}
+
+func refName(byID map[string]Node, id string) string {
+	if n, ok := byID[id]; ok {
+		return fmt.Sprintf("%s (`%s`)", nodeDisplayName(n), id)
+	}
+	return fmt.Sprintf("`%s`", id)
+}
+
+func flowNodeSet(f FeatureFlow, byID map[string]Node) []string {
+	seen := make(map[string]bool)
+	var out []string
+	add := func(id string) {
+		if id == "" || seen[id] || len(out) >= reportMaxFlowNodes {
+			return
+		}
+		if _, ok := byID[id]; !ok {
+			return
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	add(f.EntryNodeID)
+	for _, id := range f.NodeIDs {
+		add(id)
+	}
+	for _, id := range f.SinkNodeIDs {
+		add(id)
+	}
+	return out
+}
+
+// mermaidFlowchart renders the subgraph induced by ids, grouped into layer
+// swimlanes. Node IDs are replaced with n0..nN because raw IDs contain ':',
+// '!', '$' etc. that Mermaid would misparse.
+func mermaidFlowchart(ids []string, byID map[string]Node, edges []Edge) string {
+	alias := make(map[string]string, len(ids))
+	for i, id := range ids {
+		alias[id] = fmt.Sprintf("n%d", i)
+	}
+	var b strings.Builder
+	b.WriteString("```mermaid\nflowchart LR\n")
+	byLayer := make(map[NodeLayer][]string)
+	for _, id := range ids {
+		l := InferLayer(byID[id])
+		byLayer[l] = append(byLayer[l], id)
+	}
+	for _, l := range AllNodeLayers() {
+		members := byLayer[l]
+		if len(members) == 0 {
+			continue
+		}
+		fmt.Fprintf(&b, "  subgraph L_%s[\"%s\"]\n", l, MermaidEscapeLabel(layerLabelZH[l]))
+		for _, id := range members {
+			n := byID[id]
+			label := MermaidEscapeLabel(nodeDisplayName(n))
+			if n.HitCount > 0 {
+				label += MermaidEscapeLabel(fmt.Sprintf(" (hits %d)", n.HitCount))
+			}
+			switch l {
+			case LayerEntry:
+				fmt.Fprintf(&b, "    %s([\"%s\"])\n", alias[id], label)
+			case LayerSink:
+				fmt.Fprintf(&b, "    %s{{\"%s\"}}\n", alias[id], label)
+			default:
+				fmt.Fprintf(&b, "    %s[\"%s\"]\n", alias[id], label)
+			}
+		}
+		b.WriteString("  end\n")
+	}
+	type pair struct{ s, d string }
+	best := make(map[pair]Edge)
+	var order []pair
+	for _, e := range edges {
+		if alias[e.SrcID] == "" || alias[e.DstID] == "" {
+			continue
+		}
+		p := pair{e.SrcID, e.DstID}
+		cur, ok := best[p]
+		if !ok {
+			order = append(order, p)
+			best[p] = e
+			continue
+		}
+		if e.HitCount > cur.HitCount || (e.HitCount == cur.HitCount && edgeKindPriority(e.Kind) < edgeKindPriority(cur.Kind)) {
+			best[p] = e
+		}
+	}
+	for _, p := range order {
+		e := best[p]
+		arrow := "-->"
+		label := string(e.Kind)
+		if e.HitCount > 0 {
+			arrow = "==>"
+			label = fmt.Sprintf("%s ×%d", e.Kind, e.HitCount)
+		}
+		fmt.Fprintf(&b, "  %s %s|\"%s\"| %s\n", alias[p.s], arrow, MermaidEscapeLabel(label), alias[p.d])
+	}
+	b.WriteString("  classDef entry fill:#dbeafe,stroke:#2563eb\n")
+	b.WriteString("  classDef app fill:#dcfce7,stroke:#16a34a\n")
+	b.WriteString("  classDef bridge fill:#fef3c7,stroke:#d97706\n")
+	b.WriteString("  classDef native fill:#ede9fe,stroke:#7c3aed\n")
+	b.WriteString("  classDef sink fill:#fee2e2,stroke:#dc2626\n")
+	for _, l := range AllNodeLayers() {
+		members := byLayer[l]
+		if len(members) == 0 {
+			continue
+		}
+		as := make([]string, len(members))
+		for i, id := range members {
+			as[i] = alias[id]
+		}
+		fmt.Fprintf(&b, "  class %s %s\n", strings.Join(as, ","), l)
+	}
+	b.WriteString("```\n")
+	return b.String()
+}
+
+func pickEvidenceNodes(flowIDs []string, byID map[string]Node, all []Node) []Node {
+	var out []Node
+	seen := make(map[string]bool)
+	add := func(n Node) {
+		if seen[n.ID] || len(out) >= reportMaxEvidenceNodes {
+			return
+		}
+		seen[n.ID] = true
+		out = append(out, n)
+	}
+	interesting := func(n Node) bool {
+		return n.HitCount > 0 || metaString(n.Meta, "pseudocode") != "" ||
+			len(metaStrings(n.Meta, "static_evidence")) > 0 || len(metaStrings(n.Meta, "trace_samples")) > 0 ||
+			metaString(n.Meta, "summary") != ""
+	}
+	for _, id := range flowIDs {
+		if n, ok := byID[id]; ok && interesting(n) {
+			add(n)
+		}
+	}
+	if len(flowIDs) == 0 {
+		ranked := append([]Node(nil), all...)
+		sort.SliceStable(ranked, func(i, j int) bool { return ranked[i].HitCount > ranked[j].HitCount })
+		for _, n := range ranked {
+			if interesting(n) {
+				add(n)
+			}
+		}
+	}
+	return out
+}
+
+// autoFlowsFromPaths synthesizes report slices when the caller has none.
+func (g *Graph) autoFlowsFromPaths(byID map[string]Node) []FeatureFlow {
+	paths := g.FindPathsToSinks("", 0, 0)
+	flows := make([]FeatureFlow, 0, len(paths))
+	for i, p := range paths {
+		if len(p.NodeIDs) == 0 {
+			continue
+		}
+		entry := p.NodeIDs[0]
+		sink := p.NodeIDs[len(p.NodeIDs)-1]
+		cat := ""
+		if n, ok := byID[sink]; ok {
+			if bk, ok := NodeBehavior(n); ok {
+				cat = string(bk)
+			}
+		}
+		steps := make([]string, 0, len(p.NodeIDs))
+		for _, id := range p.NodeIDs {
+			n := byID[id]
+			steps = append(steps, fmt.Sprintf("[%s] %s", layerLabelZH[InferLayer(n)], nodeDisplayName(n)))
+		}
+		flows = append(flows, FeatureFlow{
+			ID:          fmt.Sprintf("auto-path-%d", i+1),
+			Title:       fmt.Sprintf("自动路径 %d：%s → %s", i+1, nodeDisplayName(byID[entry]), nodeDisplayName(byID[sink])),
+			Category:    cat,
+			EntryNodeID: entry,
+			SinkNodeIDs: []string{sink},
+			NodeIDs:     p.NodeIDs,
+			Steps:       steps,
+		})
+	}
+	return flows
+}

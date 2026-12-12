@@ -607,6 +607,14 @@ func (s *Server) seedOrchestrationTools() {
 			// operator input requests are an executor concern (captcha/OTP walls)
 			bindings = json.RawMessage(`["worker","pentest"]`)
 		}
+		if t.Name() == "revlab_callgraph_analyze_static" ||
+			t.Name() == "revlab_callgraph_upsert" ||
+			t.Name() == "revlab_callgraph_paths" ||
+			t.Name() == "revlab_research_append" ||
+			t.Name() == "revlab_symbols_query" {
+			// revlab callgraph, research & symbol tools are used across chat, planner, and task executors
+			bindings = json.RawMessage(`["auto","planner","worker","pentest"]`)
+		}
 		_ = s.m.PG().SeedTool(t.Name(), t.Description(), schema, bindings)
 	}
 	s.refreshBuiltinToolSchemas()

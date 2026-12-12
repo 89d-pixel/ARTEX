@@ -71,6 +71,7 @@ type Server struct {
 	browser                  *sharedBrowser
 	sharedBrowserOn          bool
 	sharedBrowserLockTimeout time.Duration
+	revlab                   *revlabService
 
 	setupMu    sync.Mutex
 	setupToken string // one-time token POST /api/auth/init requires; empty when none is active
@@ -376,6 +377,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	go s.reconcileConcurrency()
 	s.startTaskArchiveWorker()
 	s.wireInterceptReviewer() // LLM fallback approval: commands that hit no interception rule go to the model for judgment
+	s.initRevlab(dataDir)
 	return s
 }
 
@@ -826,6 +828,7 @@ func (s *Server) apiRoutes() *apiMux {
 	mux := newAPIMux()
 	s.registerSideRoutes(mux)
 	s.registerSharedBrowserRoutes(mux)
+	s.registerRevlabRoutes(mux)
 
 	// Auth routes — exempt from JWT check (handled in requireAuth)
 	s.handle(mux, "GET /api/auth/status", perm.Public, s.authStatus)

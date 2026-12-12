@@ -1,0 +1,50 @@
+# Optional reverse-engineering overlay. Add it to every Compose command:
+#   docker compose -f docker-compose.yml -f docker-compose.revlab.yml up -d
+# Desktop deployments append docker-compose.desktop.yml before this file.
+# Build the task-scoped static MCP image explicitly:
+#   docker compose -f docker-compose.yml -f docker-compose.revlab.yml --profile build-only build artex-mcp-revlab-static
+services:
+  artex:
+    environment:
+      ARTEX_REVLAB_ENABLED: ${ARTEX_REVLAB_ENABLED:-true}
+      ARTEX_REVLAB_HOSTD_URL: ${ARTEX_REVLAB_HOSTD_URL:-}
+      ARTEX_REVLAB_HOSTD_TOKEN: ${ARTEX_REVLAB_HOSTD_TOKEN:-}
+      ARTEX_REVLAB_HOST_ALLOWLIST: ${ARTEX_REVLAB_HOST_ALLOWLIST:-host.docker.internal}
+      # Required when connecting Remote HTTP MCP to a local/host revlab-hostd instance.
+      ARTEX_MCP_ALLOW_LOCAL: ${ARTEX_MCP_ALLOW_LOCAL:-1}
+
+  artex-runner:
+    environment:
+      # cmd/artex-runner reads ARTEX_MCP_PROFILES_FILE; there is currently no
+      # ARTEX_SANDBOX_MCP_PROFILES reader in the runner or sandbox packages.
+      ARTEX_MCP_PROFILES_FILE: ${ARTEX_MCP_PROFILES_FILE:-/etc/artex/mcp-profiles.revlab.json}
+    volumes:
+      - ./revlab/mcp-static/mcp-profiles.revlab.json:/etc/artex/mcp-profiles.revlab.json:ro
+
+  artex-mcp-revlab-static:
+    build:
+      context: .
+      dockerfile: Dockerfile.mcp-revlab-static
+      args:
+        INSTALL_HEAVY: ${ARTEX_REVLAB_INSTALL_HEAVY:-0}
+    image: artex-mcp-revlab-static:local
+    profiles: ["build-only"]
+
+  redroid:
+    image: redroid/redroid:12.0.0-latest@sha256:52332b2d74f337982d5ac281a8020ec297fb1ea05cbdcdaaa9c19a2065ae1adc
+    profiles: ["linux", "redroid"]
+    privileged: true
+    ports:
+      - "${ARTEX_REDROID_BIND_ADDR:-127.0.0.1}:${ARTEX_REDROID_ADB_PORT:-5555}:5555"
+    volumes:
+      - redroid-data:/data
+    networks:
+      - revlab-internal
+    restart: unless-stopped
+
+networks:
+  revlab-internal:
+    internal: true
+
+volumes:
+  redroid-data:

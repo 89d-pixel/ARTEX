@@ -1,0 +1,2148 @@
+package hostd
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	envFridaServerName = "REVLAB_FRIDA_SERVER_NAME"
+	envFridaServerDir  = "REVLAB_FRIDA_SERVER_DIR"
+	envFridaJavaBridge = "REVLAB_FRIDA_JAVA_BRIDGE"
+
+	defaultFridaServerName   = "frida-server"
+	defaultFridaRemoteDir    = "/data/local/tmp"
+	defaultFridaRemoteLog    = "/data/local/tmp/frida-server.log"
+	defaultFridaTraceSec     = 8
+	minFridaTraceSec         = 3
+	maxFridaTraceSec         = 30
+	maxFridaTraceTargets     = 64
+	fridaPushTimeout         = 60 * time.Second
+	fridaShellShortTimeout   = 8 * time.Second
+	fridaConnectCheckTimeout = 6 * time.Second
+
+	// frida-java-bridge bundle cache: <workspace_root>/frida-bridges/<bundle>.
+	javaBridgeOverrideKey  = "frida_java_bridge"
+	javaBridgeDirName      = "frida-bridges"
+	javaBridgeBundleName   = "frida-java-bridge.bundle.js"
+	javaBridgeEntryName    = "_entry.js"
+	javaBridgePackage      = "frida-java-bridge"
+	javaBridgeMaxBytes     = 10 << 20
+	javaBridgeFirstMajor   = 17
+	javaBridgeEntrySource  = "import Java from \"frida-java-bridge\";\nglobalThis.Java = Java;\n"
+	javaBridgeOfflineHint  = "set REVLAB_FRIDA_JAVA_BRIDGE (or tools.json overrides.frida_java_bridge) to a prebuilt bundle: frida-compile _entry.js -B iife -S -c -o frida-java-bridge.bundle.js"
+	fridaVersionPyOneLiner = "import frida; print(frida.__version__)"
+)
+
+var (
+	// Tunable in tests so polling/nudge paths stay fast and deterministic.
+	fridaStartPollTimeout     = 5 * time.Second
+	fridaStartPollInterval    = 300 * time.Millisecond
+	fridaLaunchPollTimeout    = 4 * time.Second
+	fridaLaunchPollInterval   = 300 * time.Millisecond
+	fridaForegroundNudgeDelay = 1500 * time.Millisecond
+
+	errFridaServerNotFound = errors.New("frida-server binary not found on device or host cache")
+
+	// Whole auto-build budget (frida-pm install + frida-compile); tunable in tests.
+	javaBridgeBuildTimeout = 45 * time.Second
+	// After a failed build (typically offline), skip retries for this long so
+	// every trace request does not pay the network timeout again.
+	javaBridgeRetryCooldown = 10 * time.Minute
+
+	// Serializes auto-builds process-wide: two concurrent traces must not run
+	// frida-pm in the same directory, and the loser reuses the winner's bundle.
+	javaBridgeBuildMu       sync.Mutex
+	javaBridgeBuildFailedAt = map[string]time.Time{}
+
+	reFridaServerName  = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+	reRemoteFridaPath  = regexp.MustCompile(`^/(?:data/local/tmp|system/bin)/[A-Za-z0-9._-]{1,128}$`)
+	reSemverPrefix     = regexp.MustCompile(`(\d+\.\d+\.\d+(?:[.-][A-Za-z0-9]+)?)`)
+	reTraceNodeID      = regexp.MustCompile(`^[A-Za-z0-9._:$!#/@()\[\];<>+ -]{0,512}$`)
+	reJavaClassName    = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_$.]{0,255}$`)
+	reJavaMethodName   = regexp.MustCompile(`^(?:[A-Za-z_$][A-Za-z0-9_$]{0,127}|<init>)$`)
+	reNativeModuleName = regexp.MustCompile(`^[A-Za-z0-9._+-]{1,128}$`)
+	reNativeSymbolName = regexp.MustCompile(`^[A-Za-z0-9_.@$+-]{1,256}$`)
+	reHexAddr          = regexp.MustCompile(`^0[xX][0-9a-fA-F]{1,16}$`)
+)
+
+// FridaEnsureResult is returned by ensureFridaServer and POST /v1/devices/{id}/frida/ensure.
+type FridaEnsureResult struct {
+	OK               bool   `json:"ok"`
+	DeviceID         string `json:"device_id"`
+	Running          bool   `json:"running"`
+	Started          bool   `json:"started"`
+	PID              int    `json:"pid,omitempty"`
+	DeviceABI        string `json:"device_abi,omitempty"`
+	HostFridaVersion string `json:"host_frida_version,omitempty"`
+	BinaryPath       string `json:"binary_path,omitempty"`
+	Message          string `json:"message,omitempty"`
+	Error            string `json:"error,omitempty"`
+}
+
+// FridaTraceTarget identifies a single call-graph method or native symbol to
+// observe in read-only mode during a bounded Frida trace window.
+type FridaTraceTarget struct {
+	NodeID string `json:"node_id"`
+	Name   string `json:"name"`
+	Lang   string `json:"lang"`
+	Pkg    string `json:"pkg,omitempty"`
+	Addr   string `json:"addr,omitempty"`
+}
+
+// FridaTraceRequest is the body of POST /v1/devices/{id}/frida/trace.
+type FridaTraceRequest struct {
+	Package         string             `json:"package"`
+	Targets         []FridaTraceTarget `json:"targets,omitempty"`
+	DurationSec     int                `json:"duration_sec,omitempty"`
+	LaunchIfStopped bool               `json:"launch_if_stopped,omitempty"`
+}
+
+// FridaTraceHit summarizes real runtime hits observed on one method or symbol.
+type FridaTraceHit struct {
+	NodeID     string `json:"node_id,omitempty"`
+	Name       string `json:"name"`
+	HitCount   int64  `json:"hit_count"`
+	SampleArgs string `json:"sample_args,omitempty"`
+	SampleRet  string `json:"sample_ret,omitempty"`
+}
+
+// FridaTraceResult is returned by POST /v1/devices/{id}/frida/trace.
+type FridaTraceResult struct {
+	OK           bool            `json:"ok"`
+	DeviceID     string          `json:"device_id"`
+	Package      string          `json:"package"`
+	PID          int             `json:"pid,omitempty"`
+	FridaStarted bool            `json:"frida_started"`
+	DurationMs   int64           `json:"duration_ms"`
+	HookedCount  int             `json:"hooked_count"`
+	Hits         []FridaTraceHit `json:"hits"`
+	Warnings     []string        `json:"warnings,omitempty"`
+	Error        string          `json:"error,omitempty"`
+	// JavaBridgeReady reports whether the agent saw a usable global Java
+	// (Frida 16 built-in, or Frida 17 + frida-java-bridge bundle) inside an ART process.
+	JavaBridgeReady bool `json:"java_bridge_ready"`
+	// JavaHookedCount is the Java-layer subset of HookedCount.
+	JavaHookedCount int `json:"java_hooked_count,omitempty"`
+}
+
+type sanitizedTraceTarget struct {
+	NodeID string `json:"node_id"`
+	Name   string `json:"name"`
+	Lang   string `json:"lang"` // "java" or "native"
+	Class  string `json:"class,omitempty"`
+	Method string `json:"method,omitempty"`
+	Module string `json:"module,omitempty"`
+	Symbol string `json:"symbol,omitempty"`
+	Addr   string `json:"addr,omitempty"`
+}
+
+type fridaTracePayload struct {
+	DeviceID    string                 `json:"device_id"`
+	Package     string                 `json:"package"`
+	PID         int                    `json:"pid"`
+	DurationSec int                    `json:"duration_sec"`
+	Targets     []sanitizedTraceTarget `json:"targets"`
+	// JavaBridgePath is a host-local frida-java-bridge iife bundle prepended to
+	// the agent on Frida >= 17; empty means "rely on built-in Java (Frida 16)".
+	JavaBridgePath string `json:"java_bridge_path,omitempty"`
+}
+
+type fridaTraceScriptOutput struct {
+	OK              bool            `json:"ok"`
+	HookedCount     int             `json:"hooked_count"`
+	JavaHookedCount int             `json:"java_hooked_count"`
+	JavaBridgeReady bool            `json:"java_bridge_ready"`
+	Hits            []FridaTraceHit `json:"hits"`
+	Warnings        []string        `json:"warnings,omitempty"`
+	Error           string          `json:"error,omitempty"`
+}
+
+// ---------- HTTP Handlers ----------
+
+// handleDeviceFridaEnsure implements POST /v1/devices/{id}/frida/ensure.
+func (s *Server) handleDeviceFridaEnsure(w http.ResponseWriter, r *http.Request) {
+	deviceID, _, ok := s.adbForDevice(w, r)
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
+	defer cancel()
+
+	res, err := s.ensureFridaServer(ctx, deviceID)
+	if err != nil || !res.OK {
+		status := http.StatusBadGateway
+		switch {
+		case errors.Is(err, errADBNotFound):
+			status = http.StatusServiceUnavailable
+		case errors.Is(err, errFridaServerNotFound):
+			status = http.StatusNotFound
+		case errors.Is(err, context.DeadlineExceeded):
+			status = http.StatusGatewayTimeout
+		}
+		if res.Error == "" && err != nil {
+			res.Error = err.Error()
+		}
+		if res.DeviceID == "" {
+			res.DeviceID = deviceID
+		}
+		writeJSON(w, status, res)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// handleDeviceFridaTrace implements POST /v1/devices/{id}/frida/trace.
+func (s *Server) handleDeviceFridaTrace(w http.ResponseWriter, r *http.Request) {
+	deviceID, adbPath, ok := s.adbForDevice(w, r)
+	if !ok {
+		return
+	}
+	var req FridaTraceRequest
+	if err := decodeJSONBody(r, &req, maxJSONBodyBytes); err != nil && !errors.Is(err, io.EOF) {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+		return
+	}
+	pkg := strings.TrimSpace(req.Package)
+	if err := validatePackageName(pkg); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	durationSec := req.DurationSec
+	if durationSec == 0 {
+		durationSec = defaultFridaTraceSec
+	}
+	if durationSec < minFridaTraceSec || durationSec > maxFridaTraceSec {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("duration_sec must be between %d and %d", minFridaTraceSec, maxFridaTraceSec))
+		return
+	}
+	if len(req.Targets) > maxFridaTraceTargets {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("targets exceeds maximum of %d items", maxFridaTraceTargets))
+		return
+	}
+	sanitized, err := sanitizeTraceTargets(req.Targets)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	totalTimeout := time.Duration(durationSec)*time.Second + 90*time.Second
+	ctx, cancel := context.WithTimeout(r.Context(), totalTimeout)
+	defer cancel()
+
+	start := time.Now()
+	ensureRes, err := s.ensureFridaServer(ctx, deviceID)
+	if err != nil || !ensureRes.OK {
+		status := http.StatusBadGateway
+		if errors.Is(err, errFridaServerNotFound) {
+			status = http.StatusNotFound
+		} else if errors.Is(err, errADBNotFound) {
+			status = http.StatusServiceUnavailable
+		}
+		errMsg := ensureRes.Error
+		if errMsg == "" && err != nil {
+			errMsg = err.Error()
+		}
+		writeJSON(w, status, FridaTraceResult{
+			OK:         false,
+			DeviceID:   deviceID,
+			Package:    pkg,
+			DurationMs: time.Since(start).Milliseconds(),
+			Hits:       []FridaTraceHit{},
+			Error:      "ensure frida-server failed: " + errMsg,
+		})
+		return
+	}
+
+	pid, launchedErr, launchStatus := s.resolveOrLaunchPackagePID(ctx, adbPath, deviceID, pkg, req.LaunchIfStopped)
+	if launchedErr != nil {
+		writeJSON(w, launchStatus, FridaTraceResult{
+			OK:           false,
+			DeviceID:     deviceID,
+			Package:      pkg,
+			FridaStarted: ensureRes.Started,
+			DurationMs:   time.Since(start).Milliseconds(),
+			Hits:         []FridaTraceHit{},
+			Error:        launchedErr.Error(),
+		})
+		return
+	}
+
+	pyPath := s.resolveFridaPython()
+	if pyPath == "" {
+		writeJSON(w, http.StatusServiceUnavailable, FridaTraceResult{
+			OK:           false,
+			DeviceID:     deviceID,
+			Package:      pkg,
+			PID:          pid,
+			FridaStarted: ensureRes.Started,
+			DurationMs:   time.Since(start).Milliseconds(),
+			Hits:         []FridaTraceHit{},
+			Error:        "host Python with frida module not detected; set REVLAB_PYTHON or install frida in host Python",
+		})
+		return
+	}
+
+	// Frida 17 dropped the built-in global Java; locate (or build once) a
+	// frida-java-bridge bundle. Failure only degrades Java hooks to a warning.
+	var hostWarnings []string
+	bridgePath, bridgeWarn := resolveOrPrepareJavaBridge(ctx, s.cfg, s.runTool, s.Snapshot(), pyPath, javaBridgeNeed{
+		HostFridaVersion: ensureRes.HostFridaVersion,
+		HasJavaTargets:   hasJavaTraceTarget(sanitized),
+	})
+	if bridgeWarn != "" {
+		hostWarnings = append(hostWarnings, bridgeWarn)
+	}
+
+	payload := fridaTracePayload{
+		DeviceID:       deviceID,
+		Package:        pkg,
+		PID:            pid,
+		DurationSec:    durationSec,
+		Targets:        sanitized,
+		JavaBridgePath: bridgePath,
+	}
+	payloadBytes, err := json.Marshal(payload)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "marshal trace config: "+err.Error())
+		return
+	}
+
+	// Best-effort lightweight foreground activation during real device runs so
+	// idle apps get a chance to invoke lifecycle methods without fabricating hits.
+	nudgeCtx, nudgeCancel := context.WithCancel(ctx)
+	var nudgeWG sync.WaitGroup
+	if s.cfg.CommandRunner == nil && fridaForegroundNudgeDelay > 0 {
+		nudgeWG.Add(1)
+		go func() {
+			defer nudgeWG.Done()
+			timer := time.NewTimer(fridaForegroundNudgeDelay)
+			defer timer.Stop()
+			select {
+			case <-nudgeCtx.Done():
+				return
+			case <-timer.C:
+				_, _ = s.adbShell(nudgeCtx, adbPath, deviceID, 5*time.Second,
+					"monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1")
+			}
+		}()
+	}
+
+	execTimeout := time.Duration(durationSec)*time.Second + 20*time.Second
+	execRes, execErr := s.runTool(ctx, ToolExecRequest{
+		Binary:  pyPath,
+		Args:    []string{"-c", fridaTracePythonScript},
+		Stdin:   payloadBytes,
+		Timeout: execTimeout,
+	})
+	nudgeCancel()
+	nudgeWG.Wait()
+
+	durMs := time.Since(start).Milliseconds()
+	if execErr != nil {
+		status := http.StatusBadGateway
+		if errors.Is(execErr, context.DeadlineExceeded) {
+			status = http.StatusGatewayTimeout
+		}
+		writeJSON(w, status, FridaTraceResult{
+			OK:           false,
+			DeviceID:     deviceID,
+			Package:      pkg,
+			PID:          pid,
+			FridaStarted: ensureRes.Started,
+			DurationMs:   durMs,
+			Hits:         []FridaTraceHit{},
+			Warnings:     hostWarnings,
+			Error:        fmt.Sprintf("frida trace execution failed: %v (%s)", execErr, firstLine(execRes.Stderr, execRes.Stdout)),
+		})
+		return
+	}
+
+	parsed, parseErr := parseFridaTraceOutput(execRes.Stdout)
+	if parseErr != nil {
+		writeJSON(w, http.StatusBadGateway, FridaTraceResult{
+			OK:           false,
+			DeviceID:     deviceID,
+			Package:      pkg,
+			PID:          pid,
+			FridaStarted: ensureRes.Started,
+			DurationMs:   durMs,
+			Hits:         []FridaTraceHit{},
+			Warnings:     hostWarnings,
+			Error:        fmt.Sprintf("frida trace exited %d: %s", execRes.ExitCode, firstLine(execRes.Stderr, execRes.Stdout, parseErr.Error())),
+		})
+		return
+	}
+	if !parsed.OK || execRes.ExitCode != 0 {
+		errMsg := parsed.Error
+		if errMsg == "" {
+			errMsg = fmt.Sprintf("frida trace exited %d: %s", execRes.ExitCode, firstLine(execRes.Stderr, execRes.Stdout))
+		}
+		writeJSON(w, http.StatusBadGateway, FridaTraceResult{
+			OK:              false,
+			DeviceID:        deviceID,
+			Package:         pkg,
+			PID:             pid,
+			FridaStarted:    ensureRes.Started,
+			DurationMs:      durMs,
+			HookedCount:     parsed.HookedCount,
+			Hits:            nonNilHits(parsed.Hits),
+			Warnings:        mergeTraceWarnings(hostWarnings, parsed.Warnings),
+			Error:           errMsg,
+			JavaBridgeReady: parsed.JavaBridgeReady,
+			JavaHookedCount: parsed.JavaHookedCount,
+		})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, FridaTraceResult{
+		OK:              true,
+		DeviceID:        deviceID,
+		Package:         pkg,
+		PID:             pid,
+		FridaStarted:    ensureRes.Started,
+		DurationMs:      durMs,
+		HookedCount:     parsed.HookedCount,
+		Hits:            nonNilHits(parsed.Hits),
+		Warnings:        mergeTraceWarnings(hostWarnings, parsed.Warnings),
+		JavaBridgeReady: parsed.JavaBridgeReady,
+		JavaHookedCount: parsed.JavaHookedCount,
+	})
+}
+
+// ---------- Core ensureFridaServer Logic ----------
+
+// ensureFridaServer ensures frida-server is running on an authorized ADB device:
+//  1. Checks if frida-server is already running (pidof / ps -A), while probing
+//     device ABI and host Frida version.
+//  2. If not running, looks for a usable binary on-device (/data/local/tmp/frida-server*,
+//     /system/bin/frida-server), then in configured host caches (tools.json override,
+//     REVLAB_FRIDA_SERVER_DIR, <workspace_root>/frida-servers) and pushes it via adb.
+//  3. Starts frida-server detached (direct if uid=0, else su -c / su 0 sh -c),
+//     polls up to 5s for a live PID, and runs a lightweight host frida check when available.
+func (s *Server) ensureFridaServer(ctx context.Context, deviceID string) (FridaEnsureResult, error) {
+	res := FridaEnsureResult{DeviceID: deviceID}
+	if err := validateDeviceID(deviceID); err != nil {
+		res.Error = err.Error()
+		return res, err
+	}
+	adbPath := s.toolPath("adb")
+	if adbPath == "" {
+		res.Error = errADBNotFound.Error()
+		return res, errADBNotFound
+	}
+	serverName, err := resolvedFridaServerName()
+	if err != nil {
+		res.Error = err.Error()
+		return res, err
+	}
+
+	// Step 1: Probe device ABI, host Frida version, and whether frida-server is running.
+	res.DeviceABI = s.probeDeviceABI(ctx, adbPath, deviceID)
+	res.HostFridaVersion = s.detectHostFridaVersion(ctx)
+
+	if pid, procName := s.findRunningFridaServer(ctx, adbPath, deviceID, serverName); pid > 0 {
+		res.OK = true
+		res.Running = true
+		res.Started = false
+		res.PID = pid
+		res.BinaryPath = s.resolveRunningFridaPath(ctx, adbPath, deviceID, pid, procName, serverName)
+		res.Message = "already running"
+		return res, nil
+	}
+
+	// Step 2: Locate usable binary on device or in host local cache.
+	remoteBin := s.findDeviceFridaServer(ctx, adbPath, deviceID, serverName, res.HostFridaVersion, res.DeviceABI)
+	pushed := false
+	if remoteBin == "" {
+		localBin := s.findHostCachedFridaServer(serverName, res.HostFridaVersion, res.DeviceABI)
+		if localBin == "" {
+			archHint := fridaArchForABI(res.DeviceABI)
+			if archHint == "" {
+				archHint = "arm64"
+			}
+			verHint := res.HostFridaVersion
+			if verHint == "" {
+				verHint = "<host-frida-version>"
+			}
+			abiDisplay := res.DeviceABI
+			if abiDisplay == "" {
+				abiDisplay = "unknown"
+			}
+			msg := fmt.Sprintf(
+				"frida-server not found on device (/data/local/tmp/%s*, /system/bin/%s) or host cache; expected host Frida version %s for device ABI %s (e.g. frida-server-%s-android-%s). Configure %s, place the binary in <workspace_root>/frida-servers, or set overrides.frida_server in tools.json",
+				serverName, serverName, verHint, abiDisplay, verHint, archHint, envFridaServerDir,
+			)
+			res.Error = msg
+			res.Message = msg
+			return res, fmt.Errorf("%w: %s", errFridaServerNotFound, msg)
+		}
+
+		targetRemote := defaultFridaRemoteDir + "/" + serverName
+		pushRes, pushErr := s.runTool(ctx, ToolExecRequest{
+			Binary:  adbPath,
+			Args:    []string{"-s", deviceID, "push", localBin, targetRemote},
+			Timeout: fridaPushTimeout,
+		})
+		if pushErr != nil {
+			res.Error = fmt.Sprintf("adb push %s to %s failed: %v", filepath.Base(localBin), targetRemote, pushErr)
+			return res, fmt.Errorf("%s: %w", res.Error, pushErr)
+		}
+		if pushRes.ExitCode != 0 {
+			res.Error = fmt.Sprintf("adb push %s to %s exited %d: %s", filepath.Base(localBin), targetRemote, pushRes.ExitCode, firstLine(pushRes.Stderr, pushRes.Stdout))
+			return res, errors.New(res.Error)
+		}
+		remoteBin = targetRemote
+		pushed = true
+	}
+
+	if !reRemoteFridaPath.MatchString(remoteBin) {
+		res.Error = fmt.Sprintf("refusing unsafe remote frida-server path %q", remoteBin)
+		return res, errors.New(res.Error)
+	}
+	res.BinaryPath = remoteBin
+
+	// Ensure executable permission on /data/local/tmp binaries.
+	if strings.HasPrefix(remoteBin, defaultFridaRemoteDir+"/") {
+		chmodRes, chmodErr := s.adbShell(ctx, adbPath, deviceID, fridaShellShortTimeout, "chmod", "0755", remoteBin)
+		if chmodErr != nil {
+			res.Error = fmt.Sprintf("chmod 0755 %s failed: %v", remoteBin, chmodErr)
+			return res, fmt.Errorf("%s: %w", res.Error, chmodErr)
+		}
+		if chmodRes.ExitCode != 0 {
+			res.Error = fmt.Sprintf("chmod 0755 %s exited %d: %s", remoteBin, chmodRes.ExitCode, firstLine(chmodRes.Stderr, chmodRes.Stdout))
+			return res, errors.New(res.Error)
+		}
+	}
+
+	// Step 3: Start frida-server detached as root and poll up to 5s for a live PID.
+	isRoot := s.isADBShellRoot(ctx, adbPath, deviceID)
+	launchCmd := fmt.Sprintf("nohup %s -D >%s 2>&1 </dev/null &", remoteBin, defaultFridaRemoteLog)
+	if err := s.launchRemoteFridaServer(ctx, adbPath, deviceID, isRoot, launchCmd); err != nil {
+		res.Error = err.Error()
+		return res, err
+	}
+
+	binBase := filepath.Base(remoteBin)
+	pid := s.waitForFridaServerPID(ctx, adbPath, deviceID, serverName, binBase)
+	if pid <= 0 {
+		logTail := ""
+		if tailRes, err := s.adbShell(ctx, adbPath, deviceID, 4*time.Second, "tail", "-n", "12", defaultFridaRemoteLog); err == nil {
+			logTail = strings.TrimSpace(combinedOutput(tailRes))
+		}
+		if logTail != "" {
+			res.Error = fmt.Sprintf("frida-server did not stay running within %s (log: %s)", fridaStartPollTimeout, truncateStr(logTail, 512))
+		} else {
+			res.Error = fmt.Sprintf("frida-server did not start within %s", fridaStartPollTimeout)
+		}
+		return res, errors.New(res.Error)
+	}
+
+	res.OK = true
+	res.Running = true
+	res.Started = true
+	res.PID = pid
+
+	connNote := s.verifyHostFridaConnectivity(ctx, deviceID)
+	switch {
+	case pushed && connNote != "":
+		res.Message = "pushed and started; " + connNote
+	case pushed:
+		res.Message = "pushed and started"
+	case connNote != "":
+		res.Message = "started; " + connNote
+	default:
+		res.Message = "started"
+	}
+	return res, nil
+}
+
+func resolvedFridaServerName() (string, error) {
+	name := envValue(envFridaServerName)
+	if name == "" {
+		return defaultFridaServerName, nil
+	}
+	if !reFridaServerName.MatchString(name) || strings.Contains(name, "..") {
+		return "", fmt.Errorf("invalid %s %q (allowed: [A-Za-z0-9._-], max 64 chars)", envFridaServerName, name)
+	}
+	return name, nil
+}
+
+func (s *Server) probeDeviceABI(ctx context.Context, adbPath, deviceID string) string {
+	res, err := s.adbShell(ctx, adbPath, deviceID, 5*time.Second, "getprop", "ro.product.cpu.abi")
+	if err != nil || res.ExitCode != 0 {
+		return ""
+	}
+	abi := strings.TrimSpace(res.Stdout)
+	if reDeviceABI.MatchString(abi) {
+		return abi
+	}
+	return ""
+}
+
+func (s *Server) detectHostFridaVersion(ctx context.Context) string {
+	if fridaBin := s.toolPath("frida"); fridaBin != "" {
+		if res, err := s.runTool(ctx, ToolExecRequest{
+			Binary:  fridaBin,
+			Args:    []string{"--version"},
+			Timeout: 5 * time.Second,
+		}); err == nil && res.ExitCode == 0 {
+			if ver := parseSemver(firstNonEmpty(res.Stdout, res.Stderr)); ver != "" {
+				return ver
+			}
+		}
+	}
+	if pyPath := s.resolveFridaPython(); pyPath != "" {
+		if res, err := s.runTool(ctx, ToolExecRequest{
+			Binary:  pyPath,
+			Args:    []string{"-c", "import frida; print(frida.__version__)"},
+			Timeout: 5 * time.Second,
+		}); err == nil && res.ExitCode == 0 {
+			if ver := parseSemver(res.Stdout); ver != "" {
+				return ver
+			}
+		}
+	}
+	return ""
+}
+
+func parseSemver(s string) string {
+	m := reSemverPrefix.FindStringSubmatch(strings.TrimSpace(s))
+	if len(m) >= 2 {
+		return m[1]
+	}
+	return ""
+}
+
+func parseFirstPID(out string) int {
+	for _, f := range strings.Fields(out) {
+		if pid, err := strconv.Atoi(f); err == nil && pid > 0 {
+			return pid
+		}
+	}
+	return 0
+}
+
+func (s *Server) findRunningFridaServer(ctx context.Context, adbPath, deviceID, serverName string) (int, string) {
+	if res, err := s.adbShell(ctx, adbPath, deviceID, 5*time.Second, "pidof", serverName); err == nil && res.ExitCode == 0 {
+		if pid := parseFirstPID(res.Stdout); pid > 0 {
+			return pid, serverName
+		}
+	}
+	procs := s.deviceProcesses(ctx, adbPath, deviceID)
+	return matchFridaProcess(procs, serverName)
+}
+
+func matchFridaProcess(procs []deviceProcess, serverName string) (int, string) {
+	want := strings.ToLower(serverName)
+	for _, p := range procs {
+		base := strings.ToLower(filepath.Base(p.Name))
+		if base == want || strings.HasPrefix(base, want+"-") {
+			return p.PID, filepath.Base(p.Name)
+		}
+	}
+	if want == defaultFridaServerName {
+		for _, p := range procs {
+			base := strings.ToLower(filepath.Base(p.Name))
+			if strings.Contains(base, "frida-server") {
+				return p.PID, filepath.Base(p.Name)
+			}
+		}
+	}
+	return 0, ""
+}
+
+func (s *Server) resolveRunningFridaPath(ctx context.Context, adbPath, deviceID string, pid int, procName, serverName string) string {
+	if res, err := s.adbShell(ctx, adbPath, deviceID, 4*time.Second, "readlink", fmt.Sprintf("/proc/%d/exe", pid)); err == nil && res.ExitCode == 0 {
+		p := strings.TrimSpace(res.Stdout)
+		if reRemoteFridaPath.MatchString(p) {
+			return p
+		}
+	}
+	name := firstNonEmpty(procName, serverName)
+	if reFridaServerName.MatchString(name) {
+		return defaultFridaRemoteDir + "/" + name
+	}
+	return defaultFridaRemoteDir + "/" + defaultFridaServerName
+}
+
+func (s *Server) findDeviceFridaServer(ctx context.Context, adbPath, deviceID, serverName, hostVer, deviceABI string) string {
+	if res, err := s.adbShell(ctx, adbPath, deviceID, fridaShellShortTimeout, "ls", "-1", defaultFridaRemoteDir); err == nil && res.ExitCode == 0 {
+		if picked := pickDeviceTmpFridaBinary(res.Stdout, serverName, hostVer, deviceABI); picked != "" {
+			return defaultFridaRemoteDir + "/" + picked
+		}
+	}
+	sysCandidates := []string{"/system/bin/" + serverName}
+	if serverName != defaultFridaServerName {
+		sysCandidates = append(sysCandidates, "/system/bin/"+defaultFridaServerName)
+	}
+	for _, cand := range sysCandidates {
+		if !reRemoteFridaPath.MatchString(cand) {
+			continue
+		}
+		if res, err := s.adbShell(ctx, adbPath, deviceID, 5*time.Second, "ls", "-1", cand); err == nil && res.ExitCode == 0 {
+			out := strings.TrimSpace(res.Stdout)
+			if out == cand || strings.HasSuffix(out, "/"+filepath.Base(cand)) {
+				return cand
+			}
+		}
+	}
+	return ""
+}
+
+func pickDeviceTmpFridaBinary(lsOutput, serverName, hostVer, deviceABI string) string {
+	var names []string
+	for _, raw := range strings.Split(strings.ReplaceAll(lsOutput, "\r\n", "\n"), "\n") {
+		entry := strings.TrimSpace(raw)
+		if entry == "" || strings.ContainsAny(entry, " \t:/\\") || !reFridaServerName.MatchString(entry) {
+			continue
+		}
+		if isIgnoredFridaFilename(entry) {
+			continue
+		}
+		if entry == serverName {
+			return entry
+		}
+		names = append(names, entry)
+	}
+	if serverName != defaultFridaServerName {
+		for _, n := range names {
+			if n == defaultFridaServerName {
+				return n
+			}
+		}
+	}
+	return pickBestFridaCandidate(names, serverName, hostVer, deviceABI)
+}
+
+func (s *Server) findHostCachedFridaServer(serverName, hostVer, deviceABI string) string {
+	snap := s.Snapshot()
+
+	// Check explicit override in tools.json (snapshot config, ToolPaths, or disk).
+	override := strings.TrimSpace(snap.config.Overrides["frida_server"])
+	if override == "" {
+		override = strings.TrimSpace(snap.ToolPaths["frida_server"])
+	}
+	if override == "" {
+		if cfgPath, err := toolsConfigPath(s.cfg); err == nil {
+			if tc, err := loadToolConfig(cfgPath); err == nil {
+				override = strings.TrimSpace(tc.Overrides["frida_server"])
+			}
+		}
+	}
+
+	var dirs []string
+	if override != "" {
+		if info, err := os.Stat(override); err == nil {
+			if info.Mode().IsRegular() && info.Size() > 0 {
+				return override
+			}
+			if info.IsDir() {
+				dirs = append(dirs, override)
+			}
+		}
+	}
+	if envDir := envValue(envFridaServerDir); envDir != "" {
+		if info, err := os.Stat(envDir); err == nil {
+			if info.Mode().IsRegular() && info.Size() > 0 {
+				return envDir
+			}
+			if info.IsDir() {
+				dirs = append(dirs, envDir)
+			}
+		}
+	}
+	if root := strings.TrimSpace(s.cfg.WorkspaceRoot); root != "" {
+		wsDir := filepath.Join(root, "frida-servers")
+		if dirExists(wsDir) {
+			dirs = append(dirs, wsDir)
+		}
+	}
+
+	for _, dir := range dirs {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		var names []string
+		for _, ent := range entries {
+			if ent.IsDir() {
+				continue
+			}
+			name := ent.Name()
+			if isIgnoredFridaFilename(name) {
+				continue
+			}
+			info, err := ent.Info()
+			if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+				continue
+			}
+			names = append(names, name)
+		}
+		if best := pickBestFridaCandidate(names, serverName, hostVer, deviceABI); best != "" {
+			return filepath.Join(dir, best)
+		}
+	}
+	return ""
+}
+
+func isIgnoredFridaFilename(name string) bool {
+	lower := strings.ToLower(name)
+	for _, suffix := range []string{".log", ".xz", ".gz", ".bz2", ".zip", ".tar", ".tgz", ".txt", ".md", ".json", ".sha256", ".sig", ".tmp", ".bak", ".part"} {
+		if strings.HasSuffix(lower, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func fridaArchForABI(abi string) string {
+	switch strings.ToLower(strings.TrimSpace(abi)) {
+	case "arm64-v8a", "arm64", "aarch64":
+		return "arm64"
+	case "armeabi-v7a", "armeabi", "arm":
+		return "arm"
+	case "x86_64", "amd64":
+		return "x86_64"
+	case "x86", "i386", "i686":
+		return "x86"
+	default:
+		return ""
+	}
+}
+
+func detectFilenameArch(name string) string {
+	lower := strings.ToLower(name)
+	switch {
+	case strings.Contains(lower, "arm64") || strings.Contains(lower, "aarch64"):
+		return "arm64"
+	case strings.Contains(lower, "x86_64") || strings.Contains(lower, "amd64"):
+		return "x86_64"
+	case strings.Contains(lower, "android-arm") || strings.HasSuffix(lower, "-arm") || strings.Contains(lower, "armeabi"):
+		return "arm"
+	case strings.Contains(lower, "android-x86") || strings.HasSuffix(lower, "-x86"):
+		return "x86"
+	default:
+		return ""
+	}
+}
+
+func pickBestFridaCandidate(names []string, serverName, hostVer, deviceABI string) string {
+	wantArch := fridaArchForABI(deviceABI)
+	wantMajor := ""
+	if hostVer != "" {
+		if maj, _, ok := strings.Cut(hostVer, "."); ok && maj != "" {
+			wantMajor = maj + "."
+		}
+	}
+	lowServer := strings.ToLower(serverName)
+
+	type scored struct {
+		name  string
+		score int
+	}
+	var cands []scored
+	for _, n := range names {
+		low := strings.ToLower(n)
+		if !(low == lowServer || strings.HasPrefix(low, lowServer+"-") || low == defaultFridaServerName || strings.HasPrefix(low, defaultFridaServerName+"-")) {
+			continue
+		}
+		fileArch := detectFilenameArch(low)
+		if wantArch != "" && fileArch != "" && fileArch != wantArch {
+			continue
+		}
+		score := 1
+		if wantArch != "" && fileArch == wantArch {
+			score += 100
+		}
+		if hostVer != "" && strings.Contains(low, strings.ToLower(hostVer)) {
+			score += 50
+		} else if wantMajor != "" && strings.Contains(low, "-"+wantMajor) {
+			score += 20
+		}
+		if low == lowServer {
+			score += 15
+		} else if low == defaultFridaServerName {
+			score += 10
+		}
+		cands = append(cands, scored{name: n, score: score})
+	}
+	if len(cands) == 0 {
+		return ""
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].score != cands[j].score {
+			return cands[i].score > cands[j].score
+		}
+		return cands[i].name > cands[j].name
+	})
+	return cands[0].name
+}
+
+func (s *Server) isADBShellRoot(ctx context.Context, adbPath, deviceID string) bool {
+	res, err := s.adbShell(ctx, adbPath, deviceID, 5*time.Second, "id")
+	if err != nil || res.ExitCode != 0 {
+		return false
+	}
+	return strings.Contains(res.Stdout, "uid=0")
+}
+
+func (s *Server) launchRemoteFridaServer(ctx context.Context, adbPath, deviceID string, isRoot bool, launchCmd string) error {
+	// adb shell joins arguments with spaces before passing them to Android's /system/bin/sh,
+	// so the command passed to `sh -c` / `su -c` must be single-quoted.
+	quoted := "'" + strings.ReplaceAll(launchCmd, "'", `'\''`) + "'"
+	if isRoot {
+		res, err := s.adbShell(ctx, adbPath, deviceID, fridaShellShortTimeout, "sh", "-c", quoted)
+		if err != nil {
+			return fmt.Errorf("start frida-server as root failed: %w", err)
+		}
+		if res.ExitCode != 0 {
+			return fmt.Errorf("start frida-server as root exited %d: %s", res.ExitCode, firstLine(res.Stderr, res.Stdout))
+		}
+		return nil
+	}
+
+	attempts := [][]string{
+		{"su", "-c", quoted},
+		{"su", "0", "sh", "-c", quoted},
+	}
+	var lastErr string
+	for _, argv := range attempts {
+		res, err := s.adbShell(ctx, adbPath, deviceID, fridaShellShortTimeout, argv...)
+		if err == nil && res.ExitCode == 0 {
+			return nil
+		}
+		if err != nil {
+			lastErr = err.Error()
+		} else {
+			lastErr = fmt.Sprintf("exit %d: %s", res.ExitCode, firstLine(res.Stderr, res.Stdout))
+		}
+	}
+	return fmt.Errorf("start frida-server via su failed (%s)", lastErr)
+}
+
+func (s *Server) waitForFridaServerPID(ctx context.Context, adbPath, deviceID, serverName, binBase string) int {
+	deadline := time.Now().Add(fridaStartPollTimeout)
+	for {
+		if pid, _ := s.findRunningFridaServer(ctx, adbPath, deviceID, serverName); pid > 0 {
+			return pid
+		}
+		if binBase != "" && binBase != serverName {
+			if pid, _ := s.findRunningFridaServer(ctx, adbPath, deviceID, binBase); pid > 0 {
+				return pid
+			}
+		}
+		if time.Now().After(deadline) {
+			return 0
+		}
+		wait := fridaStartPollInterval
+		if rem := time.Until(deadline); rem < wait {
+			wait = rem
+		}
+		select {
+		case <-ctx.Done():
+			return 0
+		case <-time.After(wait):
+		}
+	}
+}
+
+func (s *Server) verifyHostFridaConnectivity(ctx context.Context, deviceID string) string {
+	// Prefer frida-ps sitting beside the detected frida binary, else Python frida API.
+	if fridaBin := s.toolPath("frida"); fridaBin != "" {
+		fridaPSName := "frida-ps"
+		if runtime.GOOS == "windows" {
+			fridaPSName = "frida-ps.exe"
+		}
+		cand := filepath.Join(filepath.Dir(fridaBin), fridaPSName)
+		if fileExists(cand) {
+			res, err := s.runTool(ctx, ToolExecRequest{
+				Binary:  cand,
+				Args:    []string{"-D", deviceID},
+				Timeout: fridaConnectCheckTimeout,
+			})
+			if err == nil && res.ExitCode == 0 {
+				return "frida connectivity verified"
+			}
+			return "pid verified (host frida-ps check warning)"
+		}
+	}
+	if pyPath := s.resolveFridaPython(); pyPath != "" {
+		res, err := s.runTool(ctx, ToolExecRequest{
+			Binary:  pyPath,
+			Args:    []string{"-c", fridaConnectivityPythonScript, deviceID},
+			Timeout: fridaConnectCheckTimeout,
+		})
+		if err == nil && res.ExitCode == 0 {
+			return "frida connectivity verified"
+		}
+		return "pid verified (host frida check warning)"
+	}
+	return ""
+}
+
+// ---------- Host Python Lookup ----------
+
+// resolveFridaPython searches for a host Python interpreter with frida in order:
+//  1. snap.PythonPath (and ToolPaths["frida_python"])
+//  2. REVLAB_PYTHON environment variable
+//  3. python3/python sibling next to ToolPaths["frida"]
+//  4. python3 (or python on Windows) on PATH
+func (s *Server) resolveFridaPython() string {
+	snap := s.Snapshot()
+	if p := strings.TrimSpace(snap.PythonPath); p != "" {
+		return p
+	}
+	if p := strings.TrimSpace(snap.ToolPaths["frida_python"]); p != "" {
+		return p
+	}
+	if p := envValue(envRevlabPython); p != "" {
+		if fileExists(p) || s.cfg.CommandRunner != nil {
+			return p
+		}
+	}
+	if fridaBin := strings.TrimSpace(snap.ToolPaths["frida"]); fridaBin != "" {
+		dir := filepath.Dir(fridaBin)
+		names := []string{"python3", "python"}
+		if runtime.GOOS == "windows" {
+			names = []string{"python.exe", "python3.exe"}
+		}
+		for _, name := range names {
+			cand := filepath.Join(dir, name)
+			if fileExists(cand) {
+				return cand
+			}
+		}
+		if s.cfg.CommandRunner != nil {
+			return filepath.Join(dir, names[0])
+		}
+	}
+	for _, name := range []string{"python3", "python"} {
+		if p, err := exec.LookPath(name); err == nil && p != "" {
+			return p
+		}
+	}
+	return ""
+}
+
+// ---------- frida-java-bridge (Frida 17+) ----------
+
+// javaBridgeNeed carries what the trace request already knows, so bridge
+// preparation neither re-probes the host Frida version nor builds for
+// native-only traces.
+type javaBridgeNeed struct {
+	// HostFridaVersion comes from ensureFridaServer; when empty it is probed
+	// through pythonPath (the interpreter that actually runs the agent).
+	HostFridaVersion string
+	HasJavaTargets   bool
+}
+
+type toolRunnerFunc func(ctx context.Context, req ToolExecRequest) (ToolExecResult, error)
+
+func hasJavaTraceTarget(targets []sanitizedTraceTarget) bool {
+	for _, t := range targets {
+		if t.Lang == "java" {
+			return true
+		}
+	}
+	return false
+}
+
+func mergeTraceWarnings(host, agent []string) []string {
+	if len(host) == 0 {
+		return agent
+	}
+	out := make([]string, 0, len(host)+len(agent))
+	out = append(out, host...)
+	return append(out, agent...)
+}
+
+// fridaMajorVersion returns the leading integer of a semver string, or 0.
+func fridaMajorVersion(ver string) int {
+	ver = parseSemver(ver)
+	if ver == "" {
+		return 0
+	}
+	major, err := strconv.Atoi(strings.SplitN(ver, ".", 2)[0])
+	if err != nil {
+		return 0
+	}
+	return major
+}
+
+// usableJavaBridgeBundle accepts only a regular, non-empty file within the
+// size cap the Python loader also enforces.
+func usableJavaBridgeBundle(p string) bool {
+	if p == "" {
+		return false
+	}
+	info, err := os.Stat(p)
+	return err == nil && info.Mode().IsRegular() && info.Size() > 0 && info.Size() <= javaBridgeMaxBytes
+}
+
+// lookupJavaBridgeBundle applies the configured priority without building:
+//  1. tools.json overrides["frida_java_bridge"] (snapshot config, ToolPaths, then disk)
+//  2. REVLAB_FRIDA_JAVA_BRIDGE
+//  3. <workspace_root>/frida-bridges/frida-java-bridge.bundle.js
+func lookupJavaBridgeBundle(cfg Config, snap ProbeResult) string {
+	override := strings.TrimSpace(snap.config.Overrides[javaBridgeOverrideKey])
+	if override == "" {
+		override = strings.TrimSpace(snap.ToolPaths[javaBridgeOverrideKey])
+	}
+	if override == "" {
+		if cfgPath, err := toolsConfigPath(cfg); err == nil {
+			if tc, err := loadToolConfig(cfgPath); err == nil {
+				override = strings.TrimSpace(tc.Overrides[javaBridgeOverrideKey])
+			}
+		}
+	}
+	if usableJavaBridgeBundle(override) {
+		return override
+	}
+	if env := envValue(envFridaJavaBridge); usableJavaBridgeBundle(env) {
+		return env
+	}
+	if root := strings.TrimSpace(cfg.WorkspaceRoot); root != "" {
+		if cached := filepath.Join(root, javaBridgeDirName, javaBridgeBundleName); usableJavaBridgeBundle(cached) {
+			return cached
+		}
+	}
+	return ""
+}
+
+// findFridaNodeTool locates frida-pm / frida-compile next to the Frida Python
+// interpreter (same venv), next to the frida CLI, then on PATH.
+func findFridaNodeTool(snap ProbeResult, pythonPath, name string) string {
+	names := []string{name}
+	if runtime.GOOS == "windows" {
+		names = []string{name + ".exe", name}
+	}
+	var dirs []string
+	if pythonPath != "" {
+		dirs = append(dirs, filepath.Dir(pythonPath))
+	}
+	if fridaBin := strings.TrimSpace(snap.ToolPaths["frida"]); fridaBin != "" {
+		dirs = append(dirs, filepath.Dir(fridaBin))
+	}
+	for _, dir := range dirs {
+		for _, n := range names {
+			if cand := filepath.Join(dir, n); fileExists(cand) {
+				return cand
+			}
+		}
+	}
+	for _, n := range names {
+		if p, err := exec.LookPath(n); err == nil && p != "" {
+			return p
+		}
+	}
+	return ""
+}
+
+// resolveOrPrepareJavaBridge returns a frida-java-bridge bundle path for the
+// trace agent plus an optional human-readable warning. It never fails the
+// trace: on any problem it returns "" and native observation continues.
+//
+// An auto-build into <workspace_root>/frida-bridges/ runs only when no bundle
+// exists, the host Frida major is >= 17, and the request has a Java target.
+func resolveOrPrepareJavaBridge(ctx context.Context, cfg Config, runner toolRunnerFunc, snap ProbeResult, pythonPath string, need javaBridgeNeed) (string, string) {
+	if p := lookupJavaBridgeBundle(cfg, snap); p != "" {
+		return p, ""
+	}
+	if !need.HasJavaTargets {
+		return "", ""
+	}
+	ver := need.HostFridaVersion
+	if ver == "" && pythonPath != "" {
+		if res, err := runner(ctx, ToolExecRequest{
+			Binary:  pythonPath,
+			Args:    []string{"-c", fridaVersionPyOneLiner},
+			Timeout: 5 * time.Second,
+		}); err == nil && res.ExitCode == 0 {
+			ver = parseSemver(res.Stdout)
+		}
+	}
+	major := fridaMajorVersion(ver)
+	if major == 0 {
+		return "", "frida-java-bridge: host Frida version unknown; Java hooks rely on a built-in Java runtime (" + javaBridgeOfflineHint + ")"
+	}
+	if major < javaBridgeFirstMajor {
+		return "", "" // Frida 16 ships Java in the runtime.
+	}
+	root := strings.TrimSpace(cfg.WorkspaceRoot)
+	if root == "" {
+		return "", "frida-java-bridge: workspace_root is empty, cannot auto-build; Java hooks skipped, native tracing continues; " + javaBridgeOfflineHint
+	}
+	p, err := buildJavaBridgeBundle(ctx, runner, snap, pythonPath, filepath.Join(root, javaBridgeDirName))
+	if err != nil {
+		return "", fmt.Sprintf("frida-java-bridge auto-build failed (Frida %s): %v; Java hooks skipped, native tracing continues; %s", ver, err, javaBridgeOfflineHint)
+	}
+	return p, ""
+}
+
+// buildJavaBridgeBundle runs `frida-pm install frida-java-bridge` (only when
+// node_modules lacks it) and `frida-compile` in bridgeDir under one mutex and
+// a single javaBridgeBuildTimeout budget.
+//
+// Output format matters: frida-compile's default ESM output starts with a
+// "📦" multi-module header; appending the agent to it loads without a syntax
+// error but the agent never runs (verified on Frida 17.9.11: rpc export
+// missing). `-B iife` yields plain JS that defines globalThis.Java and can be
+// prepended to the agent; `-S -c` drop the inline source map (~720 KB -> ~240 KB).
+func buildJavaBridgeBundle(ctx context.Context, runner toolRunnerFunc, snap ProbeResult, pythonPath, bridgeDir string) (string, error) {
+	javaBridgeBuildMu.Lock()
+	defer javaBridgeBuildMu.Unlock()
+
+	bundle := filepath.Join(bridgeDir, javaBridgeBundleName)
+	// A concurrent request may have finished the build while we waited.
+	if usableJavaBridgeBundle(bundle) {
+		return bundle, nil
+	}
+	if failedAt, ok := javaBridgeBuildFailedAt[bridgeDir]; ok && time.Since(failedAt) < javaBridgeRetryCooldown {
+		return "", fmt.Errorf("previous build failed %s ago, retry suppressed for %s", time.Since(failedAt).Round(time.Second), javaBridgeRetryCooldown)
+	}
+	path, err := runJavaBridgeBuild(ctx, runner, snap, pythonPath, bridgeDir, bundle)
+	if err != nil {
+		javaBridgeBuildFailedAt[bridgeDir] = time.Now()
+		return "", err
+	}
+	delete(javaBridgeBuildFailedAt, bridgeDir)
+	return path, nil
+}
+
+func runJavaBridgeBuild(ctx context.Context, runner toolRunnerFunc, snap ProbeResult, pythonPath, bridgeDir, bundle string) (string, error) {
+	pmPath := findFridaNodeTool(snap, pythonPath, "frida-pm")
+	compilePath := findFridaNodeTool(snap, pythonPath, "frida-compile")
+	switch {
+	case pmPath == "" && compilePath == "":
+		return "", errors.New("frida-pm and frida-compile not found next to host Python or on PATH")
+	case pmPath == "":
+		return "", errors.New("frida-pm not found next to host Python or on PATH")
+	case compilePath == "":
+		return "", errors.New("frida-compile not found next to host Python or on PATH")
+	}
+
+	buildCtx, cancel := context.WithTimeout(ctx, javaBridgeBuildTimeout)
+	defer cancel()
+	remaining := func() time.Duration {
+		if dl, ok := buildCtx.Deadline(); ok {
+			if d := time.Until(dl); d > 0 {
+				return d
+			}
+		}
+		return time.Millisecond
+	}
+
+	if err := os.MkdirAll(bridgeDir, 0o750); err != nil {
+		return "", fmt.Errorf("create %s: %w", bridgeDir, err)
+	}
+	if err := os.WriteFile(filepath.Join(bridgeDir, javaBridgeEntryName), []byte(javaBridgeEntrySource), 0o640); err != nil {
+		return "", fmt.Errorf("write entry: %w", err)
+	}
+
+	if !dirExists(filepath.Join(bridgeDir, "node_modules", javaBridgePackage)) {
+		res, err := runner(buildCtx, ToolExecRequest{
+			Binary:  pmPath,
+			Args:    []string{"install", javaBridgePackage},
+			WorkDir: bridgeDir,
+			Timeout: remaining(),
+		})
+		if err != nil {
+			return "", fmt.Errorf("frida-pm install %s: %w", javaBridgePackage, err)
+		}
+		if res.ExitCode != 0 || res.TimedOut {
+			return "", fmt.Errorf("frida-pm install %s exited %d: %s", javaBridgePackage, res.ExitCode, firstLine(res.Stderr, res.Stdout))
+		}
+	}
+
+	// Compile to a temp name and rename, so a half-written bundle is never
+	// picked up by lookupJavaBridgeBundle in a later request.
+	tmpName := javaBridgeBundleName + ".tmp"
+	tmpPath := filepath.Join(bridgeDir, tmpName)
+	_ = os.Remove(tmpPath)
+	res, err := runner(buildCtx, ToolExecRequest{
+		Binary:  compilePath,
+		Args:    []string{javaBridgeEntryName, "-B", "iife", "-S", "-c", "-o", tmpName},
+		WorkDir: bridgeDir,
+		Timeout: remaining(),
+	})
+	if err != nil {
+		_ = os.Remove(tmpPath)
+		return "", fmt.Errorf("frida-compile: %w", err)
+	}
+	if res.ExitCode != 0 || res.TimedOut {
+		_ = os.Remove(tmpPath)
+		return "", fmt.Errorf("frida-compile exited %d: %s", res.ExitCode, firstLine(res.Stderr, res.Stdout))
+	}
+	if !usableJavaBridgeBundle(tmpPath) {
+		_ = os.Remove(tmpPath)
+		return "", errors.New("frida-compile produced no usable bundle (missing, empty or > 10 MiB)")
+	}
+	if head, err := readFileHead(tmpPath, 8); err == nil && strings.HasPrefix(string(head), "📦") {
+		_ = os.Remove(tmpPath)
+		return "", errors.New("frida-compile emitted an ESM 📦 bundle instead of iife; upgrade frida-tools (needs -B iife)")
+	}
+	if err := os.Rename(tmpPath, bundle); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", fmt.Errorf("install bundle: %w", err)
+	}
+	return bundle, nil
+}
+
+func readFileHead(p string, n int) ([]byte, error) {
+	f, err := os.Open(p)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	buf := make([]byte, n)
+	m, err := io.ReadFull(f, buf)
+	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return nil, err
+	}
+	return buf[:m], nil
+}
+
+// ---------- App PID Resolution & Launch ----------
+
+func (s *Server) resolveOrLaunchPackagePID(ctx context.Context, adbPath, deviceID, pkg string, launchIfStopped bool) (int, error, int) {
+	if pid := s.findPackagePID(ctx, adbPath, deviceID, pkg); pid > 0 {
+		return pid, nil, http.StatusOK
+	}
+	if !launchIfStopped {
+		return 0, fmt.Errorf("package %s is not running on %s (set launch_if_stopped=true to start it)", pkg, deviceID), http.StatusConflict
+	}
+
+	res, err := s.adbShell(ctx, adbPath, deviceID, 10*time.Second,
+		"monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1")
+	if err != nil {
+		return 0, fmt.Errorf("launch %s on %s failed: %w", pkg, deviceID, err), http.StatusBadGateway
+	}
+	out := combinedOutput(res)
+	if strings.Contains(out, "No activities found") || strings.Contains(out, "monkey aborted") {
+		return 0, fmt.Errorf("cannot launch %s on %s: not installed or no LAUNCHER activity (%s)", pkg, deviceID, firstLine(out)), http.StatusUnprocessableEntity
+	}
+	if res.ExitCode != 0 {
+		return 0, fmt.Errorf("launch %s on %s exited %d: %s", pkg, deviceID, res.ExitCode, firstLine(res.Stderr, res.Stdout)), http.StatusBadGateway
+	}
+
+	deadline := time.Now().Add(fridaLaunchPollTimeout)
+	for {
+		if pid := s.findPackagePID(ctx, adbPath, deviceID, pkg); pid > 0 {
+			return pid, nil, http.StatusOK
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		wait := fridaLaunchPollInterval
+		if rem := time.Until(deadline); rem < wait {
+			wait = rem
+		}
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err(), http.StatusGatewayTimeout
+		case <-time.After(wait):
+		}
+	}
+	return 0, fmt.Errorf("package %s launched on %s but PID did not appear within %s", pkg, deviceID, fridaLaunchPollTimeout), http.StatusGatewayTimeout
+}
+
+func (s *Server) findPackagePID(ctx context.Context, adbPath, deviceID, pkg string) int {
+	if res, err := s.adbShell(ctx, adbPath, deviceID, 5*time.Second, "pidof", pkg); err == nil && res.ExitCode == 0 {
+		if pid := parseFirstPID(res.Stdout); pid > 0 {
+			return pid
+		}
+	}
+	procs := s.deviceProcesses(ctx, adbPath, deviceID)
+	if pid, ok := processPID(procs, pkg); ok && pid > 0 {
+		return pid
+	}
+	return 0
+}
+
+// ---------- Strict Target Validation ----------
+
+func sanitizeTraceTargets(targets []FridaTraceTarget) ([]sanitizedTraceTarget, error) {
+	out := make([]sanitizedTraceTarget, 0, len(targets))
+	for i, t := range targets {
+		nodeID := strings.TrimSpace(t.NodeID)
+		name := strings.TrimSpace(t.Name)
+		lang := strings.ToLower(strings.TrimSpace(t.Lang))
+		pkg := strings.TrimSpace(t.Pkg)
+		addr := strings.TrimSpace(t.Addr)
+
+		if !reTraceNodeID.MatchString(nodeID) {
+			return nil, fmt.Errorf("targets[%d]: invalid node_id %q", i, nodeID)
+		}
+		if name == "" && addr == "" {
+			return nil, fmt.Errorf("targets[%d]: name or addr is required", i)
+		}
+		if addr != "" && !reHexAddr.MatchString(addr) {
+			return nil, fmt.Errorf("targets[%d]: invalid hex addr %q", i, addr)
+		}
+
+		// Skip container/summary/section nodes that cannot be directly hooked at runtime.
+		if strings.HasPrefix(nodeID, "dex:") ||
+			strings.HasPrefix(nodeID, "entry:") ||
+			strings.HasPrefix(nodeID, "sink:") ||
+			strings.HasPrefix(nodeID, "manifest:") ||
+			strings.HasPrefix(nodeID, "module:") ||
+			name == "<clinit>" ||
+			name == ".init_array" ||
+			strings.Contains(nodeID, "-><clinit>(") ||
+			strings.HasSuffix(nodeID, "!.init_array") {
+			continue
+		}
+
+		switch lang {
+		case "":
+			if strings.HasPrefix(nodeID, "native:") || strings.Contains(name, "!") || strings.HasSuffix(strings.ToLower(pkg), ".so") || addr != "" {
+				lang = "native"
+			} else {
+				lang = "java"
+			}
+		case "java", "kotlin":
+			lang = "java"
+		case "native":
+		default:
+			return nil, fmt.Errorf("targets[%d]: unsupported lang %q (want java or native)", i, t.Lang)
+		}
+
+		// Extract hex offset from native:<mod>!0x<addr> when addr was omitted.
+		if lang == "native" && addr == "" && strings.HasPrefix(nodeID, "native:") {
+			if _, tail, ok := strings.Cut(strings.TrimPrefix(nodeID, "native:"), "!"); ok && reHexAddr.MatchString(tail) {
+				addr = tail
+			}
+		}
+
+		st := sanitizedTraceTarget{
+			NodeID: nodeID,
+			Name:   name,
+			Lang:   lang,
+			Addr:   addr,
+		}
+		if lang == "java" {
+			cls, method, err := parseJavaTarget(nodeID, name, pkg)
+			if err != nil {
+				return nil, fmt.Errorf("targets[%d]: %w", i, err)
+			}
+			st.Class = cls
+			st.Method = method
+			if st.Name == "" {
+				if method != "" {
+					st.Name = cls + "." + method
+				} else {
+					st.Name = cls
+				}
+			}
+		} else {
+			mod, sym, err := parseNativeTarget(nodeID, name, pkg, addr)
+			if err != nil {
+				return nil, fmt.Errorf("targets[%d]: %w", i, err)
+			}
+			st.Module = mod
+			st.Symbol = sym
+			if st.Name == "" {
+				if mod != "" && addr != "" {
+					st.Name = mod + "!" + addr
+				} else {
+					st.Name = firstNonEmpty(sym, addr)
+				}
+			}
+		}
+		out = append(out, st)
+	}
+	return out, nil
+}
+
+func normalizeDalvikClass(raw string) string {
+	s := strings.TrimSpace(raw)
+	if strings.HasPrefix(s, "L") && strings.HasSuffix(s, ";") && strings.Contains(s, "/") {
+		s = strings.ReplaceAll(s[1:len(s)-1], "/", ".")
+	}
+	return s
+}
+
+func stripMethodSignature(raw string) string {
+	s := strings.TrimSpace(raw)
+	if idx := strings.IndexByte(s, '('); idx > 0 {
+		s = strings.TrimSpace(s[:idx])
+	}
+	return s
+}
+
+func parseJavaTarget(nodeID, name, pkg string) (className, methodName string, err error) {
+	if name == "" && nodeID == "" {
+		return "", "", errors.New("java target name is required")
+	}
+	// First check if nodeID itself carries a rich Dalvik or java: class+method identifier.
+	if strings.Contains(nodeID, "->") && !strings.ContainsAny(name, "();'\"`") {
+		c, m, _ := strings.Cut(nodeID, "->")
+		className = normalizeDalvikClass(c)
+		methodName = stripMethodSignature(m)
+	} else if strings.HasPrefix(nodeID, "java:") && !strings.ContainsAny(name, "();'\"`") {
+		rest := strings.TrimPrefix(nodeID, "java:")
+		if idx := strings.LastIndex(rest, "."); idx > 0 {
+			className = strings.TrimSpace(rest[:idx])
+			methodName = stripMethodSignature(rest[idx+1:])
+		}
+	}
+
+	if className == "" {
+		if strings.Contains(name, "->") {
+			c, m, _ := strings.Cut(name, "->")
+			className, methodName = normalizeDalvikClass(c), stripMethodSignature(m)
+		} else if strings.Contains(name, "#") {
+			c, m, _ := strings.Cut(name, "#")
+			className, methodName = normalizeDalvikClass(c), stripMethodSignature(m)
+		} else if !strings.Contains(name, ".") {
+			if pkg == "" {
+				return "", "", fmt.Errorf("java target %q requires class name in name or pkg", name)
+			}
+			className, methodName = normalizeDalvikClass(pkg), name
+		} else if pkg != "" && !strings.HasPrefix(name, pkg+".") && strings.Count(name, ".") == 1 {
+			// e.g. pkg="com.example", name="MainActivity.onCreate"
+			c, m, _ := strings.Cut(name, ".")
+			className, methodName = pkg+"."+c, m
+		} else if pkg != "" && strings.HasPrefix(name, pkg+".") && !strings.Contains(strings.TrimPrefix(name, pkg+"."), ".") {
+			// e.g. pkg="com.example", name="com.example.MainActivity" (class only)
+			className = name
+			methodName = ""
+		} else {
+			idx := strings.LastIndex(name, ".")
+			className = name[:idx]
+			methodName = name[idx+1:]
+		}
+	}
+
+	if !reJavaClassName.MatchString(className) || strings.Contains(className, "..") {
+		return "", "", fmt.Errorf("invalid java class name %q", className)
+	}
+	if methodName != "" {
+		if !reJavaMethodName.MatchString(methodName) {
+			return "", "", fmt.Errorf("invalid java method name %q", methodName)
+		}
+		if methodName == "<init>" {
+			methodName = "$init"
+		}
+	}
+	return className, methodName, nil
+}
+
+func parseNativeTarget(nodeID, name, pkg, addr string) (moduleName, symbolName string, err error) {
+	moduleName = pkg
+	if strings.HasPrefix(nodeID, "native:") && strings.Contains(nodeID, "!") && !strings.ContainsAny(name, "();'\"`") {
+		rest := strings.TrimPrefix(nodeID, "native:")
+		m, s, _ := strings.Cut(rest, "!")
+		if m != "" {
+			moduleName = strings.TrimSpace(m)
+		}
+		if s != "" && !strings.HasPrefix(strings.ToLower(s), "0x") {
+			if plus := strings.IndexByte(s, '+'); plus > 0 {
+				s = s[:plus]
+			}
+			symbolName = strings.TrimSpace(s)
+		}
+	}
+	if symbolName == "" {
+		if strings.Contains(name, "!") {
+			m, s, _ := strings.Cut(name, "!")
+			moduleName = strings.TrimSpace(m)
+			symbolName = strings.TrimSpace(s)
+		} else if strings.Contains(name, ":") {
+			m, s, _ := strings.Cut(name, ":")
+			moduleName = strings.TrimSpace(m)
+			symbolName = strings.TrimSpace(s)
+		} else {
+			symbolName = name
+		}
+	}
+	if plus := strings.IndexByte(symbolName, '+'); plus > 0 {
+		symbolName = strings.TrimSpace(symbolName[:plus])
+	}
+	// Strip leading "native:" namespace or directory path (e.g., "native:libxt_guard.so", "lib/arm64-v8a/libxt_guard.so" -> "libxt_guard.so").
+	moduleName = strings.TrimPrefix(strings.TrimSpace(moduleName), "native:")
+	if strings.Contains(moduleName, "/") {
+		moduleName = filepath.Base(moduleName)
+	}
+
+	if moduleName != "" {
+		if !reNativeModuleName.MatchString(moduleName) || strings.Contains(moduleName, "..") {
+			return "", "", fmt.Errorf("invalid native module name %q", moduleName)
+		}
+	}
+	if symbolName != "" {
+		if !reNativeSymbolName.MatchString(symbolName) || strings.Contains(symbolName, "..") {
+			return "", "", fmt.Errorf("invalid native symbol name %q", symbolName)
+		}
+	}
+	if symbolName == "" && (moduleName == "" || addr == "") {
+		return "", "", errors.New("native target requires symbol name or module+addr")
+	}
+	return moduleName, symbolName, nil
+}
+
+func parseFridaTraceOutput(stdout string) (fridaTraceScriptOutput, error) {
+	trimmed := strings.TrimSpace(stdout)
+	if trimmed == "" {
+		return fridaTraceScriptOutput{}, errors.New("empty trace output")
+	}
+	var out fridaTraceScriptOutput
+	if err := json.Unmarshal([]byte(trimmed), &out); err == nil {
+		return out, nil
+	}
+	lines := strings.Split(strings.ReplaceAll(trimmed, "\r\n", "\n"), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if strings.HasPrefix(line, "{") && strings.HasSuffix(line, "}") {
+			if err := json.Unmarshal([]byte(line), &out); err == nil {
+				return out, nil
+			}
+		}
+	}
+	return fridaTraceScriptOutput{}, errors.New("trace output did not contain valid JSON")
+}
+
+func nonNilHits(hits []FridaTraceHit) []FridaTraceHit {
+	if hits == nil {
+		return []FridaTraceHit{}
+	}
+	return hits
+}
+
+// ---------- Controlled Python + Frida Read-Only Scripts ----------
+
+// fridaConnectivityPythonScript checks that host Frida can reach device_id.
+const fridaConnectivityPythonScript = `
+import sys, frida
+dev_id = sys.argv[1]
+dev = None
+try:
+    dev = frida.get_device(dev_id, timeout=4)
+except Exception:
+    for d in frida.enumerate_devices():
+        if d.id == dev_id:
+            dev = d
+            break
+if dev is None:
+    sys.exit(2)
+dev.enumerate_processes()
+print("ok")
+`
+
+// fridaTracePythonScript reads a validated JSON trace config from stdin,
+// attaches to the target PID in strictly read-only mode (never mutating
+// arguments or return values), collects hit counts over duration_sec, detaches
+// cleanly, and emits a single JSON summary line on stdout.
+const fridaTracePythonScript = `
+import json, os, sys, time
+import frida
+
+AGENT_JS = r"""
+'use strict';
+
+var hitMap = {};
+var warnings = [];
+var hookedCount = 0;
+var javaHookedCount = 0;
+var javaBridgeReady = false;
+var hookedNativeAddrs = {};
+
+function pushWarn(msg) {
+  if (warnings.length < 24) {
+    warnings.push(String(msg).slice(0, 160));
+  }
+}
+
+function redactSummary(raw) {
+  if (raw === undefined) return '';
+  if (raw === null) return 'null';
+  var s = String(raw).replace(/[\r\n\t]+/g, ' ').trim();
+  if (s.length > 96) s = s.slice(0, 93) + '...';
+  s = s.replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1[redacted]');
+  s = s.replace(/([A-Za-z0-9+/]{32,}={0,2})/g, '[redacted]');
+  return s;
+}
+
+// Java values are summarized as type (+ length) only: strings and arrays can
+// carry tokens/PII, and reading them must never call back into app code
+// beyond trivial length accessors.
+function describeJavaValue(v) {
+  if (v === undefined) return '';
+  if (v === null) return 'null';
+  if (typeof v === 'string') return 'String(len=' + v.length + ')';
+  if (typeof v === 'number' || typeof v === 'boolean') return typeof v;
+  var cls = '';
+  try { cls = v.$className || ''; } catch (e) {}
+  if (cls === 'java.lang.String') {
+    try { return 'String(len=' + v.length() + ')'; } catch (e) { return 'String'; }
+  }
+  try {
+    if (typeof v.length === 'number') {
+      return (cls || 'array') + '[len=' + v.length + ']';
+    }
+  } catch (e) {}
+  return cls || typeof v;
+}
+
+function formatJavaArgs(args) {
+  if (!args || args.length === 0) return '';
+  var parts = [];
+  var n = Math.min(args.length, 4);
+  for (var i = 0; i < n; i++) {
+    try {
+      parts.push(describeJavaValue(args[i]));
+    } catch (e) {
+      parts.push('<arg>');
+    }
+  }
+  if (args.length > n) parts.push('+' + (args.length - n));
+  return redactSummary(parts.join(', '));
+}
+
+function formatJavaVal(v) {
+  try {
+    return redactSummary(describeJavaValue(v));
+  } catch (e) {
+    return '<val>';
+  }
+}
+
+function recordHit(key, nodeId, name, sampleArgs, sampleRet) {
+  var entry = hitMap[key];
+  if (!entry) {
+    entry = {
+      node_id: nodeId || '',
+      name: name || key,
+      hit_count: 0,
+      sample_args: '',
+      sample_ret: ''
+    };
+    hitMap[key] = entry;
+  }
+  entry.hit_count += 1;
+  if (!entry.sample_args && sampleArgs) {
+    entry.sample_args = sampleArgs;
+  }
+  if (!entry.sample_ret && sampleRet) {
+    entry.sample_ret = sampleRet;
+  }
+}
+
+function recordRet(key, sampleRet) {
+  var entry = hitMap[key];
+  if (entry && !entry.sample_ret && sampleRet) {
+    entry.sample_ret = sampleRet;
+  }
+}
+
+function hookJavaMethod(cls, methodName, key, nodeId, displayName) {
+  var member = cls[methodName];
+  if (!member || !member.overloads) {
+    return 0;
+  }
+  var count = 0;
+  var overloads = member.overloads;
+  var maxOv = Math.min(overloads.length, 16);
+  for (var i = 0; i < maxOv; i++) {
+    (function(ov) {
+      try {
+        // Read-only: arguments and return value pass through untouched, and
+        // bookkeeping failures can never change what the app observes.
+        ov.implementation = function() {
+          try { recordHit(key, nodeId, displayName, formatJavaArgs(arguments), ''); } catch (e) {}
+          var ret = ov.apply(this, arguments);
+          try { recordRet(key, formatJavaVal(ret)); } catch (e) {}
+          return ret;
+        };
+        count += 1;
+      } catch (e) {
+        pushWarn('java hook ' + displayName + ': ' + e.message);
+      }
+    })(overloads[i]);
+  }
+  return count;
+}
+
+function findExportCompat(modName, symName) {
+  if (!symName) return null;
+  if (modName) {
+    try {
+      var m = Process.findModuleByName(modName);
+      if (m && typeof m.findExportByName === 'function') {
+        var p = m.findExportByName(symName);
+        if (p && !p.isNull()) return p;
+      }
+    } catch (e) {}
+  }
+  try {
+    if (typeof Module.findGlobalExportByName === 'function') {
+      var gp = Module.findGlobalExportByName(symName);
+      if (gp && !gp.isNull()) return gp;
+    }
+  } catch (e) {}
+  try {
+    if (typeof Module.findExportByName === 'function') {
+      var lp = Module.findExportByName(modName || null, symName);
+      if (lp && !lp.isNull()) return lp;
+    }
+  } catch (e) {}
+  return null;
+}
+
+function attachNativePointer(addrPtr, key, nodeId, displayName) {
+  if (!addrPtr || addrPtr.isNull()) return false;
+  var addrKey = addrPtr.toString();
+  if (hookedNativeAddrs[addrKey]) {
+    hookedNativeAddrs[addrKey].push({key: key, node_id: nodeId, name: displayName});
+    return true;
+  }
+  var listeners = [{key: key, node_id: nodeId, name: displayName}];
+  hookedNativeAddrs[addrKey] = listeners;
+  Interceptor.attach(addrPtr, {
+    onEnter: function(args) {
+      var summary = '';
+      try {
+        summary = 'a0=' + args[0] + ', a1=' + args[1];
+      } catch (e) {}
+      this._listeners = listeners;
+      for (var i = 0; i < listeners.length; i++) {
+        var l = listeners[i];
+        recordHit(l.key, l.node_id, l.name, redactSummary(summary), '');
+      }
+    },
+    onLeave: function(retval) {
+      var retSummary = '';
+      try {
+        retSummary = retval ? retval.toString() : '';
+      } catch (e) {}
+      var ls = this._listeners || [];
+      for (var i = 0; i < ls.length; i++) {
+        recordRet(ls[i].key, redactSummary(retSummary));
+      }
+    }
+  });
+  hookedCount += 1;
+  return true;
+}
+
+rpc.exports = {
+  init: function(cfg) {
+    var targets = cfg.targets || [];
+    var pkg = cfg.package || '';
+
+    var hasJavaTargets = false;
+    for (var q = 0; q < targets.length; q++) {
+      if (targets[q].lang === 'java') { hasJavaTargets = true; break; }
+    }
+
+    // 1. Java targets + lightweight lifecycle observer scoped to target package.
+    //    Frida 16 provides Java built-in; Frida 17 needs the frida-java-bridge
+    //    bundle prepended by the Python loader.
+    var javaPresent = (typeof Java !== 'undefined');
+    try { javaBridgeReady = javaPresent && !!Java.available; } catch (e) { javaBridgeReady = false; }
+    if (!javaPresent && hasJavaTargets) {
+      pushWarn('Java bridge not loaded (Frida 17 needs frida-java-bridge; set REVLAB_FRIDA_JAVA_BRIDGE); java targets skipped');
+    } else if (javaPresent && !javaBridgeReady && hasJavaTargets) {
+      pushWarn('Java runtime not available in target process; java targets skipped');
+    }
+    if (javaBridgeReady) {
+      try {
+        Java.perform(function() {
+          for (var i = 0; i < targets.length; i++) {
+            var t = targets[i];
+            if (t.lang !== 'java') continue;
+            var key = t.node_id || t.name || (t.class + '.' + t.method);
+            var displayName = t.name || (t.method ? (t.class + '.' + t.method) : t.class);
+            try {
+              var cls = Java.use(t.class);
+              if (t.method) {
+                var n = hookJavaMethod(cls, t.method, key, t.node_id, displayName);
+                hookedCount += n;
+                javaHookedCount += n;
+                if (n === 0) {
+                  pushWarn('java method not found: ' + displayName);
+                }
+              } else {
+                var declared = cls.class.getDeclaredMethods();
+                var cap = Math.min(declared.length, 12);
+                var seen = {};
+                for (var j = 0; j < cap; j++) {
+                  var mName = declared[j].getName();
+                  if (seen[mName] || mName.indexOf('$') === 0) continue;
+                  seen[mName] = true;
+                  var dn = hookJavaMethod(cls, mName, key + '.' + mName, t.node_id, t.class + '.' + mName);
+                  hookedCount += dn;
+                  javaHookedCount += dn;
+                }
+              }
+            } catch (e) {
+              pushWarn('java target ' + displayName + ': ' + e.message);
+            }
+          }
+
+          // Baseline read-only Activity lifecycle observer for the target package.
+          try {
+            var Activity = Java.use('android.app.Activity');
+            var onResumeOv = Activity.onResume.overload();
+            onResumeOv.implementation = function() {
+              try {
+                var clsName = this.getClass().getName();
+                if (!pkg || clsName.indexOf(pkg) === 0) {
+                  var name = clsName + '.onResume';
+                  recordHit('lifecycle:' + name, '', name, clsName, '');
+                }
+              } catch (e) {}
+              return onResumeOv.apply(this, arguments);
+            };
+            hookedCount += 1;
+            javaHookedCount += 1;
+          } catch (e) {
+            pushWarn('activity lifecycle observer: ' + e.message);
+          }
+        });
+      } catch (e) {
+        pushWarn('Java.perform failed: ' + e.message);
+      }
+    }
+
+    // 2. Native targets (explicit module/export or module+offset; Frida 16 & 17 compatible).
+    for (var k = 0; k < targets.length; k++) {
+      var nt = targets[k];
+      if (nt.lang !== 'native') continue;
+      var nKey = nt.node_id || nt.name || ((nt.module || '') + '!' + (nt.symbol || nt.addr || ''));
+      var nName = nt.name || ((nt.module || '') + '!' + (nt.symbol || nt.addr || ''));
+      try {
+        var targetPtr = null;
+        if (nt.symbol) {
+          targetPtr = findExportCompat(nt.module || null, nt.symbol);
+        }
+        if ((!targetPtr || targetPtr.isNull()) && nt.module && nt.addr) {
+          var mod = Process.findModuleByName(nt.module);
+          if (mod) {
+            targetPtr = mod.base.add(ptr(nt.addr));
+          }
+        }
+        if (targetPtr && !targetPtr.isNull()) {
+          attachNativePointer(targetPtr, nKey, nt.node_id, nName);
+        } else {
+          pushWarn('native target not resolved: ' + nName);
+        }
+      } catch (e) {
+        pushWarn('native target ' + nName + ': ' + e.message);
+      }
+    }
+
+    // 3. Lightweight libc baseline observers (Frida 16 & 17 compatible: openat, __system_property_get, connect).
+    try {
+      var openatPtr = findExportCompat('libc.so', 'openat');
+      if (openatPtr && !openatPtr.isNull() && !hookedNativeAddrs[openatPtr.toString()]) {
+        hookedNativeAddrs[openatPtr.toString()] = [{key: 'libc:openat', node_id: '', name: 'libc.so!openat'}];
+        Interceptor.attach(openatPtr, {
+          onEnter: function(args) {
+            try {
+              if (!args[1].isNull()) {
+                var p = args[1].readUtf8String();
+                if (p && ((pkg && p.indexOf(pkg) !== -1) || p.indexOf('.so') !== -1 || p.indexOf('/data/') === 0 || p.indexOf('/proc/') === 0)) {
+                  recordHit('libc:openat', '', 'libc.so!openat', redactSummary(p), '');
+                }
+              }
+            } catch (e) {}
+          }
+        });
+        hookedCount += 1;
+      }
+    } catch (e) {
+      pushWarn('libc openat observer: ' + e.message);
+    }
+
+    try {
+      var propPtr = findExportCompat('libc.so', '__system_property_get');
+      if (propPtr && !propPtr.isNull() && !hookedNativeAddrs[propPtr.toString()]) {
+        hookedNativeAddrs[propPtr.toString()] = [{key: 'libc:__system_property_get', node_id: '', name: 'libc.so!__system_property_get'}];
+        Interceptor.attach(propPtr, {
+          onEnter: function(args) {
+            try {
+              if (!args[0].isNull()) {
+                var prop = args[0].readUtf8String();
+                if (prop) {
+                  recordHit('libc:__system_property_get', '', 'libc.so!__system_property_get', redactSummary(prop), '');
+                }
+              }
+            } catch (e) {}
+          }
+        });
+        hookedCount += 1;
+      }
+    } catch (e) {
+      pushWarn('libc prop observer: ' + e.message);
+    }
+
+    try {
+      var connPtr = findExportCompat('libc.so', 'connect');
+      if (connPtr && !connPtr.isNull() && !hookedNativeAddrs[connPtr.toString()]) {
+        hookedNativeAddrs[connPtr.toString()] = [{key: 'libc:connect', node_id: '', name: 'libc.so!connect'}];
+        Interceptor.attach(connPtr, {
+          onEnter: function(args) {
+            try {
+              recordHit('libc:connect', '', 'libc.so!connect', 'fd=' + args[0].toInt32(), '');
+            } catch (e) {}
+          }
+        });
+        hookedCount += 1;
+      }
+    } catch (e) {
+      pushWarn('libc connect observer: ' + e.message);
+    }
+
+    return {hooked_count: hookedCount, java_hooked_count: javaHookedCount, java_bridge_ready: javaBridgeReady, warnings: warnings};
+  },
+
+  snapshot: function() {
+    var list = [];
+    var keys = Object.keys(hitMap);
+    for (var i = 0; i < keys.length; i++) {
+      var item = hitMap[keys[i]];
+      if (item && item.hit_count > 0) {
+        list.push(item);
+      }
+    }
+    list.sort(function(a, b) {
+      if (b.hit_count !== a.hit_count) return b.hit_count - a.hit_count;
+      return a.name < b.name ? -1 : (a.name > b.name ? 1 : 0);
+    });
+    return {
+      hooked_count: hookedCount,
+      java_hooked_count: javaHookedCount,
+      java_bridge_ready: javaBridgeReady,
+      hits: list,
+      warnings: warnings
+    };
+  }
+};
+"""
+
+JAVA_BRIDGE_MAX_BYTES = 10 * 1024 * 1024
+JAVA_BRIDGE_FIRST_MAJOR = 17
+
+def frida_major():
+    try:
+        return int(str(frida.__version__).split(".", 1)[0])
+    except Exception:
+        return 0
+
+def load_java_bridge(path, warnings):
+    """Return frida-java-bridge iife source to prepend to AGENT_JS, or None.
+
+    Frida 16 ships Java in its runtime, so the bundle is skipped there to avoid
+    shadowing the built-in. Frida 17 ESM bundles (first line is the package
+    marker) cannot be concatenated with a plain script: the agent silently
+    never runs, so they are rejected with a rebuild hint instead.
+    """
+    if not path:
+        return None
+    if frida_major() < JAVA_BRIDGE_FIRST_MAJOR:
+        return None
+    try:
+        size = os.path.getsize(path)
+    except OSError as exc:
+        warnings.append(f"frida-java-bridge unreadable: {exc}")
+        return None
+    if size <= 0 or size > JAVA_BRIDGE_MAX_BYTES:
+        warnings.append(f"frida-java-bridge bundle size {size} outside 1..{JAVA_BRIDGE_MAX_BYTES} bytes; java hooks skipped")
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            src = fh.read()
+    except Exception as exc:
+        warnings.append(f"frida-java-bridge unreadable: {exc}")
+        return None
+    if src.lstrip("\ufeff").startswith("\U0001F4E6"):
+        warnings.append("frida-java-bridge bundle is ESM (frida-compile default); rebuild with: frida-compile _entry.js -B iife -S -c -o frida-java-bridge.bundle.js")
+        return None
+    return src
+
+def resolve_device(dev_id):
+    try:
+        return frida.get_device(dev_id, timeout=5)
+    except Exception:
+        pass
+    for d in frida.enumerate_devices():
+        if d.id == dev_id:
+            return d
+    raise RuntimeError(f"frida device {dev_id!r} not found")
+
+def main():
+    cfg = json.loads(sys.stdin.read())
+    dev_id = cfg["device_id"]
+    pid = int(cfg["pid"])
+    duration_sec = int(cfg["duration_sec"])
+
+    host_warnings = []
+    bridge_src = load_java_bridge(cfg.get("java_bridge_path") or "", host_warnings)
+
+    session = None
+    script = None
+    try:
+        dev = resolve_device(dev_id)
+        session = dev.attach(pid)
+        if bridge_src is not None:
+            # The ";" guards against a bundle that ends without a terminator.
+            try:
+                script = session.create_script(bridge_src + "\n;\n" + AGENT_JS)
+                script.load()
+            except Exception as exc:
+                host_warnings.append(f"frida-java-bridge failed to load, retrying without Java bridge: {str(exc)[:120]}")
+                if script is not None:
+                    try:
+                        script.unload()
+                    except Exception:
+                        pass
+                script = None
+        if script is None:
+            script = session.create_script(AGENT_JS)
+            script.load()
+        script.exports_sync.init(cfg)
+        time.sleep(duration_sec)
+        snap = script.exports_sync.snapshot()
+        out = {
+            "ok": True,
+            "hooked_count": int(snap.get("hooked_count", 0)),
+            "java_hooked_count": int(snap.get("java_hooked_count", 0)),
+            "java_bridge_ready": bool(snap.get("java_bridge_ready", False)),
+            "hits": snap.get("hits", []),
+            "warnings": host_warnings + list(snap.get("warnings", [])),
+        }
+        print(json.dumps(out, ensure_ascii=False))
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc), "hits": [], "warnings": host_warnings}, ensure_ascii=False))
+        sys.exit(1)
+    finally:
+        if script is not None:
+            try:
+                script.unload()
+            except Exception:
+                pass
+        if session is not None:
+            try:
+                session.detach()
+            except Exception:
+                pass
+
+if __name__ == "__main__":
+    main()
+`

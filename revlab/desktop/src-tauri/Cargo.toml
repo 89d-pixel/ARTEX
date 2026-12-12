@@ -1,0 +1,22 @@
+[package]
+name = "artex-revlab-desktop"
+version = "0.1.0"
+description = "ARTEX RevLab cross-platform desktop shell with embedded revlab-hostd sidecar"
+authors = ["ARTEX Contributors"]
+edition = "2021"
+rust-version = "1.77.2"
+
+[lib]
+name = "artex_revlab_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-shell = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+getrandom = "0.2"

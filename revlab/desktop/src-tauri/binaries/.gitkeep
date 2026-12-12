@@ -1,0 +1,4 @@
+# Placeholder so Tauri's externalBin directory exists in git.
+# Populate with ../../scripts/build-revlab-desktop.sh before running `npm run build`:
+#   - revlab-hostd-aarch64-apple-darwin
+#   - revlab-hostd-x86_64-pc-windows-msvc.exe

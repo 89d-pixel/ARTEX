@@ -1,0 +1,437 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+)
+
+// ResearchLineRecord belongs to a target and optionally a business project.
+type ResearchLineRecord struct {
+	ID        string    `json:"id"`
+	TargetID  string    `json:"target_id"`
+	ProjectID string    `json:"project_id,omitempty"`
+	Title     string    `json:"title"`
+	Summary   string    `json:"summary,omitempty"`
+	Status    string    `json:"status"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// ResearchEntryRecord is one structured note / evidence record inside a
+// ResearchLineRecord. Kind is one of fact, hypothesis, conflict, todo, checkpoint.
+type ResearchEntryRecord struct {
+	ID        string    `json:"id"`
+	TargetID  string    `json:"target_id"`
+	LineID    string    `json:"line_id"`
+	Kind      string    `json:"kind"`
+	Title     string    `json:"title"`
+	Body      string    `json:"body"`
+	Source    string    `json:"source"`
+	TaskID    int64     `json:"task_id,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// ResearchCounts summarizes how many lines and entries a project has.
+type ResearchCounts struct {
+	Lines       int `json:"lines"`
+	Entries     int `json:"entries"`
+	Checkpoints int `json:"checkpoints"`
+}
+
+// UpsertResearchLine creates or updates a research line for a project.
+func (s *Store) UpsertResearchLine(ctx context.Context, line ResearchLineRecord) (ResearchLineRecord, error) {
+	line.ID = strings.TrimSpace(line.ID)
+	line.TargetID = strings.TrimSpace(line.TargetID)
+	line.ProjectID = strings.TrimSpace(line.ProjectID)
+	line.Title = strings.TrimSpace(line.Title)
+	if line.ID == "" || line.TargetID == "" || line.Title == "" {
+		return ResearchLineRecord{}, errors.New("research line requires id, target_id and title")
+	}
+	if strings.TrimSpace(line.Status) == "" {
+		line.Status = "active"
+	}
+	now := s.currentTime()
+	if line.CreatedAt.IsZero() {
+		line.CreatedAt = now
+	}
+	line.UpdatedAt = now
+
+	if s.db == nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if _, ok := s.mem.targets[line.TargetID]; !ok {
+			return ResearchLineRecord{}, fmt.Errorf("target %q not found", line.TargetID)
+		}
+		if prev, ok := s.mem.researchLines[line.ID]; ok {
+			if prev.TargetID != line.TargetID || prev.ProjectID != line.ProjectID {
+				return ResearchLineRecord{}, fmt.Errorf("research line %q belongs to another project", line.ID)
+			}
+			line.CreatedAt = prev.CreatedAt
+		}
+		s.mem.researchLines[line.ID] = line
+		return line, nil
+	}
+
+	err := s.db.QueryRowContext(ctx, `
+INSERT INTO revlab_research_lines (id, target_id, project_id, title, summary, status, created_at, updated_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+ON CONFLICT (id) DO UPDATE SET
+    title = EXCLUDED.title,
+    summary = EXCLUDED.summary,
+    status = EXCLUDED.status,
+    updated_at = EXCLUDED.updated_at
+WHERE revlab_research_lines.target_id = EXCLUDED.target_id
+  AND revlab_research_lines.project_id = EXCLUDED.project_id
+RETURNING created_at, updated_at
+`, line.ID, line.TargetID, line.ProjectID, line.Title, line.Summary, line.Status, line.CreatedAt, line.UpdatedAt).
+		Scan(&line.CreatedAt, &line.UpdatedAt)
+	if err != nil {
+		return ResearchLineRecord{}, fmt.Errorf("upsert research line %s: %w", line.ID, err)
+	}
+	return line, nil
+}
+
+// GetResearchLine loads a single research line scoped to a project.
+func (s *Store) GetResearchLine(ctx context.Context, targetID, lineID string) (ResearchLineRecord, bool, error) {
+	if s.db == nil {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		l, ok := s.mem.researchLines[lineID]
+		if !ok || l.TargetID != targetID {
+			return ResearchLineRecord{}, false, nil
+		}
+		return l, true, nil
+	}
+	var l ResearchLineRecord
+	err := s.db.QueryRowContext(ctx, `
+SELECT id, target_id, project_id, title, summary, status, created_at, updated_at
+FROM revlab_research_lines
+WHERE id = $1 AND target_id = $2
+`, lineID, targetID).Scan(&l.ID, &l.TargetID, &l.ProjectID, &l.Title, &l.Summary, &l.Status, &l.CreatedAt, &l.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ResearchLineRecord{}, false, nil
+	}
+	if err != nil {
+		return ResearchLineRecord{}, false, fmt.Errorf("get research line %s: %w", lineID, err)
+	}
+	return l, true, nil
+}
+
+// ListResearchLines returns all research lines for a target ordered oldest first.
+func (s *Store) ListResearchLines(ctx context.Context, targetID string) ([]ResearchLineRecord, error) {
+	return s.ListResearchLinesByScope(ctx, targetID, "")
+}
+
+// ListResearchLinesByScope restricts results to projectID unless it is empty.
+func (s *Store) ListResearchLinesByScope(ctx context.Context, targetID, projectID string) ([]ResearchLineRecord, error) {
+	if s.db == nil {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		var out []ResearchLineRecord
+		for _, l := range s.mem.researchLines {
+			if l.TargetID == targetID && (projectID == "" || l.ProjectID == projectID) {
+				out = append(out, l)
+			}
+		}
+		sort.Slice(out, func(i, j int) bool {
+			if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+				return out[i].CreatedAt.Before(out[j].CreatedAt)
+			}
+			return out[i].ID < out[j].ID
+		})
+		return out, nil
+	}
+
+	rows, err := s.db.QueryContext(ctx, `
+SELECT id, target_id, project_id, title, summary, status, created_at, updated_at
+FROM revlab_research_lines
+WHERE target_id = $1 AND ($2 = '' OR project_id = $2)
+ORDER BY created_at ASC, id ASC
+`, targetID, projectID)
+	if err != nil {
+		return nil, fmt.Errorf("list research lines: %w", err)
+	}
+	defer rows.Close()
+	var out []ResearchLineRecord
+	for rows.Next() {
+		var l ResearchLineRecord
+		if err := rows.Scan(&l.ID, &l.TargetID, &l.ProjectID, &l.Title, &l.Summary, &l.Status, &l.CreatedAt, &l.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, l)
+	}
+	return out, rows.Err()
+}
+
+// DeleteResearchLine removes one research line and all of its entries.
+func (s *Store) DeleteResearchLine(ctx context.Context, targetID, lineID string) (bool, error) {
+	if s.db == nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		l, ok := s.mem.researchLines[lineID]
+		if !ok || l.TargetID != targetID {
+			return false, nil
+		}
+		delete(s.mem.researchLines, lineID)
+		for eid, e := range s.mem.researchEntries {
+			if e.TargetID == targetID && e.LineID == lineID {
+				delete(s.mem.researchEntries, eid)
+			}
+		}
+		return true, nil
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM revlab_research_entries WHERE target_id = $1 AND line_id = $2`, targetID, lineID); err != nil {
+		_ = tx.Rollback()
+		return false, fmt.Errorf("delete research line entries: %w", err)
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM revlab_research_lines WHERE target_id = $1 AND id = $2`, targetID, lineID)
+	if err != nil {
+		_ = tx.Rollback()
+		return false, fmt.Errorf("delete research line %s: %w", lineID, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		_ = tx.Rollback()
+		return false, err
+	}
+	if n == 0 {
+		_ = tx.Rollback()
+		return false, nil
+	}
+	return true, tx.Commit()
+}
+
+// UpsertResearchEntry creates or updates a structured research entry inside a line.
+func (s *Store) UpsertResearchEntry(ctx context.Context, entry ResearchEntryRecord) (ResearchEntryRecord, error) {
+	entry.ID = strings.TrimSpace(entry.ID)
+	entry.TargetID = strings.TrimSpace(entry.TargetID)
+	entry.LineID = strings.TrimSpace(entry.LineID)
+	entry.Kind = strings.TrimSpace(entry.Kind)
+	if entry.ID == "" || entry.TargetID == "" || entry.LineID == "" {
+		return ResearchEntryRecord{}, errors.New("research entry requires id, target_id and line_id")
+	}
+	if entry.Kind == "" {
+		entry.Kind = "fact"
+	}
+	now := s.currentTime()
+	if entry.CreatedAt.IsZero() {
+		entry.CreatedAt = now
+	}
+	entry.UpdatedAt = now
+
+	if s.db == nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		line, ok := s.mem.researchLines[entry.LineID]
+		if !ok || line.TargetID != entry.TargetID {
+			return ResearchEntryRecord{}, fmt.Errorf("research line %q not found in project %q", entry.LineID, entry.TargetID)
+		}
+		if prev, ok := s.mem.researchEntries[entry.ID]; ok {
+			if prev.TargetID != entry.TargetID || s.mem.researchLines[prev.LineID].ProjectID != line.ProjectID {
+				return ResearchEntryRecord{}, fmt.Errorf("research entry %q belongs to another project", entry.ID)
+			}
+			entry.CreatedAt = prev.CreatedAt
+		}
+		s.mem.researchEntries[entry.ID] = entry
+		return entry, nil
+	}
+
+	// Keep the parent stable through the insert; migration 0002 has separate
+	// foreign keys for target and line, not a composite ownership constraint.
+	err := s.db.QueryRowContext(ctx, `
+INSERT INTO revlab_research_entries (id, target_id, line_id, kind, title, body, source, task_id, created_at, updated_at)
+SELECT $1, l.target_id, l.id, $4, $5, $6, $7, $8, $9, $10
+FROM revlab_research_lines l WHERE l.target_id = $2 AND l.id = $3
+FOR KEY SHARE OF l
+ON CONFLICT (id) DO UPDATE SET
+    line_id = EXCLUDED.line_id,
+    kind = EXCLUDED.kind,
+    title = EXCLUDED.title,
+    body = EXCLUDED.body,
+    source = EXCLUDED.source,
+    task_id = EXCLUDED.task_id,
+    updated_at = EXCLUDED.updated_at
+WHERE revlab_research_entries.target_id = EXCLUDED.target_id
+  AND (revlab_research_entries.line_id = EXCLUDED.line_id OR EXISTS (
+      SELECT 1 FROM revlab_research_lines src
+      JOIN revlab_research_lines dst ON dst.project_id = src.project_id AND dst.target_id = src.target_id
+      WHERE src.id = revlab_research_entries.line_id AND dst.id = EXCLUDED.line_id
+  ))
+RETURNING created_at, updated_at
+`, entry.ID, entry.TargetID, entry.LineID, entry.Kind, entry.Title, entry.Body, entry.Source, entry.TaskID, entry.CreatedAt, entry.UpdatedAt).
+		Scan(&entry.CreatedAt, &entry.UpdatedAt)
+	if err != nil {
+		return ResearchEntryRecord{}, fmt.Errorf("upsert research entry %s: %w", entry.ID, err)
+	}
+	return entry, nil
+}
+
+// GetResearchEntry loads one research entry scoped to a project.
+func (s *Store) GetResearchEntry(ctx context.Context, targetID, entryID string) (ResearchEntryRecord, bool, error) {
+	if s.db == nil {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		e, ok := s.mem.researchEntries[entryID]
+		if !ok || e.TargetID != targetID {
+			return ResearchEntryRecord{}, false, nil
+		}
+		return e, true, nil
+	}
+	var e ResearchEntryRecord
+	err := s.db.QueryRowContext(ctx, `
+SELECT id, target_id, line_id, kind, title, body, source, task_id, created_at, updated_at
+FROM revlab_research_entries
+WHERE id = $1 AND target_id = $2
+`, entryID, targetID).Scan(&e.ID, &e.TargetID, &e.LineID, &e.Kind, &e.Title, &e.Body, &e.Source, &e.TaskID, &e.CreatedAt, &e.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ResearchEntryRecord{}, false, nil
+	}
+	if err != nil {
+		return ResearchEntryRecord{}, false, fmt.Errorf("get research entry %s: %w", entryID, err)
+	}
+	return e, true, nil
+}
+
+// ListResearchEntries returns all research entries for a project ordered oldest first.
+func (s *Store) ListResearchEntries(ctx context.Context, targetID string) ([]ResearchEntryRecord, error) {
+	return s.ListResearchEntriesByScope(ctx, targetID, "")
+}
+
+// ListResearchEntriesByScope uses the parent line's project for isolation.
+func (s *Store) ListResearchEntriesByScope(ctx context.Context, targetID, projectID string) ([]ResearchEntryRecord, error) {
+	if s.db == nil {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		var out []ResearchEntryRecord
+		for _, e := range s.mem.researchEntries {
+			if e.TargetID == targetID && (projectID == "" || s.mem.researchLines[e.LineID].ProjectID == projectID) {
+				out = append(out, e)
+			}
+		}
+		sort.Slice(out, func(i, j int) bool {
+			if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+				return out[i].CreatedAt.Before(out[j].CreatedAt)
+			}
+			return out[i].ID < out[j].ID
+		})
+		return out, nil
+	}
+
+	rows, err := s.db.QueryContext(ctx, `
+SELECT id, target_id, line_id, kind, title, body, source, task_id, created_at, updated_at
+FROM revlab_research_entries
+WHERE target_id = $1 AND ($2 = '' OR line_id IN (
+    SELECT id FROM revlab_research_lines WHERE target_id = $1 AND project_id = $2
+))
+ORDER BY created_at ASC, id ASC
+`, targetID, projectID)
+	if err != nil {
+		return nil, fmt.Errorf("list research entries: %w", err)
+	}
+	defer rows.Close()
+	var out []ResearchEntryRecord
+	for rows.Next() {
+		var e ResearchEntryRecord
+		if err := rows.Scan(&e.ID, &e.TargetID, &e.LineID, &e.Kind, &e.Title, &e.Body, &e.Source, &e.TaskID, &e.CreatedAt, &e.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// DeleteResearchEntry deletes one entry scoped to a project.
+func (s *Store) DeleteResearchEntry(ctx context.Context, targetID, entryID string) (bool, error) {
+	if s.db == nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		e, ok := s.mem.researchEntries[entryID]
+		if !ok || e.TargetID != targetID {
+			return false, nil
+		}
+		delete(s.mem.researchEntries, entryID)
+		return true, nil
+	}
+	res, err := s.db.ExecContext(ctx, `DELETE FROM revlab_research_entries WHERE target_id = $1 AND id = $2`, targetID, entryID)
+	if err != nil {
+		return false, fmt.Errorf("delete research entry %s: %w", entryID, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+// TargetResearchCountsBatch returns research line/entry/checkpoint counts per project.
+func (s *Store) TargetResearchCountsBatch(ctx context.Context, targetIDs []string) (map[string]ResearchCounts, error) {
+	out := make(map[string]ResearchCounts, len(targetIDs))
+	ids := make([]string, 0, len(targetIDs))
+	for _, id := range targetIDs {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if _, dup := out[id]; dup {
+			continue
+		}
+		out[id] = ResearchCounts{}
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return out, nil
+	}
+
+	if s.db == nil {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		for _, l := range s.mem.researchLines {
+			if c, ok := out[l.TargetID]; ok {
+				c.Lines++
+				out[l.TargetID] = c
+			}
+		}
+		for _, e := range s.mem.researchEntries {
+			if c, ok := out[e.TargetID]; ok {
+				c.Entries++
+				if e.Kind == "checkpoint" {
+					c.Checkpoints++
+				}
+				out[e.TargetID] = c
+			}
+		}
+		return out, nil
+	}
+
+	// One snapshot for both counts, including concurrent cascading deletes.
+	rows, err := s.db.QueryContext(ctx, `
+SELECT l.target_id, COUNT(DISTINCT l.id), COUNT(e.id), COUNT(*) FILTER (WHERE e.kind = 'checkpoint')
+FROM revlab_research_lines l LEFT JOIN revlab_research_entries e
+    ON e.line_id = l.id AND e.target_id = l.target_id
+WHERE l.target_id = ANY($1::text[])
+GROUP BY l.target_id`, ids)
+	if err != nil {
+		return nil, fmt.Errorf("count research: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var c ResearchCounts
+		if err := rows.Scan(&id, &c.Lines, &c.Entries, &c.Checkpoints); err != nil {
+			return nil, err
+		}
+		out[id] = c
+	}
+	return out, rows.Err()
+}

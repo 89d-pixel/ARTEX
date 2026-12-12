@@ -1,0 +1,55 @@
+# Optional offline static-analysis MCP; not part of the default worker build.
+FROM --platform=$BUILDPLATFORM golang:1.26.11-bookworm@sha256:ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52 AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+COPY sandbox/ ./sandbox/
+COPY cmd/artex-mcp-bridge/ ./cmd/artex-mcp-bridge/
+COPY cmd/artex-exec-wrap/ ./cmd/artex-exec-wrap/
+ARG TARGETOS=linux
+ARG TARGETARCH
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} GOMAXPROCS=2 go build -trimpath -o /out/artex-mcp-bridge ./cmd/artex-mcp-bridge \
+    && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} GOMAXPROCS=2 go build -trimpath -o /out/artex-exec-wrap ./cmd/artex-exec-wrap
+
+FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64 AS runtime
+ARG INSTALL_HEAVY=0
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        aapt \
+        apktool \
+        binutils \
+        ca-certificates \
+        default-jre-headless \
+        file \
+        openssl \
+        procps \
+        sqlite3 \
+        unzip \
+        yara \
+        zip \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd -g 10001 exec && useradd -u 10001 -g 10001 -d /home/exec -m exec \
+    && mkdir -p /workspace/.revlab-cache /opt/revlab/mcp-static \
+    && chown -R 10001:10001 /workspace /home/exec \
+    && find / -xdev -perm /6000 -type f -exec chmod a-s {} +
+COPY revlab/mcp-static/requirements.txt /opt/revlab/mcp-static/requirements.txt
+RUN python3 -c 'import sys; assert sys.version_info[:2] == (3, 12)' \
+    && python3 -m pip install --no-cache-dir --requirement /opt/revlab/mcp-static/requirements.txt \
+    && if [ "${INSTALL_HEAVY}" = "1" ]; then \
+        python3 -m pip install --no-cache-dir \
+            angr==9.2.128 \
+            qiling==1.4.6 \
+            msynth==0.1.0 \
+            miasm==0.1.5; \
+    elif [ "${INSTALL_HEAVY}" != "0" ]; then \
+        echo 'INSTALL_HEAVY must be 0 or 1' >&2; exit 2; \
+    fi
+COPY --from=build /out/ /usr/local/bin/
+COPY revlab/mcp-static/server.py /opt/revlab/mcp-static/server.py
+ENV HOME=/home/exec \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    REVLAB_STATIC_WORKSPACE=/workspace \
+    TMPDIR=/tmp \
+    XDG_CACHE_HOME=/workspace/.revlab-cache
+USER 10001:10001
+WORKDIR /workspace
+CMD ["python3", "/opt/revlab/mcp-static/server.py"]

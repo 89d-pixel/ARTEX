@@ -1,0 +1,1420 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, Url, WindowEvent};
+use tauri_plugin_shell::process::{CommandChild, CommandEvent};
+use tauri_plugin_shell::ShellExt;
+
+const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:8787";
+const DEFAULT_HOSTD_LISTEN: &str = "127.0.0.1:9100";
+const DEFAULT_WORKBENCH_PATH: &str = "/function/revlab";
+const TRAY_ID: &str = "revlab-tray";
+const CONFIG_FILE_NAME: &str = "config.json";
+const MAX_LOG_LINES: usize = 80;
+const ALLOWED_TOOL_ENV_KEYS: &[&str] = &[
+    "REVLAB_IDA_PATH",
+    "REVLAB_NEVERD_PATH",
+    "GHIDRA_INSTALL_DIR",
+    "REVLAB_PYTHON",
+    "ANDROID_HOME",
+    "ANDROID_SDK_ROOT",
+    "REVLAB_X64DBG_PATH",
+    "UNIDBG_HOME",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DesktopConfig {
+    pub server_url: String,
+    pub hostd_token: String,
+    #[serde(default = "default_hostd_listen")]
+    pub hostd_listen: String,
+    #[serde(default)]
+    pub hostd_register_url: String,
+    #[serde(default)]
+    pub tool_env: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostdConfigDto {
+    pub server_url: String,
+    pub hostd_listen: String,
+    pub hostd_register_url: String,
+    pub token_configured: bool,
+    pub tool_env: BTreeMap<String, String>,
+}
+
+fn default_hostd_listen() -> String {
+    DEFAULT_HOSTD_LISTEN.to_string()
+}
+
+impl Default for DesktopConfig {
+    fn default() -> Self {
+        let env_token = std::env::var("ARTEX_REVLAB_HOSTD_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let env_register = std::env::var("ARTEX_REVLAB_HOSTD_REGISTER_URL")
+            .ok()
+            .and_then(|s| normalize_register_url(&s).ok())
+            .unwrap_or_default();
+        Self {
+            server_url: DEFAULT_SERVER_URL.to_string(),
+            hostd_token: env_token.unwrap_or_else(generate_secure_token),
+            hostd_listen: DEFAULT_HOSTD_LISTEN.to_string(),
+            hostd_register_url: env_register,
+            tool_env: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DeviceSummaryDto {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub platform: String,
+    #[serde(default)]
+    pub abi: String,
+    #[serde(default)]
+    pub online: bool,
+    #[serde(default)]
+    pub adb_addr: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostdStatus {
+    pub process_running: bool,
+    pub pid: Option<u32>,
+    pub healthy: bool,
+    pub listen_addr: String,
+    pub endpoint: String,
+    pub workspace_root: String,
+    pub version: Option<String>,
+    pub uptime_sec: Option<i64>,
+    pub host_id: Option<String>,
+    pub host_name: Option<String>,
+    pub os: Option<String>,
+    pub arch: Option<String>,
+    pub tools: Vec<String>,
+    pub tool_paths: BTreeMap<String, String>,
+    pub python_path: Option<String>,
+    pub python_modules: BTreeMap<String, bool>,
+    pub avd_names: Vec<String>,
+    pub devices: Vec<DeviceSummaryDto>,
+    pub ida_detected: bool,
+    pub ida_summary: String,
+    pub neverd_detected: bool,
+    pub neverd_summary: String,
+    pub ghidra_detected: bool,
+    pub ghidra_summary: String,
+    pub frida_detected: bool,
+    pub frida_summary: String,
+    pub emulator_count: usize,
+    pub online_device_count: usize,
+    pub emulator_summary: String,
+    pub recent_logs: Vec<String>,
+    pub error: Option<String>,
+}
+
+struct HostdRuntime {
+    child: Option<CommandChild>,
+    pid: Option<u32>,
+    last_error: Option<String>,
+    logs: VecDeque<String>,
+}
+
+impl Default for HostdRuntime {
+    fn default() -> Self {
+        Self {
+            child: None,
+            pid: None,
+            last_error: None,
+            logs: VecDeque::with_capacity(MAX_LOG_LINES),
+        }
+    }
+}
+
+pub struct AppState {
+    config: Mutex<DesktopConfig>,
+    config_path: PathBuf,
+    workspace_root: PathBuf,
+    launcher_url: Mutex<Option<Url>>,
+    hostd: Mutex<HostdRuntime>,
+    http: reqwest::Client,
+}
+
+impl AppState {
+    fn push_log(&self, line: String) {
+        if let Ok(mut rt) = self.hostd.lock() {
+            if rt.logs.len() >= MAX_LOG_LINES {
+                rt.logs.pop_front();
+            }
+            rt.logs.push_back(line);
+        }
+    }
+}
+
+fn generate_secure_token() -> String {
+    let mut bytes = [0u8; 32];
+    if getrandom::getrandom(&mut bytes).is_err() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let pid = std::process::id() as u128;
+        let mixed = nanos ^ (pid << 64) ^ 0x9e37_79b9_7f4a_7c15_u128;
+        let fallback = mixed.to_le_bytes();
+        for (idx, b) in bytes.iter_mut().enumerate() {
+            *b = fallback[idx % fallback.len()].wrapping_add(idx as u8);
+        }
+    }
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn normalize_server_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("ARTEX Server URL 不能为空".to_string());
+    }
+    let candidate = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    };
+    let parsed = Url::parse(&candidate).map_err(|e| format!("URL 格式无效: {e}"))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => return Err(format!("仅支持 http/https 协议，当前为 {other}")),
+    }
+    if parsed.host_str().is_none() {
+        return Err("URL 缺少有效主机名或 IP 地址".to_string());
+    }
+    let normalized = parsed.as_str().trim_end_matches('/').to_string();
+    Ok(normalized)
+}
+
+fn normalize_hostd_listen(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let (host, port_str) = trimmed
+        .rsplit_once(':')
+        .ok_or_else(|| "监听地址格式无效，仅支持 127.0.0.1:<port> 或 0.0.0.0:<port>".to_string())?;
+    if host != "127.0.0.1" && host != "0.0.0.0" {
+        return Err(
+            "监听地址仅允许 127.0.0.1:<port>（仅本机）或 0.0.0.0:<port>（允许 Docker 容器连接）"
+                .to_string(),
+        );
+    }
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| "监听端口无效，须为 1024-65535 之间的整数".to_string())?;
+    if port < 1024 {
+        return Err("监听端口必须在 1024..=65535 范围内".to_string());
+    }
+    Ok(format!("{host}:{port}"))
+}
+
+fn normalize_register_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let parsed = Url::parse(trimmed).map_err(|e| format!("自动注册 URL 格式无效: {e}"))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => {
+            return Err(format!(
+                "自动注册 URL 仅支持 http/https 协议，当前为 {other}"
+            ))
+        }
+    }
+    if parsed.host_str().is_none() {
+        return Err("自动注册 URL 缺少有效主机名或 IP 地址".to_string());
+    }
+    Ok(parsed.as_str().trim_end_matches('/').to_string())
+}
+
+fn sanitize_tool_env(raw: BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (k, v) in raw {
+        let key = k.trim();
+        if !ALLOWED_TOOL_ENV_KEYS.contains(&key) {
+            continue;
+        }
+        let val = v.trim();
+        if val.is_empty() || val.chars().any(|c| c == '\0' || c == '\r' || c == '\n') {
+            continue;
+        }
+        out.insert(key.to_string(), val.to_string());
+    }
+    out
+}
+
+fn local_health_endpoint(listen_addr: &str) -> String {
+    let trimmed = listen_addr.trim();
+    if let Some((host, port)) = trimmed.rsplit_once(':') {
+        if host == "0.0.0.0" || host == "::" || host == "[::]" || host.is_empty() {
+            return format!("http://127.0.0.1:{port}");
+        }
+    }
+    format!("http://{trimmed}")
+}
+
+fn load_or_init_config(path: &Path) -> Result<DesktopConfig, String> {
+    if let Ok(raw) = fs::read_to_string(path) {
+        if let Ok(mut cfg) = serde_json::from_str::<DesktopConfig>(&raw) {
+            if cfg.hostd_token.trim().is_empty() {
+                cfg.hostd_token = generate_secure_token();
+            }
+            cfg.hostd_listen = normalize_hostd_listen(&cfg.hostd_listen)
+                .unwrap_or_else(|_| DEFAULT_HOSTD_LISTEN.to_string());
+            cfg.hostd_register_url =
+                normalize_register_url(&cfg.hostd_register_url).unwrap_or_default();
+            cfg.tool_env = sanitize_tool_env(cfg.tool_env);
+            if normalize_server_url(&cfg.server_url).is_err() {
+                cfg.server_url = DEFAULT_SERVER_URL.to_string();
+            }
+            save_config(path, &cfg)?;
+            return Ok(cfg);
+        }
+    }
+
+    let cfg = DesktopConfig::default();
+    save_config(path, &cfg)?;
+    Ok(cfg)
+}
+
+fn save_config(path: &Path, cfg: &DesktopConfig) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
+    }
+    let body = serde_json::to_string_pretty(cfg).map_err(|e| format!("序列化配置失败: {e}"))?;
+    let mut options = fs::OpenOptions::new();
+    options.create(true).write(true).truncate(true);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+
+    let mut file = options
+        .open(path)
+        .map_err(|e| format!("打开配置文件失败: {e}"))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("收紧配置文件权限失败: {e}"))?;
+    }
+
+    file.write_all(body.as_bytes())
+        .map_err(|e| format!("写入配置文件失败: {e}"))?;
+    file.sync_all()
+        .map_err(|e| format!("同步配置文件失败: {e}"))?;
+    Ok(())
+}
+
+fn resolve_workspace_root(app: &AppHandle) -> PathBuf {
+    if let Ok(override_dir) = std::env::var("ARTEX_REVLAB_WORKSPACE_ROOT") {
+        let trimmed = override_dir.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            let _ = fs::create_dir_all(&p);
+            return p;
+        }
+    }
+    let base = app
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| std::env::temp_dir().join("artex-revlab"));
+    let ws = base.join("workspace");
+    let _ = fs::create_dir_all(&ws);
+    ws
+}
+
+fn spawn_hostd(app: &AppHandle) -> Result<u32, String> {
+    let state = app.state::<AppState>();
+    let (listen, token, register_url, tool_env) = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "配置锁已损坏".to_string())?;
+        (
+            cfg.hostd_listen.clone(),
+            cfg.hostd_token.clone(),
+            cfg.hostd_register_url.clone(),
+            cfg.tool_env.clone(),
+        )
+    };
+    let workspace_root = state.workspace_root.to_string_lossy().to_string();
+
+    let mut sidecar_args: Vec<String> = vec![
+        "--listen".to_string(),
+        listen.clone(),
+        "--token".to_string(),
+        token,
+        "--workspace-root".to_string(),
+        workspace_root,
+    ];
+    let effective_register = register_url.trim().to_string();
+    if !effective_register.is_empty() {
+        sidecar_args.push("--register-url".to_string());
+        sidecar_args.push(effective_register);
+    }
+
+    let mut sidecar_cmd = app
+        .shell()
+        .sidecar("revlab-hostd")
+        .map_err(|e| format!("无法加载内嵌 revlab-hostd sidecar: {e}"))?
+        .args(sidecar_args);
+
+    let mut injected_keys = Vec::new();
+    for (k, v) in &tool_env {
+        let trimmed_val = v.trim();
+        if ALLOWED_TOOL_ENV_KEYS.contains(&k.as_str()) && !trimmed_val.is_empty() {
+            sidecar_cmd = sidecar_cmd.env(k, trimmed_val);
+            injected_keys.push(k.as_str());
+        }
+    }
+
+    let (mut rx, child) = sidecar_cmd
+        .spawn()
+        .map_err(|e| format!("启动 revlab-hostd 失败: {e}"))?;
+
+    let pid = child.pid();
+    {
+        let mut rt = state
+            .hostd
+            .lock()
+            .map_err(|_| "hostd 状态锁已损坏".to_string())?;
+        rt.child = Some(child);
+        rt.pid = Some(pid);
+        rt.last_error = None;
+    }
+    if injected_keys.is_empty() {
+        state.push_log(format!(
+            "[desktop] spawned revlab-hostd (pid={pid}) on {listen}"
+        ));
+    } else {
+        state.push_log(format!(
+            "[desktop] spawned revlab-hostd (pid={pid}) on {listen} (env: {})",
+            injected_keys.join(", ")
+        ));
+    }
+
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        while let Some(event) = rx.recv().await {
+            let st = app_handle.state::<AppState>();
+            match event {
+                CommandEvent::Stdout(bytes) => {
+                    let line = String::from_utf8_lossy(&bytes).trim().to_string();
+                    if !line.is_empty() {
+                        st.push_log(format!("[stdout] {line}"));
+                    }
+                }
+                CommandEvent::Stderr(bytes) => {
+                    let line = String::from_utf8_lossy(&bytes).trim().to_string();
+                    if !line.is_empty() {
+                        st.push_log(format!("[stderr] {line}"));
+                    }
+                }
+                CommandEvent::Error(err) => {
+                    st.push_log(format!("[error] {err}"));
+                    if let Ok(mut rt) = st.hostd.lock() {
+                        rt.last_error = Some(err);
+                    }
+                }
+                CommandEvent::Terminated(payload) => {
+                    st.push_log(format!(
+                        "[desktop] revlab-hostd (pid={pid}) exited: code={:?}, signal={:?}",
+                        payload.code, payload.signal
+                    ));
+                    if let Ok(mut rt) = st.hostd.lock() {
+                        if rt.pid == Some(pid) {
+                            rt.child = None;
+                            rt.pid = None;
+                            if payload.code != Some(0) && payload.signal.is_none() {
+                                rt.last_error = Some(format!(
+                                    "revlab-hostd 异常退出 (code={:?})",
+                                    payload.code
+                                ));
+                            }
+                        }
+                    }
+                    let _ = app_handle.emit("revlab:hostd-exited", pid);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    });
+
+    Ok(pid)
+}
+
+fn stop_hostd_sync(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let taken = {
+        let mut rt = match state.hostd.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let pid = rt.pid.take();
+        let child = rt.child.take();
+        (pid, child)
+    };
+
+    let (pid_opt, child_opt) = taken;
+    if let Some(child) = child_opt {
+        let pid = pid_opt.unwrap_or_else(|| child.pid());
+        state.push_log(format!("[desktop] stopping revlab-hostd (pid={pid})"));
+
+        // Send SIGTERM first on Unix so revlab-hostd can release ADB/scrcpy sessions gracefully.
+        #[cfg(unix)]
+        {
+            let _ = std::process::Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .status();
+            std::thread::sleep(Duration::from_millis(250));
+        }
+
+        // CommandChild::kill terminates and reaps the sidecar after the graceful window.
+        if let Err(err) = child.kill() {
+            state.push_log(format!(
+                "[desktop] failed to kill/reap revlab-hostd (pid={pid}): {err}"
+            ));
+        }
+    }
+}
+
+fn update_tray_tooltip(app: &AppHandle, status: &HostdStatus) {
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        let tip = if status.healthy {
+            let ida = if status.ida_detected {
+                "IDA✓"
+            } else {
+                "IDA-"
+            };
+            let neverd = if status.neverd_detected {
+                "NeverD✓"
+            } else {
+                "NeverD-"
+            };
+            let frida = if status.frida_detected {
+                "Frida✓"
+            } else {
+                "Frida-"
+            };
+            format!(
+                "ARTEX RevLab — hostd 在线 ({ida} · {neverd} · {frida} · {}/{} 台设备)",
+                status.online_device_count, status.emulator_count
+            )
+        } else if status.process_running {
+            "ARTEX RevLab — hostd 启动中…".to_string()
+        } else {
+            "ARTEX RevLab — 本机 hostd 未运行".to_string()
+        };
+        let _ = tray.set_tooltip(Some(tip));
+    }
+}
+
+fn parse_string_vec(val: Option<&Value>) -> Vec<String> {
+    let Some(arr) = val.and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        if let Some(s) = item.as_str() {
+            out.push(s.to_string());
+        } else if let Some(obj) = item.as_object() {
+            let available = obj
+                .get("available")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            if !available {
+                continue;
+            }
+            if let Some(id) = obj
+                .get("id")
+                .or_else(|| obj.get("name"))
+                .and_then(|v| v.as_str())
+            {
+                out.push(id.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn parse_string_map(val: Option<&Value>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    if let Some(obj) = val.and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            if let Some(s) = v.as_str() {
+                out.insert(k.clone(), s.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn parse_bool_map(val: Option<&Value>) -> BTreeMap<String, bool> {
+    let mut out = BTreeMap::new();
+    if let Some(obj) = val.and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            if let Some(b) = v.as_bool() {
+                out.insert(k.clone(), b);
+            }
+        }
+    }
+    out
+}
+
+fn parse_devices(val: Option<&Value>) -> Vec<DeviceSummaryDto> {
+    let Some(arr) = val.and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| serde_json::from_value::<DeviceSummaryDto>(item.clone()).ok())
+        .collect()
+}
+
+fn is_ida_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower == "ida"
+        || lower.starts_with("ida_")
+        || lower.starts_with("ida-")
+        || lower.starts_with("idat")
+        || lower.starts_with("idalib")
+}
+
+fn build_summaries(status: &mut HostdStatus) {
+    // IDA Pro summary
+    let ida_path = status
+        .tool_paths
+        .iter()
+        .find(|(k, _)| is_ida_key(k))
+        .map(|(k, v)| (k.clone(), v.clone()));
+    let ida_tool = status.tools.iter().find(|t| is_ida_key(t)).cloned();
+
+    if let Some((key, path)) = ida_path {
+        status.ida_detected = true;
+        status.ida_summary = format!("已就绪 ({key}: {path})");
+    } else if let Some(tool) = ida_tool {
+        status.ida_detected = true;
+        status.ida_summary = format!("已就绪 ({tool})");
+    } else {
+        status.ida_detected = false;
+        status.ida_summary = "未探测到 IDA Pro（可配置 REVLAB_IDA_PATH）".to_string();
+    }
+
+    // NeverD CLI summary
+    let neverd_path = status
+        .tool_paths
+        .iter()
+        .find(|(k, _)| k.to_ascii_lowercase().contains("neverd"))
+        .map(|(k, v)| (k.clone(), v.clone()));
+    let neverd_tool = status
+        .tools
+        .iter()
+        .find(|t| t.to_ascii_lowercase().contains("neverd"))
+        .cloned();
+
+    if let Some((key, path)) = neverd_path {
+        status.neverd_detected = true;
+        status.neverd_summary = format!("已就绪 ({key}: {path})");
+    } else if let Some(tool) = neverd_tool {
+        status.neverd_detected = true;
+        status.neverd_summary = format!("已就绪 ({tool})");
+    } else {
+        status.neverd_detected = false;
+        status.neverd_summary = "未探测到 NeverD CLI（可配置 REVLAB_NEVERD_PATH）".to_string();
+    }
+
+    // Ghidra summary
+    let ghidra_path = status
+        .tool_paths
+        .iter()
+        .find(|(k, _)| k.to_ascii_lowercase().contains("ghidra"))
+        .map(|(k, v)| (k.clone(), v.clone()));
+    let ghidra_tool = status
+        .tools
+        .iter()
+        .find(|t| t.to_ascii_lowercase().contains("ghidra"))
+        .cloned();
+
+    if let Some((key, path)) = ghidra_path {
+        status.ghidra_detected = true;
+        status.ghidra_summary = format!("已就绪 ({key}: {path})");
+    } else if let Some(tool) = ghidra_tool {
+        status.ghidra_detected = true;
+        status.ghidra_summary = format!("已就绪 ({tool})");
+    } else {
+        status.ghidra_detected = false;
+        status.ghidra_summary = "未探测到 Ghidra（可配置 GHIDRA_INSTALL_DIR）".to_string();
+    }
+
+    // Frida summary
+    let frida_py = status
+        .python_modules
+        .iter()
+        .any(|(k, v)| *v && k.to_ascii_lowercase().contains("frida"));
+    let frida_tool = status
+        .tools
+        .iter()
+        .find(|t| t.to_ascii_lowercase().contains("frida"))
+        .cloned();
+    let frida_path = status
+        .tool_paths
+        .iter()
+        .find(|(k, _)| k.to_ascii_lowercase().contains("frida"))
+        .map(|(_, v)| v.clone());
+
+    if frida_py || frida_tool.is_some() || frida_path.is_some() {
+        status.frida_detected = true;
+        if let Some(py) = &status.python_path {
+            status.frida_summary = format!("已就绪 ({py})");
+        } else if let Some(p) = frida_path {
+            status.frida_summary = format!("已就绪 ({p})");
+        } else {
+            status.frida_summary = "已就绪".to_string();
+        }
+    } else {
+        status.frida_detected = false;
+        status.frida_summary = "未探测到 Frida（可配置 REVLAB_PYTHON）".to_string();
+    }
+
+    // Emulators & devices summary
+    status.emulator_count = status.devices.len();
+    status.online_device_count = status.devices.iter().filter(|d| d.online).count();
+    if !status.devices.is_empty() {
+        let names: Vec<String> = status
+            .devices
+            .iter()
+            .take(3)
+            .map(|d| {
+                let state = if d.online { "在线" } else { "离线" };
+                let label = if !d.name.is_empty() { &d.name } else { &d.id };
+                if !d.kind.is_empty() {
+                    format!("{label} ({}/{state})", d.kind)
+                } else {
+                    format!("{label} ({state})")
+                }
+            })
+            .collect();
+        let suffix = if status.devices.len() > 3 {
+            format!(" 等 {} 台", status.devices.len())
+        } else {
+            String::new()
+        };
+        status.emulator_summary = format!(
+            "{}/{} 在线 · {}{}",
+            status.online_device_count,
+            status.emulator_count,
+            names.join(", "),
+            suffix
+        );
+    } else if !status.avd_names.is_empty() {
+        status.emulator_summary = format!(
+            "0 台在线 · 发现 {} 个 AVD ({})",
+            status.avd_names.len(),
+            status.avd_names.join(", ")
+        );
+    } else {
+        status.emulator_summary = "未探测到在线模拟器或 USB 设备".to_string();
+    }
+}
+
+async fn query_hostd_status(app: &AppHandle) -> HostdStatus {
+    let state = app.state::<AppState>();
+    let (listen_addr, token) = state
+        .config
+        .lock()
+        .map(|c| (c.hostd_listen.clone(), c.hostd_token.clone()))
+        .unwrap_or_else(|_| (DEFAULT_HOSTD_LISTEN.to_string(), String::new()));
+
+    let (process_running, pid, last_error, recent_logs) = state
+        .hostd
+        .lock()
+        .map(|rt| {
+            (
+                rt.child.is_some(),
+                rt.pid,
+                rt.last_error.clone(),
+                rt.logs.iter().cloned().collect::<Vec<_>>(),
+            )
+        })
+        .unwrap_or_else(|_| (false, None, Some("状态锁异常".to_string()), Vec::new()));
+
+    // Always probe localhost (127.0.0.1:<port>) even when bound to 0.0.0.0:<port>;
+    // connecting to 0.0.0.0 fails on Windows.
+    let endpoint = local_health_endpoint(&listen_addr);
+    let workspace_root = state.workspace_root.to_string_lossy().to_string();
+
+    let mut status = HostdStatus {
+        process_running,
+        pid,
+        healthy: false,
+        listen_addr,
+        endpoint: endpoint.clone(),
+        workspace_root,
+        version: None,
+        uptime_sec: None,
+        host_id: None,
+        host_name: None,
+        os: None,
+        arch: None,
+        tools: Vec::new(),
+        tool_paths: BTreeMap::new(),
+        python_path: None,
+        python_modules: BTreeMap::new(),
+        avd_names: Vec::new(),
+        devices: Vec::new(),
+        ida_detected: false,
+        ida_summary: "等待探测…".to_string(),
+        neverd_detected: false,
+        neverd_summary: "等待探测…".to_string(),
+        ghidra_detected: false,
+        ghidra_summary: "等待探测…".to_string(),
+        frida_detected: false,
+        frida_summary: "等待探测…".to_string(),
+        emulator_count: 0,
+        online_device_count: 0,
+        emulator_summary: "等待探测…".to_string(),
+        recent_logs,
+        error: last_error,
+    };
+
+    let health_url = format!("{endpoint}/health");
+    let resp = state.http.get(&health_url).bearer_auth(&token).send().await;
+
+    match resp {
+        Ok(r) if r.status().is_success() => {
+            if let Ok(json) = r.json::<Value>().await {
+                status.healthy = json.get("ok").and_then(|v| v.as_bool()).unwrap_or(true);
+                status.version = json
+                    .get("version")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                status.uptime_sec = json.get("uptime_sec").and_then(|v| v.as_i64());
+                if let Some(ws) = json.get("workspace_root").and_then(|v| v.as_str()) {
+                    if !ws.is_empty() {
+                        status.workspace_root = ws.to_string();
+                    }
+                }
+
+                let probe_obj = json.get("probe");
+                let host_obj = json
+                    .get("host")
+                    .or_else(|| probe_obj.and_then(|p| p.get("host")));
+
+                if let Some(host) = host_obj {
+                    status.host_id = host
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    status.host_name = host
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    status.os = host
+                        .get("os")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    status.arch = host
+                        .get("arch")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    status.tools = parse_string_vec(host.get("tools"));
+                    status.devices = parse_devices(host.get("devices"));
+                }
+
+                if let Some(probe) = probe_obj {
+                    status.tool_paths = parse_string_map(probe.get("tool_paths"));
+                    status.python_path = probe
+                        .get("python_path")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string());
+                    status.python_modules = parse_bool_map(probe.get("python_modules"));
+                    status.avd_names = parse_string_vec(probe.get("avd_names"));
+                    if status.devices.is_empty() {
+                        status.devices = parse_devices(probe.get("devices"));
+                    }
+                }
+
+                // If /health omitted probe details, attempt /v1/probe as a secondary source.
+                if status.tools.is_empty() && status.tool_paths.is_empty() {
+                    let probe_url = format!("{endpoint}/v1/probe");
+                    if let Ok(pr) = state.http.get(&probe_url).bearer_auth(&token).send().await {
+                        if pr.status().is_success() {
+                            if let Ok(pjson) = pr.json::<Value>().await {
+                                if let Some(host) = pjson.get("host") {
+                                    if status.tools.is_empty() {
+                                        status.tools = parse_string_vec(host.get("tools"));
+                                    }
+                                    if status.devices.is_empty() {
+                                        status.devices = parse_devices(host.get("devices"));
+                                    }
+                                }
+                                status.tool_paths = parse_string_map(pjson.get("tool_paths"));
+                                status.python_path = pjson
+                                    .get("python_path")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.is_empty())
+                                    .map(|s| s.to_string());
+                                status.python_modules = parse_bool_map(pjson.get("python_modules"));
+                                status.avd_names = parse_string_vec(pjson.get("avd_names"));
+                                if status.devices.is_empty() {
+                                    status.devices = parse_devices(pjson.get("devices"));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                status.error = None;
+                build_summaries(&mut status);
+            } else {
+                status.error = Some("hostd /health 返回了非 JSON 响应".to_string());
+            }
+        }
+        Ok(r) => {
+            status.error = Some(format!("hostd 健康检查返回 HTTP {}", r.status()));
+        }
+        Err(err) => {
+            if status.error.is_none() {
+                status.error = Some(format!("无法连接本机 hostd ({health_url}): {err}"));
+            }
+        }
+    }
+
+    update_tray_tooltip(app, &status);
+    status
+}
+
+fn show_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+fn toggle_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let is_visible = window.is_visible().unwrap_or(false);
+        let is_minimized = window.is_minimized().unwrap_or(false);
+        if is_visible && !is_minimized {
+            let _ = window.hide();
+        } else {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+    }
+}
+
+fn navigate_to_workbench(app: &AppHandle, path: Option<&str>) -> Result<String, String> {
+    let state = app.state::<AppState>();
+    let base_url = state
+        .config
+        .lock()
+        .map_err(|_| "配置锁已损坏".to_string())?
+        .server_url
+        .clone();
+
+    let normalized = normalize_server_url(&base_url)?;
+    let suffix = path.unwrap_or(DEFAULT_WORKBENCH_PATH).trim();
+    let full_url = if suffix.is_empty() || suffix == "/" {
+        normalized
+    } else if suffix.starts_with('/') {
+        format!("{normalized}{suffix}")
+    } else {
+        format!("{normalized}/{suffix}")
+    };
+
+    let parsed = Url::parse(&full_url).map_err(|e| format!("构造目标地址失败: {e}"))?;
+    let window = app
+        .get_webview_window("main")
+        .ok_or_else(|| "主窗口不存在".to_string())?;
+    window
+        .navigate(parsed)
+        .map_err(|e| format!("导航到 ARTEX Web UI 失败: {e}"))?;
+    let _ = window.show();
+    let _ = window.unminimize();
+    let _ = window.set_focus();
+    Ok(full_url)
+}
+
+fn navigate_to_launcher(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let target_url = state
+        .launcher_url
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+
+    if let Some(window) = app.get_webview_window("main") {
+        if let Some(url) = target_url {
+            let _ = window.navigate(url);
+        }
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+    let _ = app.emit("revlab:show-probe-status", ());
+}
+
+async fn restart_hostd_internal(app: &AppHandle) -> Result<HostdStatus, String> {
+    let stop_handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        stop_hostd_sync(&stop_handle);
+    })
+    .await
+    .map_err(|e| format!("停止旧 hostd 进程失败: {e}"))?;
+
+    spawn_hostd(app)?;
+
+    // Brief grace window so revlab-hostd binds its listen port before probing.
+    let _ = tauri::async_runtime::spawn_blocking(|| {
+        std::thread::sleep(Duration::from_millis(400));
+    })
+    .await;
+
+    Ok(query_hostd_status(app).await)
+}
+
+#[tauri::command]
+async fn get_hostd_status(app: AppHandle) -> Result<HostdStatus, String> {
+    Ok(query_hostd_status(&app).await)
+}
+
+#[tauri::command]
+async fn restart_hostd(app: AppHandle) -> Result<HostdStatus, String> {
+    restart_hostd_internal(&app).await
+}
+
+#[tauri::command]
+fn get_hostd_config(state: State<'_, AppState>) -> Result<HostdConfigDto, String> {
+    let cfg = state
+        .config
+        .lock()
+        .map_err(|_| "配置锁已损坏".to_string())?;
+    Ok(HostdConfigDto {
+        server_url: cfg.server_url.clone(),
+        hostd_listen: cfg.hostd_listen.clone(),
+        hostd_register_url: cfg.hostd_register_url.clone(),
+        token_configured: !cfg.hostd_token.trim().is_empty(),
+        tool_env: cfg.tool_env.clone(),
+    })
+}
+
+#[tauri::command]
+async fn set_hostd_config(
+    app: AppHandle,
+    listen: String,
+    token: Option<String>,
+    register_url: Option<String>,
+    tool_env: Option<BTreeMap<String, String>>,
+) -> Result<HostdStatus, String> {
+    let normalized_listen = normalize_hostd_listen(&listen)?;
+    let normalized_token = match token {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.chars().any(|c| c.is_control()) {
+                return Err("配对 Token 包含非法控制字符".to_string());
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        None => None,
+    };
+    let normalized_register = match register_url {
+        Some(raw) => Some(normalize_register_url(&raw)?),
+        None => None,
+    };
+    let sanitized_env = tool_env.map(sanitize_tool_env);
+
+    let state = app.state::<AppState>();
+    let snapshot = {
+        let mut cfg = state
+            .config
+            .lock()
+            .map_err(|_| "配置锁已损坏".to_string())?;
+        cfg.hostd_listen = normalized_listen;
+        if let Some(new_token) = normalized_token {
+            cfg.hostd_token = new_token;
+        }
+        if let Some(new_register) = normalized_register {
+            cfg.hostd_register_url = new_register;
+        }
+        if let Some(new_env) = sanitized_env {
+            cfg.tool_env = new_env;
+        }
+        cfg.clone()
+    };
+    save_config(&state.config_path, &snapshot)?;
+
+    restart_hostd_internal(&app).await
+}
+
+#[tauri::command]
+fn get_server_url(state: State<'_, AppState>) -> Result<String, String> {
+    let cfg = state
+        .config
+        .lock()
+        .map_err(|_| "配置锁已损坏".to_string())?;
+    Ok(cfg.server_url.clone())
+}
+
+#[tauri::command]
+fn set_server_url(state: State<'_, AppState>, url: String) -> Result<String, String> {
+    let normalized = normalize_server_url(&url)?;
+    let snapshot = {
+        let mut cfg = state
+            .config
+            .lock()
+            .map_err(|_| "配置锁已损坏".to_string())?;
+        cfg.server_url = normalized.clone();
+        cfg.clone()
+    };
+    save_config(&state.config_path, &snapshot)?;
+    Ok(normalized)
+}
+
+#[tauri::command]
+fn open_artex_ui(app: AppHandle, path: Option<String>) -> Result<String, String> {
+    navigate_to_workbench(&app, path.as_deref())
+}
+
+fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
+    let toggle_item =
+        MenuItem::with_id(app, "toggle_window", "显示/隐藏主窗口", true, None::<&str>)?;
+    let open_ui_item = MenuItem::with_id(
+        app,
+        "open_workbench",
+        "打开 RevLab 工作台",
+        true,
+        None::<&str>,
+    )?;
+    let restart_item =
+        MenuItem::with_id(app, "restart_hostd", "重启本机 hostd", true, None::<&str>)?;
+    let probe_item = MenuItem::with_id(
+        app,
+        "view_probe_status",
+        "查看本机探测状态",
+        true,
+        None::<&str>,
+    )?;
+    let sep = PredefinedMenuItem::separator(app)?;
+    let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
+
+    let menu = Menu::with_items(
+        app,
+        &[
+            &toggle_item,
+            &open_ui_item,
+            &restart_item,
+            &probe_item,
+            &sep,
+            &quit_item,
+        ],
+    )?;
+
+    let mut builder = TrayIconBuilder::with_id(TRAY_ID)
+        .menu(&menu)
+        .tooltip("ARTEX RevLab — 正在初始化本机 hostd")
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "toggle_window" => toggle_main_window(app),
+            "open_workbench" => {
+                if let Err(err) = navigate_to_workbench(app, None) {
+                    let _ = app.emit("revlab:navigation-error", err);
+                    show_main_window(app);
+                }
+            }
+            "restart_hostd" => {
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let stop_h = handle.clone();
+                    let _ = tauri::async_runtime::spawn_blocking(move || {
+                        stop_hostd_sync(&stop_h);
+                    })
+                    .await;
+                    let _ = spawn_hostd(&handle);
+                    let _ = tauri::async_runtime::spawn_blocking(|| {
+                        std::thread::sleep(Duration::from_millis(400));
+                    })
+                    .await;
+                    let status = query_hostd_status(&handle).await;
+                    let _ = handle.emit("revlab:hostd-restarted", status);
+                });
+            }
+            "view_probe_status" => navigate_to_launcher(app),
+            "quit" => {
+                stop_hostd_sync(app);
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                toggle_main_window(tray.app_handle());
+            }
+        });
+
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.to_owned());
+    }
+
+    builder.build(app)?;
+    Ok(())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_shell::init())
+        .setup(|app| {
+            let config_dir = app
+                .path()
+                .app_config_dir()
+                .unwrap_or_else(|_| std::env::temp_dir().join("artex-revlab"));
+            let config_path = config_dir.join(CONFIG_FILE_NAME);
+            let config = load_or_init_config(&config_path)?;
+            let workspace_root = resolve_workspace_root(app.handle());
+
+            let http = reqwest::Client::builder()
+                .timeout(Duration::from_secs(3))
+                .no_proxy()
+                .build()
+                .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
+
+            let initial_url = app.get_webview_window("main").and_then(|w| w.url().ok());
+
+            app.manage(AppState {
+                config: Mutex::new(config),
+                config_path,
+                workspace_root,
+                launcher_url: Mutex::new(initial_url),
+                hostd: Mutex::new(HostdRuntime::default()),
+                http,
+            });
+
+            setup_tray(app)?;
+
+            // Auto-spawn embedded revlab-hostd sidecar on desktop startup.
+            let handle = app.handle().clone();
+            if let Err(err) = spawn_hostd(&handle) {
+                let st = handle.state::<AppState>();
+                st.push_log(format!("[desktop] startup warning: {err}"));
+                if let Ok(mut rt) = st.hostd.lock() {
+                    rt.last_error = Some(err);
+                };
+            } else {
+                let probe_handle = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = tauri::async_runtime::spawn_blocking(|| {
+                        std::thread::sleep(Duration::from_millis(600));
+                    })
+                    .await;
+                    let _ = query_hostd_status(&probe_handle).await;
+                });
+            }
+
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" {
+                    api.prevent_close();
+                    let _ = window.hide();
+                    let state = window.app_handle().state::<AppState>();
+                    state.push_log(
+                        "[desktop] 主窗口已最小化至系统托盘，revlab-hostd 继续在后台运行"
+                            .to_string(),
+                    );
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_hostd_status,
+            restart_hostd,
+            get_hostd_config,
+            set_hostd_config,
+            get_server_url,
+            set_server_url,
+            open_artex_ui,
+        ]);
+
+    let app = builder
+        .build(tauri::generate_context!())
+        .expect("error while building ARTEX RevLab desktop application");
+
+    app.run(|app_handle, event| match event {
+        RunEvent::Exit => {
+            stop_hostd_sync(app_handle);
+        }
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen {
+            has_visible_windows,
+            ..
+        } if !has_visible_windows => {
+            show_main_window(app_handle);
+        }
+        _ => {}
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_normalize_hostd_listen() {
+        assert_eq!(
+            normalize_hostd_listen("127.0.0.1:9100").unwrap(),
+            "127.0.0.1:9100"
+        );
+        assert_eq!(
+            normalize_hostd_listen(" 0.0.0.0:9100 ").unwrap(),
+            "0.0.0.0:9100"
+        );
+        assert_eq!(
+            normalize_hostd_listen("0.0.0.0:65535").unwrap(),
+            "0.0.0.0:65535"
+        );
+        assert!(normalize_hostd_listen("192.168.1.10:9100").is_err());
+        assert!(normalize_hostd_listen("0.0.0.0:80").is_err());
+        assert!(normalize_hostd_listen("127.0.0.1:0").is_err());
+        assert!(normalize_hostd_listen("127.0.0.1").is_err());
+    }
+
+    #[test]
+    fn test_local_health_endpoint_maps_wildcard_to_loopback() {
+        assert_eq!(
+            local_health_endpoint("0.0.0.0:9100"),
+            "http://127.0.0.1:9100"
+        );
+        assert_eq!(
+            local_health_endpoint("127.0.0.1:9100"),
+            "http://127.0.0.1:9100"
+        );
+        assert_eq!(
+            local_health_endpoint("0.0.0.0:19100"),
+            "http://127.0.0.1:19100"
+        );
+    }
+
+    #[test]
+    fn test_normalize_register_url() {
+        assert_eq!(normalize_register_url("").unwrap(), "");
+        assert_eq!(normalize_register_url("   ").unwrap(), "");
+        assert_eq!(
+            normalize_register_url("http://127.0.0.1:8787/api/revlab/hosts/heartbeat/").unwrap(),
+            "http://127.0.0.1:8787/api/revlab/hosts/heartbeat"
+        );
+        assert!(normalize_register_url("ftp://127.0.0.1/heartbeat").is_err());
+        assert!(normalize_register_url("not-a-url").is_err());
+    }
+
+    #[test]
+    fn test_sanitize_tool_env_whitelist() {
+        let mut raw = BTreeMap::new();
+        raw.insert(
+            "REVLAB_NEVERD_PATH".to_string(),
+            " /opt/neverd/bin/neverd ".to_string(),
+        );
+        raw.insert("REVLAB_IDA_PATH".to_string(), "".to_string());
+        raw.insert("PATH".to_string(), "/tmp/evil".to_string());
+        raw.insert("LD_PRELOAD".to_string(), "/tmp/evil.so".to_string());
+        raw.insert("UNIDBG_HOME".to_string(), "/opt/unidbg".to_string());
+
+        let sanitized = sanitize_tool_env(raw);
+        assert_eq!(sanitized.len(), 2);
+        assert_eq!(
+            sanitized.get("REVLAB_NEVERD_PATH").map(String::as_str),
+            Some("/opt/neverd/bin/neverd")
+        );
+        assert_eq!(
+            sanitized.get("UNIDBG_HOME").map(String::as_str),
+            Some("/opt/unidbg")
+        );
+        assert!(!sanitized.contains_key("PATH"));
+        assert!(!sanitized.contains_key("LD_PRELOAD"));
+        assert!(!sanitized.contains_key("REVLAB_IDA_PATH"));
+    }
+
+    #[test]
+    fn test_build_summaries_detects_neverd() {
+        let mut status = HostdStatus {
+            process_running: true,
+            pid: Some(1234),
+            healthy: true,
+            listen_addr: "0.0.0.0:9100".to_string(),
+            endpoint: "http://127.0.0.1:9100".to_string(),
+            workspace_root: "/tmp/ws".to_string(),
+            version: Some("1.0.0".to_string()),
+            uptime_sec: Some(10),
+            host_id: None,
+            host_name: None,
+            os: None,
+            arch: None,
+            tools: vec!["neverd".to_string()],
+            tool_paths: BTreeMap::from([(
+                "neverd".to_string(),
+                "/usr/local/bin/neverd".to_string(),
+            )]),
+            python_path: None,
+            python_modules: BTreeMap::new(),
+            avd_names: Vec::new(),
+            devices: Vec::new(),
+            ida_detected: false,
+            ida_summary: String::new(),
+            neverd_detected: false,
+            neverd_summary: String::new(),
+            ghidra_detected: false,
+            ghidra_summary: String::new(),
+            frida_detected: false,
+            frida_summary: String::new(),
+            emulator_count: 0,
+            online_device_count: 0,
+            emulator_summary: String::new(),
+            recent_logs: Vec::new(),
+            error: None,
+        };
+
+        build_summaries(&mut status);
+        assert!(status.neverd_detected);
+        assert!(status.neverd_summary.contains("/usr/local/bin/neverd"));
+        assert!(!status.ida_detected);
+        assert!(status.ida_summary.contains("REVLAB_IDA_PATH"));
+    }
+}
