@@ -57,10 +57,29 @@ import type {
   RevlabStatus,
   RevlabSymbolInheritResult,
   RevlabSymbolMapping,
+  RevlabAdapterImportResult,
+  RevlabAIContextResponse,
+  RevlabBaselineRecord,
+  RevlabBridgeSyncPreview,
+  RevlabCapabilitiesResponse,
+  RevlabDiffCandidate,
+  RevlabPlaybook,
+  RevlabRegressionResult,
+  RevlabSearchResult,
+  RevlabStructDecodeResult,
+  RevlabStructField,
+  RevlabStructRecord,
   RevlabTarget,
   RevlabTargetDiff,
   RevlabTargetPatch,
+  RevlabTargetPolicy,
+  RevlabTimelineResponse,
   RevlabTool,
+  RevlabToolBridgeBundle,
+  RevlabTopicLens,
+  RevlabTopicProjection,
+  RevlabVerificationPlan,
+  RevlabVerificationTrial,
 } from "./types";
 
 function enc(segment: string): string {
@@ -983,12 +1002,294 @@ export async function runDynamicTrace(
     package?: string;
     duration_sec?: number;
     launch_if_stopped?: boolean;
+    diff_phase?: "baseline" | "triggered";
   },
 ): Promise<RevlabDynamicTraceResult> {
   return revlabJson<RevlabDynamicTraceResult>(`/targets/${enc(targetId)}/dynamic-trace`, {
     method: "POST",
     body: JSON.stringify(opts ?? {}),
   });
+}
+
+// ---------- RevLab 2.0 Commercial Workbench APIs ----------
+
+export function openTargetEventsStream(targetId: string, sinceSeq = 0): SSEStream {
+  const qs = sinceSeq > 0 ? `?since_seq=${sinceSeq}` : "";
+  return openSSE(`/api/revlab/targets/${enc(targetId)}/events/stream${qs}`);
+}
+
+export async function getTargetTimeline(
+  targetId: string,
+  opts?: { since_seq?: number; kind?: string; limit?: number },
+): Promise<RevlabTimelineResponse> {
+  const q = new URLSearchParams();
+  if (opts?.since_seq && opts.since_seq > 0) q.set("since_seq", String(opts.since_seq));
+  if (opts?.kind) q.set("kind", opts.kind);
+  if (opts?.limit) q.set("limit", String(opts.limit));
+  const suffix = q.toString() ? `?${q.toString()}` : "";
+  return revlabJson<RevlabTimelineResponse>(`/targets/${enc(targetId)}/timeline${suffix}`);
+}
+
+export async function getTopicCallGraph(
+  targetId: string,
+  lens: RevlabTopicLens,
+): Promise<RevlabTopicProjection> {
+  return revlabJson<RevlabTopicProjection>(`/callgraph/${enc(targetId)}/topic?lens=${enc(lens)}`);
+}
+
+export async function locateActionDiff(
+  targetId: string,
+  body: {
+    baseline: { phase: "baseline"; hits?: Array<{ dst_id: string; count?: number; dst_name?: string }>; blocks?: string[] };
+    triggered: { phase: "triggered"; hits?: Array<{ dst_id: string; count?: number; dst_name?: string }>; blocks?: string[] };
+  },
+): Promise<{ target_id: string; candidates: RevlabDiffCandidate[]; count: number }> {
+  return revlabJson(`/targets/${enc(targetId)}/locate/diff`, {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export async function locatePacketBacktrace(
+  targetId: string,
+  body: {
+    packet_id: string;
+    direction?: string;
+    protocol?: string;
+    endpoint?: string;
+    payload_preview?: string;
+    thread_id?: string;
+    stack_frames: string[];
+  },
+): Promise<{ matched_node_ids: string[]; added_edges: number }> {
+  return revlabJson(`/targets/${enc(targetId)}/locate/packet-backtrace`, {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export async function locateWatchpointHits(
+  targetId: string,
+  hits: Array<{
+    address: string;
+    access: "read" | "write" | "exec";
+    size: number;
+    old_value_hex?: string;
+    new_value_hex?: string;
+    instruction_addr?: string;
+    function_name?: string;
+    module?: string;
+  }>,
+): Promise<{ touched_node_ids: string[]; added_edges: number }> {
+  return revlabJson(`/targets/${enc(targetId)}/locate/watchpoint`, {
+    method: "POST",
+    body: JSON.stringify({ hits }),
+  });
+}
+
+export async function ingestRuntimeDump(
+  targetId: string,
+  body: { label: string; format?: string; raw_base64: string; source_note?: string },
+): Promise<{ added_nodes: number; added_edges: number; conflicts: number }> {
+  return revlabJson(`/targets/${enc(targetId)}/ingest-dump`, {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export async function listTargetStructs(targetId: string): Promise<RevlabStructRecord[]> {
+  const res = await revlabJson<{ structs?: RevlabStructRecord[] }>(`/targets/${enc(targetId)}/structs`);
+  return res.structs ?? [];
+}
+
+export async function upsertTargetStruct(
+  targetId: string,
+  body: {
+    id?: string;
+    name: string;
+    base_addr?: string;
+    protocol_hint?: string;
+    fields: RevlabStructField[];
+  },
+): Promise<RevlabStructRecord> {
+  return revlabJson<RevlabStructRecord>(`/targets/${enc(targetId)}/structs`, {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export async function deleteTargetStruct(targetId: string, structId: string): Promise<void> {
+  await revlabJson(`/targets/${enc(targetId)}/structs/${enc(structId)}`, { method: "DELETE" });
+}
+
+export async function decodeTargetStruct(
+  targetId: string,
+  body: {
+    struct_id?: string;
+    struct_def?: Partial<RevlabStructRecord>;
+    hex: string;
+    auto_infer?: boolean;
+  },
+): Promise<RevlabStructDecodeResult> {
+  return revlabJson<RevlabStructDecodeResult>(`/targets/${enc(targetId)}/structs/decode`, {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export async function importAdapterSymbols(
+  targetId: string,
+  adapter: "unity_il2cpp" | "unreal_sdk" | "lua" | "quickjs" | "v8",
+  payloadJson: unknown,
+): Promise<RevlabAdapterImportResult> {
+  return revlabJson<RevlabAdapterImportResult>(`/targets/${enc(targetId)}/adapters/import`, {
+    method: "POST",
+    body: JSON.stringify({ adapter, payload_json: payloadJson }),
+  });
+}
+
+export async function exportToolBridge(
+  targetId: string,
+  tool: "ida" | "ghidra" | "jadx",
+): Promise<{ bundle: RevlabToolBridgeBundle; script: string }> {
+  return revlabJson(`/targets/${enc(targetId)}/bridge/sync?tool=${enc(tool)}`);
+}
+
+export async function importToolBridge(
+  targetId: string,
+  body: { bundle: RevlabToolBridgeBundle; apply?: boolean; force_overwrite_reviewed?: boolean },
+): Promise<{ preview: RevlabBridgeSyncPreview; applied_count: number }> {
+  return revlabJson(`/targets/${enc(targetId)}/bridge/sync`, {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export async function searchTargetWorkbench(
+  targetId: string,
+  query: string,
+  scope = "all",
+  signal?: AbortSignal,
+): Promise<{ query: string; total: number; results: RevlabSearchResult[] }> {
+  return revlabJson(`/targets/${enc(targetId)}/search?q=${enc(query)}&scope=${enc(scope)}`, { signal });
+}
+
+export async function getRevlabCapabilities(): Promise<RevlabCapabilitiesResponse> {
+  return revlabJson<RevlabCapabilitiesResponse>("/capabilities");
+}
+
+export async function getTargetPolicy(targetId: string): Promise<RevlabTargetPolicy> {
+  return revlabJson<RevlabTargetPolicy>(`/targets/${enc(targetId)}/policy`);
+}
+
+export async function updateTargetPolicy(
+  targetId: string,
+  patch: Partial<RevlabTargetPolicy>,
+): Promise<RevlabTargetPolicy> {
+  return revlabJson<RevlabTargetPolicy>(`/targets/${enc(targetId)}/policy`, {
+    method: "PUT",
+    body: JSON.stringify(patch),
+  });
+}
+
+export async function buildNodeAIContext(
+  targetId: string,
+  body: { node_id: string; line_id?: string; lens?: string; action?: string; user_prompt?: string },
+): Promise<RevlabAIContextResponse> {
+  return revlabJson<RevlabAIContextResponse>(`/targets/${enc(targetId)}/ai-context`, {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export async function listVerificationPlans(
+  targetId: string,
+): Promise<{ target_id: string; policy: RevlabTargetPolicy; plans: RevlabVerificationPlan[] }> {
+  return revlabJson(`/targets/${enc(targetId)}/verifications`);
+}
+
+export async function createVerificationPlan(
+  targetId: string,
+  body: {
+    line_id?: string;
+    node_id: string;
+    title: string;
+    mode: "read_only" | "controlled_test";
+    test_kind: string;
+    test_matrix?: Array<Record<string, unknown>>;
+  },
+): Promise<RevlabVerificationPlan> {
+  return revlabJson<RevlabVerificationPlan>(`/targets/${enc(targetId)}/verifications`, {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export async function approveVerificationPlan(
+  targetId: string,
+  planId: string,
+  body: { approved_by: string; approval_note?: string; decision?: "approve" | "reject" },
+): Promise<RevlabVerificationPlan> {
+  return revlabJson<RevlabVerificationPlan>(`/targets/${enc(targetId)}/verifications/${enc(planId)}/approve`, {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export async function runVerificationPlan(
+  targetId: string,
+  planId: string,
+  body: { trials?: RevlabVerificationTrial[]; restore_verified?: boolean },
+): Promise<RevlabVerificationPlan> {
+  return revlabJson<RevlabVerificationPlan>(`/targets/${enc(targetId)}/verifications/${enc(planId)}/run`, {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export async function listBaselines(targetId: string): Promise<RevlabBaselineRecord[]> {
+  const res = await revlabJson<{ baselines?: RevlabBaselineRecord[] }>(`/targets/${enc(targetId)}/baselines`);
+  return res.baselines ?? [];
+}
+
+export async function createBaseline(targetId: string, label: string): Promise<RevlabBaselineRecord> {
+  return revlabJson<RevlabBaselineRecord>(`/targets/${enc(targetId)}/baselines`, {
+    method: "POST",
+    body: JSON.stringify({ label }),
+  });
+}
+
+export async function runRegressionAgainstBaseline(
+  targetId: string,
+  baselineId: string,
+  baselineTargetId?: string,
+): Promise<RevlabRegressionResult> {
+  return revlabJson<RevlabRegressionResult>(`/targets/${enc(targetId)}/regression`, {
+    method: "POST",
+    body: JSON.stringify({ baseline_id: baselineId, baseline_target_id: baselineTargetId }),
+  });
+}
+
+export async function exportAudienceReport(
+  targetId: string,
+  audience: "rd" | "security" | "executive" | "ci",
+): Promise<string> {
+  const r = await apiFetch(`/revlab/targets/${enc(targetId)}/export-report?audience=${enc(audience)}&raw=1`, {
+    method: "GET",
+  });
+  if (!r.ok) {
+    throw new ApiError(await errorMessage(r, `GET /revlab/targets/${targetId}/export-report: ${r.status}`), r.status);
+  }
+  return r.text();
+}
+
+export async function listRevlabPlaybooks(): Promise<RevlabPlaybook[]> {
+  const res = await revlabJson<{ playbooks?: RevlabPlaybook[] }>("/playbooks");
+  return (res.playbooks ?? []).map((pb) => ({
+    ...pb,
+    title: pb.title || pb.name || pb.id,
+    prompt_template: pb.prompt_template || pb.prompt_templates?.[0] || "",
+  }));
 }
 
 export const revlabApi = {
@@ -1054,4 +1355,32 @@ export const revlabApi = {
   savePemFile,
   ensureDeviceFrida,
   runDynamicTrace,
+  openTargetEventsStream,
+  getTargetTimeline,
+  getTopicCallGraph,
+  locateActionDiff,
+  locatePacketBacktrace,
+  locateWatchpointHits,
+  ingestRuntimeDump,
+  listTargetStructs,
+  upsertTargetStruct,
+  deleteTargetStruct,
+  decodeTargetStruct,
+  importAdapterSymbols,
+  exportToolBridge,
+  importToolBridge,
+  searchTargetWorkbench,
+  getRevlabCapabilities,
+  getTargetPolicy,
+  updateTargetPolicy,
+  buildNodeAIContext,
+  listVerificationPlans,
+  createVerificationPlan,
+  approveVerificationPlan,
+  runVerificationPlan,
+  listBaselines,
+  createBaseline,
+  runRegressionAgainstBaseline,
+  exportAudienceReport,
+  listRevlabPlaybooks,
 };

@@ -30,10 +30,12 @@ import "@xyflow/react/dist/style.css";
 import type { Graph as G6Graph, GraphOptions as G6GraphOptions } from "@antv/g6";
 import {
   ActivityIcon,
+  AlertTriangleIcon,
   ArrowLeftRightIcon,
   ArrowRightIcon,
   BoxesIcon,
   CheckIcon,
+  ChevronDownIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
   CircuitBoardIcon,
@@ -54,10 +56,11 @@ import {
   HardDriveIcon,
   KeyRoundIcon,
   LayersIcon,
-  ListTreeIcon,
   Loader2Icon,
   MapIcon,
+  Maximize2Icon,
   MemoryStickIcon,
+  MoreHorizontalIcon,
   NetworkIcon,
   PaletteIcon,
   QuoteIcon,
@@ -67,7 +70,9 @@ import {
   ScanSearchIcon,
   SearchIcon,
   ShareIcon,
+  ShieldCheckIcon,
   SirenIcon,
+  SlidersHorizontalIcon,
   SparklesIcon,
   SyringeIcon,
   WaypointsIcon,
@@ -80,6 +85,13 @@ import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -92,11 +104,16 @@ import {
   findCallGraphPaths,
   getCallGraph,
   getCallGraphReport,
+  getTargetTimeline,
+  getTopicCallGraph,
   isMissingRouteError,
+  openTargetEventsStream,
   runDynamicTrace,
 } from "./api";
 import { targetLabel } from "./device-meta";
+import { FlowOutlineRail, FlowPicker } from "./flow-picker";
 import { LaunchTaskDialog, type LaunchTaskRequest, requestLaunchTask } from "./launch-task-dialog";
+import { NodeAIWorkbench } from "./node-ai-workbench";
 import type {
   CallGraphBehavior,
   CallGraphData,
@@ -112,7 +129,11 @@ import type {
   CallGraphReport,
   CallGraphTraceSample,
   RevlabDevice,
+  RevlabEvidenceFlags,
+  RevlabResearchLine,
   RevlabTarget,
+  RevlabTopicLens,
+  RevlabTopicProjection,
 } from "./types";
 
 // Cross-layer behavior & feature-flow graph. Static edges come from jadx / IDA /
@@ -1460,6 +1481,7 @@ function FlowCanvas({
   highlight,
   anchors,
   centerRequest,
+  fitViewSeq,
   onSelectMethod,
   onToggleCluster,
 }: {
@@ -1470,6 +1492,7 @@ function FlowCanvas({
   highlight: Highlight | null;
   anchors: { a: string | null; b: string | null };
   centerRequest: CenterRequest | null;
+  fitViewSeq?: number;
   onSelectMethod: (id: string | null) => void;
   onToggleCluster: (pkg: string) => void;
 }) {
@@ -1605,6 +1628,12 @@ function FlowCanvas({
     const raf = requestAnimationFrame(() => void fitView({ nodes: ids, padding: 0.25, duration: 400, maxZoom: 1.2 }));
     return () => cancelAnimationFrame(raf);
   }, [highlight, view.methods, fitView]);
+
+  React.useEffect(() => {
+    if (!fitViewSeq) return;
+    const raf = requestAnimationFrame(() => void fitView({ padding: 0.12, duration: 250 }));
+    return () => cancelAnimationFrame(raf);
+  }, [fitViewSeq, fitView]);
 
   React.useEffect(() => {
     if (!centerRequest) return;
@@ -1765,6 +1794,7 @@ function G6Canvas({
   selectedId,
   highlight,
   centerRequest,
+  fitViewSeq,
   onSelectMethod,
 }: {
   /** Always the unclustered view: G6 draws packages as combos around their methods. */
@@ -1773,6 +1803,7 @@ function G6Canvas({
   selectedId: string | null;
   highlight: Highlight | null;
   centerRequest: CenterRequest | null;
+  fitViewSeq?: number;
   onSelectMethod: (id: string | null) => void;
 }) {
   const containerRef = React.useRef<HTMLDivElement>(null);
@@ -1984,6 +2015,12 @@ function G6Canvas({
     }
     void g.setElementState(states).catch(() => undefined);
   }, [selectedId, highlight, loading, view.methods, view.edges]);
+
+  React.useEffect(() => {
+    const g = graphRef.current;
+    if (!g || loading || !fitViewSeq) return;
+    void g.fitView().catch(() => undefined);
+  }, [fitViewSeq, loading]);
 
   React.useEffect(() => {
     const g = graphRef.current;
@@ -2297,11 +2334,20 @@ function StaticEvidenceList({ items }: { items: string[] }) {
   );
 }
 
-function NodeDetailPanel({
+type InspectorTab = "details" | "evidence" | "ai";
+
+function NodeInspectorPanel({
   node,
   data,
   layer,
   anchors,
+  evidenceFlags,
+  target,
+  lens,
+  activeLine,
+  onSelectLine,
+  onResearchMutated,
+  onLaunchNodeAITask,
   onSelect,
   onSetAnchor,
   onLaunch,
@@ -2311,11 +2357,19 @@ function NodeDetailPanel({
   data: CallGraphData;
   layer: CallGraphLayer;
   anchors: { a: string | null; b: string | null };
+  evidenceFlags?: RevlabEvidenceFlags;
+  target?: RevlabTarget | null;
+  lens: RevlabTopicLens;
+  activeLine?: RevlabResearchLine;
+  onSelectLine?: (lineId: string) => void;
+  onResearchMutated?: () => void;
+  onLaunchNodeAITask?: (prompt: string, title: string) => void;
   onSelect: (id: string) => void;
   onSetAnchor: (anchor: Anchor, id: string) => void;
   onLaunch: () => void;
   onClose: () => void;
 }) {
+  const [tab, setTab] = React.useState<InspectorTab>("details");
   const meta = langMeta(node.language);
   const lm = layerMeta(layer);
   const byId = React.useMemo(() => new Map(data.nodes.map((n) => [n.id, n])), [data.nodes]);
@@ -2353,6 +2407,7 @@ function NodeDetailPanel({
   const otherEvidence = evidence.filter((l) => l.kind !== "traffic");
   const staticEvidence = asStringList(node.static_evidence);
   const raw = rawSignature(node);
+  const evidenceTotal = staticEvidence.length + samples.length + evidence.length;
 
   const neighborChip = (n: CallGraphNode, e: CallGraphEdge) => {
     const v = edgeVisual(e);
@@ -2375,285 +2430,329 @@ function NodeDetailPanel({
   const isB = anchors.b === node.id;
 
   return (
-    <aside className="flex min-h-0 w-full flex-col overflow-hidden border-l bg-card lg:w-[460px] lg:shrink-0">
-      <div className="min-h-0 flex-1 overflow-y-auto">
-        {/* Semantic summary card */}
-        <div className="border-b p-3">
-          <div className="flex items-start gap-2">
-            <div className="min-w-0 flex-1">
-              <div className="flex flex-wrap items-center gap-1">
-                <span className={cn("rounded border px-1 py-px font-bold font-mono text-[10px]", meta.chip)}>
-                  {meta.label}
-                </span>
-                <span
-                  className="inline-flex items-center gap-1 rounded px-1.5 py-px font-semibold text-[10px]"
-                  style={{ backgroundColor: `${lm.hex}1a`, color: lm.hex }}
-                >
-                  <lm.icon className="size-3" />
-                  {lm.label}
-                </span>
-                <BehaviorBadge behavior={node.behavior} />
-                {node.process_zone && (
-                  <span className="rounded border border-dashed px-1 font-mono text-[10px] text-muted-foreground">
-                    {node.process_zone}
-                  </span>
-                )}
-                {isA && <AnchorBadge anchor="A" className="size-4 text-[9px] ring-0" />}
-                {isB && <AnchorBadge anchor="B" className="size-4 text-[9px] ring-0" />}
-              </div>
-              <h3
-                className={cn(
-                  "mt-1.5 break-words font-semibold text-[15px] leading-snug",
-                  !node.semantic_name && "font-mono text-sm",
-                )}
+    <div className="flex min-h-0 w-full min-w-0 flex-1 flex-col overflow-hidden">
+      {/* Pinned compact node header */}
+      <div className="shrink-0 border-b px-3 py-2.5">
+        <div className="flex items-start gap-2">
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-1">
+              <span className={cn("rounded border px-1 py-px font-bold font-mono text-[10px]", meta.chip)}>
+                {meta.label}
+              </span>
+              <span
+                className="inline-flex items-center gap-1 rounded px-1.5 py-px font-semibold text-[10px]"
+                style={{ backgroundColor: `${lm.hex}1a`, color: lm.hex }}
               >
-                {displayName(node)}
-              </h3>
-              <div className="mt-0.5 flex items-center gap-1 font-mono text-[11px] text-muted-foreground">
-                <span className="min-w-0 truncate" title={raw}>
-                  {raw}
-                  {node.address && !raw.includes(node.address) && ` @ ${node.address}`}
+                <lm.icon className="size-3" />
+                {lm.label}
+              </span>
+              <BehaviorBadge behavior={node.behavior} />
+              {node.process_zone && (
+                <span className="rounded border border-dashed px-1 font-mono text-[10px] text-muted-foreground">
+                  {node.process_zone}
                 </span>
-                <CopyButton text={raw} className="size-5" />
+              )}
+              {isA && <AnchorBadge anchor="A" className="size-4 text-[9px] ring-0" />}
+              {isB && <AnchorBadge anchor="B" className="size-4 text-[9px] ring-0" />}
+            </div>
+            <h3
+              className={cn(
+                "mt-1.5 break-words font-semibold text-sm leading-snug",
+                !node.semantic_name && "font-mono text-[13px]",
+              )}
+            >
+              {displayName(node)}
+            </h3>
+            <div className="mt-0.5 flex items-center gap-1 font-mono text-[10.5px] text-muted-foreground">
+              <span className="min-w-0 truncate" title={raw}>
+                {raw}
+                {node.address && !raw.includes(node.address) && ` @ ${node.address}`}
+              </span>
+              <CopyButton text={raw} className="size-5 shrink-0" />
+            </div>
+          </div>
+          <Button
+            size="icon"
+            variant="ghost"
+            className="size-6 shrink-0"
+            title={t("Close")}
+            aria-label={t("Close")}
+            onClick={onClose}
+          >
+            <XIcon className="size-3.5" />
+          </Button>
+        </div>
+      </div>
+
+      {/* 3-Tab Inspector Bar: Details | Evidence | AI */}
+      <div role="tablist" className="flex shrink-0 items-center gap-1 border-b bg-muted/20 px-2.5 py-1.5">
+        {(
+          [
+            { id: "details", label: t("Details") },
+            { id: "evidence", label: t("Evidence"), count: evidenceTotal },
+            { id: "ai", label: "AI" },
+          ] as Array<{ id: InspectorTab; label: string; count?: number }>
+        ).map((item) => (
+          <button
+            key={item.id}
+            type="button"
+            role="tab"
+            aria-selected={tab === item.id}
+            onClick={() => setTab(item.id)}
+            className={cn(
+              "inline-flex h-6 flex-1 items-center justify-center gap-1 rounded-md px-2 text-xs font-medium transition-colors",
+              tab === item.id
+                ? "bg-background text-foreground shadow-xs ring-1 ring-border"
+                : "text-muted-foreground hover:text-foreground",
+            )}
+          >
+            <span>{item.label}</span>
+            {item.count !== undefined && item.count > 0 && (
+              <span className="font-mono text-[10px] text-muted-foreground tabular-nums">{item.count}</span>
+            )}
+            {item.id === "evidence" && evidenceFlags?.conflict && (
+              <span className="size-1.5 rounded-full bg-destructive" />
+            )}
+          </button>
+        ))}
+      </div>
+
+      {/* Single vertical scroll body */}
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        {tab === "details" && (
+          <div className="min-w-0">
+            <div className="space-y-2 border-b p-3">
+              {node.summary && (
+                <p className="rounded-lg bg-muted/40 px-2.5 py-2 text-xs text-foreground/90 leading-relaxed">
+                  {node.summary}
+                </p>
+              )}
+              <div className="flex flex-wrap gap-1">
+                {node.hit_count > 0 ? (
+                  <Badge className="h-5 gap-1 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
+                    <ZapIcon className="size-3" />
+                    {t("{n} hits", { n: formatCount(node.hit_count) })}
+                  </Badge>
+                ) : (
+                  <Badge variant="outline" className="h-5">
+                    {t("Static only")}
+                  </Badge>
+                )}
+                {node.first_hit_at !== undefined && (
+                  <Badge variant="outline" className="h-5 font-mono">
+                    {t("First hit {time}", { time: formatTime(node.first_hit_at) })}
+                  </Badge>
+                )}
+                {node.is_entry && (
+                  <Badge variant="outline" className="h-5">
+                    {t("Entry point")}
+                  </Badge>
+                )}
+                {node.is_jni_bridge && (
+                  <Badge className="h-5 bg-fuchsia-500/15 text-fuchsia-700 dark:text-fuchsia-300">
+                    {t("JNI bridge")}
+                  </Badge>
+                )}
+                {node.is_obfuscated && (
+                  <Badge className="h-5 bg-amber-500/15 text-amber-700 dark:text-amber-300">
+                    {t("Obfuscated")}
+                  </Badge>
+                )}
+                {asStringList(node.tags).map((tag) => (
+                  <Badge key={tag} variant="secondary" className="h-5 font-normal">
+                    #{tag}
+                  </Badge>
+                ))}
+              </div>
+              <div className="flex flex-wrap gap-1.5 pt-0.5">
+                <Button
+                  size="xs"
+                  variant={isA ? "default" : "outline"}
+                  className={cn(isA && "bg-blue-600 text-white hover:bg-blue-600/90")}
+                  onClick={() => onSetAnchor("A", node.id)}
+                >
+                  <span className="font-bold font-mono">A</span>
+                  {t("Set as start A")}
+                </Button>
+                <Button
+                  size="xs"
+                  variant={isB ? "default" : "outline"}
+                  className={cn(isB && "bg-rose-600 text-white hover:bg-rose-600/90")}
+                  onClick={() => onSetAnchor("B", node.id)}
+                >
+                  <span className="font-bold font-mono">B</span>
+                  {t("Set as end B")}
+                </Button>
+                <Button size="xs" variant="ghost" className="ml-auto" onClick={onLaunch}>
+                  <SparklesIcon className="text-indigo-500" />
+                  {t("AI deep-dive")}
+                </Button>
               </div>
             </div>
-            <Button size="icon" variant="ghost" className="size-7 shrink-0" title={t("Close")} onClick={onClose}>
-              <XIcon className="size-4" />
-            </Button>
-          </div>
-          {node.summary && (
-            <p className="mt-2 rounded-lg bg-muted/40 px-2.5 py-2 text-[12px] text-foreground/90 leading-relaxed">
-              {node.summary}
-            </p>
-          )}
-          <div className="mt-2 flex flex-wrap gap-1">
-            {node.hit_count > 0 ? (
-              <Badge className="h-5 gap-1 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
-                <ZapIcon className="size-3" />
-                {t("{n} hits", { n: formatCount(node.hit_count) })}
-              </Badge>
-            ) : (
-              <Badge variant="outline" className="h-5">
-                {t("Static only")}
-              </Badge>
-            )}
-            {node.first_hit_at !== undefined && (
-              <Badge variant="outline" className="h-5 font-mono">
-                {t("First hit {time}", { time: formatTime(node.first_hit_at) })}
-              </Badge>
-            )}
-            {node.is_entry && (
-              <Badge variant="outline" className="h-5">
-                {t("Entry point")}
-              </Badge>
-            )}
-            {node.is_jni_bridge && (
-              <Badge className="h-5 bg-fuchsia-500/15 text-fuchsia-700 dark:text-fuchsia-300">{t("JNI bridge")}</Badge>
-            )}
-            {node.is_obfuscated && (
-              <Badge className="h-5 bg-amber-500/15 text-amber-700 dark:text-amber-300">{t("Obfuscated")}</Badge>
-            )}
-            {asStringList(node.tags).map((tag) => (
-              <Badge key={tag} variant="secondary" className="h-5 font-normal">
-                #{tag}
-              </Badge>
-            ))}
-          </div>
-          <div className="mt-2.5 flex flex-wrap gap-1.5">
-            <Button
-              size="xs"
-              variant={isA ? "default" : "outline"}
-              className={cn(isA && "bg-blue-600 text-white hover:bg-blue-600/90")}
-              onClick={() => onSetAnchor("A", node.id)}
-            >
-              <span className="font-bold font-mono">A</span>
-              {t("Set as start A")}
-            </Button>
-            <Button
-              size="xs"
-              variant={isB ? "default" : "outline"}
-              className={cn(isB && "bg-rose-600 text-white hover:bg-rose-600/90")}
-              onClick={() => onSetAnchor("B", node.id)}
-            >
-              <span className="font-bold font-mono">B</span>
-              {t("Set as end B")}
-            </Button>
-            <Button size="xs" variant="ghost" className="ml-auto" onClick={onLaunch}>
-              <SparklesIcon className="text-indigo-500" />
-              {t("AI deep-dive")}
-            </Button>
-          </div>
-        </div>
 
-        {(callers.length > 0 || callees.length > 0) && (
-          <div className="space-y-1.5 border-b px-3 py-2">
-            {callers.length > 0 && (
-              <div className="flex flex-wrap items-center gap-1">
-                <span className="w-14 text-[11px] text-muted-foreground">{t("Callers")}</span>
-                {callers.slice(0, 12).map(({ node: n, edge }) => neighborChip(n, edge))}
-                {callers.length > 12 && (
-                  <span className="text-[11px] text-muted-foreground">+{callers.length - 12}</span>
+            {(callers.length > 0 || callees.length > 0) && (
+              <div className="space-y-1.5 border-b px-3 py-2">
+                {callers.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1">
+                    <span className="w-12 shrink-0 text-[11px] text-muted-foreground">{t("Callers")}</span>
+                    {callers.slice(0, 12).map(({ node: n, edge }) => neighborChip(n, edge))}
+                    {callers.length > 12 && (
+                      <span className="text-[11px] text-muted-foreground">+{callers.length - 12}</span>
+                    )}
+                  </div>
+                )}
+                {callees.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1">
+                    <span className="w-12 shrink-0 text-[11px] text-muted-foreground">{t("Callees")}</span>
+                    {callees.slice(0, 12).map(({ node: n, edge }) => neighborChip(n, edge))}
+                    {callees.length > 12 && (
+                      <span className="text-[11px] text-muted-foreground">+{callees.length - 12}</span>
+                    )}
+                  </div>
                 )}
               </div>
             )}
-            {callees.length > 0 && (
-              <div className="flex flex-wrap items-center gap-1">
-                <span className="w-14 text-[11px] text-muted-foreground">{t("Callees")}</span>
-                {callees.slice(0, 12).map(({ node: n, edge }) => neighborChip(n, edge))}
-                {callees.length > 12 && (
-                  <span className="text-[11px] text-muted-foreground">+{callees.length - 12}</span>
+
+            <PanelSection
+              icon={CodeIcon}
+              title={t("Decompiled")}
+              meta={node.decompiler}
+              action={node.pseudocode ? <CopyButton text={node.pseudocode} /> : undefined}
+              bodyClassName="max-h-[420px] bg-neutral-50/60 dark:bg-neutral-950/40"
+            >
+              {node.pseudocode ? (
+                <SourceView code={node.pseudocode} highlight={node.label} />
+              ) : (
+                <p className="p-3 text-muted-foreground text-xs">
+                  {t("No decompiled source attached. Run jadx / IDA / Ghidra on this target to populate it.")}
+                </p>
+              )}
+            </PanelSection>
+          </div>
+        )}
+
+        {tab === "evidence" && (
+          <div className="min-w-0">
+            {evidenceFlags && (
+              <div className="flex flex-wrap items-center gap-1.5 border-b px-3 py-2 text-[11px]">
+                {evidenceFlags.static_fact && <Badge variant="outline">S · {t("Static")}</Badge>}
+                {evidenceFlags.dynamic_verified && (
+                  <Badge variant="outline" className="bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
+                    D ×{evidenceFlags.dynamic_hit_count ?? node.hit_count}
+                  </Badge>
                 )}
+                {evidenceFlags.inferred && <Badge variant="secondary">? · {t("Inferred by AI")}</Badge>}
+                {evidenceFlags.conflict && <Badge variant="destructive">! · {t("Counterevidence")}</Badge>}
+                {evidenceFlags.human_reviewed && <Badge variant="outline">✓ · {t("Reviewed")}</Badge>}
+                {evidenceFlags.conflict_reason && (
+                  <p className="mt-1 w-full rounded bg-destructive/10 px-2 py-1 text-[10.5px] text-destructive">
+                    {evidenceFlags.conflict_reason}
+                  </p>
+                )}
+              </div>
+            )}
+
+            <PanelSection
+              icon={ScanSearchIcon}
+              title={t("Static evidence")}
+              meta={staticEvidence.length ? String(staticEvidence.length) : undefined}
+              bodyClassName="max-h-60"
+            >
+              {staticEvidence.length ? (
+                <StaticEvidenceList items={staticEvidence} />
+              ) : (
+                <p className="p-3 text-muted-foreground text-xs">
+                  {t(
+                    "No static evidence yet. Quick static mapping attaches key strings, URLs, paths, offsets and imports.",
+                  )}
+                </p>
+              )}
+            </PanelSection>
+
+            <PanelSection
+              icon={ActivityIcon}
+              title={t("Runtime trace")}
+              meta={samples.length ? t("{n} samples", { n: samples.length }) : undefined}
+              bodyClassName="max-h-[300px]"
+            >
+              {samples.length ? (
+                samples
+                  .slice(0, 50)
+                  .map((s, i) => (
+                    <TraceSampleView
+                      key={s.id ?? i}
+                      sample={s}
+                      index={i}
+                      defaultOpen={i === 0}
+                      resolveFrame={resolveFrame}
+                      onJump={onSelect}
+                    />
+                  ))
+              ) : (
+                <p className="p-3 text-muted-foreground text-xs">
+                  {node.hit_count > 0
+                    ? t("Hit at runtime, but no argument snapshot was captured. Hook it with Frida to record arguments.")
+                    : t("Not observed at runtime yet.")}
+                </p>
+              )}
+            </PanelSection>
+
+            <PanelSection
+              icon={NetworkIcon}
+              title={t(":8788 traffic & evidence")}
+              meta={evidence.length ? String(evidence.length) : undefined}
+            >
+              {evidence.length ? (
+                <>
+                  {traffic.map((l) => (
+                    <EvidenceRow key={l.id} link={l} />
+                  ))}
+                  {otherEvidence.map((l) => (
+                    <EvidenceRow key={l.id} link={l} />
+                  ))}
+                </>
+              ) : (
+                <p className="p-3 text-muted-foreground text-xs">
+                  {t(
+                    "No captured request is correlated with this method yet. Route the device via :8788 and exercise the feature.",
+                  )}
+                </p>
+              )}
+            </PanelSection>
+          </div>
+        )}
+
+        {tab === "ai" && (
+          <div className="min-w-0 p-3">
+            {target ? (
+              <NodeAIWorkbench
+                key={`${target.id}:${node.id}`}
+                target={target}
+                node={node}
+                evidence={evidenceFlags}
+                lens={lens}
+                activeLine={activeLine}
+                onSelectLine={onSelectLine}
+                onResearchMutated={onResearchMutated}
+                onLaunchNodeAITask={onLaunchNodeAITask}
+              />
+            ) : (
+              <div className="space-y-2 text-xs text-muted-foreground">
+                <p>{t("Feature flows, semantics and evidence")}</p>
+                <Button size="sm" variant="outline" className="h-7 w-full gap-1.5 text-xs" onClick={onLaunch}>
+                  <SparklesIcon className="size-3.5 text-indigo-500" />
+                  {t("AI deep-dive")}
+                </Button>
               </div>
             )}
           </div>
         )}
-
-        <PanelSection
-          icon={ScanSearchIcon}
-          title={t("Static evidence")}
-          meta={staticEvidence.length ? String(staticEvidence.length) : undefined}
-          bodyClassName="max-h-56"
-        >
-          {staticEvidence.length ? (
-            <StaticEvidenceList items={staticEvidence} />
-          ) : (
-            <p className="p-3 text-muted-foreground text-xs">
-              {t(
-                "No static evidence yet. Quick static mapping attaches key strings, URLs, paths, offsets and imports.",
-              )}
-            </p>
-          )}
-        </PanelSection>
-        <PanelSection
-          icon={CodeIcon}
-          title={t("Decompiled")}
-          meta={node.decompiler}
-          action={node.pseudocode ? <CopyButton text={node.pseudocode} /> : undefined}
-          bodyClassName="max-h-[340px] bg-neutral-50/60 dark:bg-neutral-950/40"
-        >
-          {node.pseudocode ? (
-            <SourceView code={node.pseudocode} highlight={node.label} />
-          ) : (
-            <p className="p-3 text-muted-foreground text-xs">
-              {t("No decompiled source attached. Run jadx / IDA / Ghidra on this target to populate it.")}
-            </p>
-          )}
-        </PanelSection>
-        <PanelSection
-          icon={ActivityIcon}
-          title={t("Runtime trace")}
-          meta={samples.length ? t("{n} samples", { n: samples.length }) : undefined}
-          bodyClassName="max-h-[300px]"
-        >
-          {samples.length ? (
-            samples
-              .slice(0, 50)
-              .map((s, i) => (
-                <TraceSampleView
-                  key={s.id ?? i}
-                  sample={s}
-                  index={i}
-                  defaultOpen={i === 0}
-                  resolveFrame={resolveFrame}
-                  onJump={onSelect}
-                />
-              ))
-          ) : (
-            <p className="p-3 text-muted-foreground text-xs">
-              {node.hit_count > 0
-                ? t("Hit at runtime, but no argument snapshot was captured. Hook it with Frida to record arguments.")
-                : t("Not observed at runtime yet.")}
-            </p>
-          )}
-        </PanelSection>
-        <PanelSection
-          icon={NetworkIcon}
-          title={t(":8788 traffic & evidence")}
-          meta={evidence.length ? String(evidence.length) : undefined}
-        >
-          {evidence.length ? (
-            <>
-              {traffic.map((l) => (
-                <EvidenceRow key={l.id} link={l} />
-              ))}
-              {otherEvidence.map((l) => (
-                <EvidenceRow key={l.id} link={l} />
-              ))}
-            </>
-          ) : (
-            <p className="p-3 text-muted-foreground text-xs">
-              {t(
-                "No captured request is correlated with this method yet. Route the device via :8788 and exercise the feature.",
-              )}
-            </p>
-          )}
-        </PanelSection>
-      </div>
-    </aside>
-  );
-}
-
-// ---------------------------------------------------------------------------
-// Toolbars: feature flows · path tracing · node picker · report
-// ---------------------------------------------------------------------------
-
-function FlowsBar({
-  flows,
-  activeId,
-  onSelect,
-}: {
-  flows: CallGraphFeatureFlow[];
-  activeId: string | null;
-  onSelect: (id: string | null) => void;
-}) {
-  return (
-    <div className="flex items-center gap-2 border-b px-3 py-1.5">
-      <span className="flex shrink-0 items-center gap-1 font-medium text-[11px] text-muted-foreground">
-        <ListTreeIcon className="size-3.5" />
-        {t("Feature flows")}
-      </span>
-      <div className="flex min-w-0 flex-1 gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:thin]">
-        <button
-          type="button"
-          onClick={() => onSelect(null)}
-          className={cn(
-            "h-7 shrink-0 rounded-full border px-3 text-xs transition-colors",
-            activeId === null
-              ? "border-transparent bg-foreground text-background"
-              : "text-muted-foreground hover:bg-muted hover:text-foreground",
-          )}
-        >
-          {t("All views")}
-        </button>
-        {flows.map((f, i) => {
-          const active = f.id === activeId;
-          const color = flowColor(f, i);
-          return (
-            <button
-              key={f.id}
-              type="button"
-              onClick={() => onSelect(active ? null : f.id)}
-              title={f.summary || f.title}
-              className={cn(
-                "inline-flex h-7 max-w-[260px] shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-xs transition-all",
-                active ? "shadow-sm" : "hover:bg-muted",
-              )}
-              style={active ? { borderColor: color, backgroundColor: `${color}14`, color } : undefined}
-            >
-              <span className="size-2 shrink-0 rounded-full" style={{ backgroundColor: color }} />
-              <span className="truncate font-medium">{f.title}</span>
-              <span className="shrink-0 font-mono text-[10px] text-muted-foreground tabular-nums">
-                {flowNodeIds(f).size}
-              </span>
-            </button>
-          );
-        })}
       </div>
     </div>
   );
 }
 
-function FlowSummary({
+function FlowInspectorPanel({
   flow,
   index,
   steps,
@@ -2678,67 +2777,191 @@ function FlowSummary({
   const uid = React.useId();
   const cat = behaviorMeta(flow.category);
   return (
-    <div className="border-b px-3 py-2" style={{ backgroundColor: `${color}0a` }}>
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="size-2.5 rounded-full" style={{ backgroundColor: color }} />
-        <span className="font-semibold text-sm">{flow.title}</span>
-        {flow.category &&
-          (cat ? (
-            <BehaviorBadge behavior={flow.category} />
-          ) : (
-            <Badge variant="outline" className="h-4 px-1 text-[10px]">
-              {flow.category}
-            </Badge>
-          ))}
-        <span className="text-[11px] text-muted-foreground">{t("{n} nodes", { n: flowNodeIds(flow).size })}</span>
-        <div className="ml-auto flex items-center gap-2">
-          <label htmlFor={`${uid}-only`} className="flex items-center gap-1.5 text-xs">
-            <Switch id={`${uid}-only`} size="sm" checked={focusOnly} onCheckedChange={onFocusOnly} />
-            {t("Show only this flow")}
-          </label>
-          <Button size="xs" variant="outline" onClick={onReport}>
-            <FileDownIcon />
-            {t("Flow report")}
-          </Button>
-          <Button size="xs" variant="outline" onClick={onLaunch}>
-            <SparklesIcon className="text-indigo-500" />
-            {t("AI deep-dive")}
-          </Button>
-          <Button size="icon-xs" variant="ghost" onClick={onClose} aria-label={t("Close")}>
-            <XIcon />
-          </Button>
+    <div className="flex min-h-0 w-full min-w-0 flex-1 flex-col overflow-hidden">
+      <div className="flex shrink-0 items-start gap-2 border-b px-3 py-2.5" style={{ backgroundColor: `${color}0a` }}>
+        <span className="mt-1.5 size-2.5 shrink-0 rounded-full" style={{ backgroundColor: color }} />
+        <div className="min-w-0 flex-1">
+          <h3 className="break-words font-semibold text-sm leading-snug">{flow.title}</h3>
+          <div className="mt-1 flex flex-wrap items-center gap-1.5">
+            {flow.category &&
+              (cat ? (
+                <BehaviorBadge behavior={flow.category} />
+              ) : (
+                <Badge variant="outline" className="h-4 px-1 text-[10px]">
+                  {flow.category}
+                </Badge>
+              ))}
+            <span className="font-mono text-[10.5px] text-muted-foreground">
+              {t("{n} nodes", { n: flowNodeIds(flow).size })}
+            </span>
+          </div>
         </div>
+        <Button
+          size="icon"
+          variant="ghost"
+          className="size-6 shrink-0"
+          title={t("Close")}
+          aria-label={t("Close")}
+          onClick={onClose}
+        >
+          <XIcon className="size-3.5" />
+        </Button>
       </div>
-      {flow.summary && (
-        <p className="mt-1 line-clamp-2 text-muted-foreground text-xs leading-relaxed">{flow.summary}</p>
-      )}
-      {steps.length > 0 && (
-        <ol className="mt-1.5 flex items-center gap-1 overflow-x-auto pb-0.5 [scrollbar-width:thin]">
-          {steps.map((s, i) => (
-            <li key={s.key} className="flex shrink-0 items-center gap-1">
-              {i > 0 && <ArrowRightIcon className="size-3 text-muted-foreground/60" />}
-              <button
-                type="button"
-                disabled={!s.nodeIds.length}
-                onClick={() => onLocate(s.nodeIds)}
-                title={s.detail || s.title}
-                className="inline-flex max-w-[220px] items-center gap-1.5 rounded-md border bg-card px-1.5 py-0.5 text-[11px] transition-colors hover:border-foreground/30 disabled:cursor-default disabled:opacity-70"
-              >
-                <span
-                  className="inline-flex size-4 shrink-0 items-center justify-center rounded font-bold font-mono text-[9px] text-white"
-                  style={{ backgroundColor: color }}
-                >
-                  {i + 1}
-                </span>
-                <span className="truncate">{s.title}</span>
-              </button>
-            </li>
-          ))}
-        </ol>
-      )}
+
+      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3 text-xs">
+        {flow.summary && (
+          <p className="rounded-lg bg-muted/40 px-2.5 py-2 text-foreground/90 leading-relaxed">{flow.summary}</p>
+        )}
+
+        <div className="flex flex-col gap-2 rounded-lg border bg-muted/20 p-2.5">
+          <label htmlFor={`${uid}-only`} className="flex cursor-pointer items-center justify-between gap-2 text-xs">
+            <span>{t("Show only this flow")}</span>
+            <Switch id={`${uid}-only`} size="sm" checked={focusOnly} onCheckedChange={onFocusOnly} />
+          </label>
+          <div className="grid grid-cols-2 gap-1.5">
+            <Button size="sm" variant="outline" className="h-7 gap-1 text-[11px]" onClick={onReport}>
+              <FileDownIcon className="size-3" />
+              {t("Flow report")}
+            </Button>
+            <Button size="sm" variant="outline" className="h-7 gap-1 text-[11px]" onClick={onLaunch}>
+              <SparklesIcon className="size-3 text-indigo-500" />
+              {t("AI deep-dive")}
+            </Button>
+          </div>
+        </div>
+
+        {steps.length > 0 && (
+          <div className="space-y-1.5">
+            <div className="font-semibold text-[11px] text-muted-foreground">
+              {t("Feature flows")} ({steps.length})
+            </div>
+            <ol className="space-y-1">
+              {steps.map((s, i) => (
+                <li key={s.key}>
+                  <button
+                    type="button"
+                    disabled={!s.nodeIds.length}
+                    onClick={() => onLocate(s.nodeIds)}
+                    className="flex w-full items-start gap-2 rounded-md border bg-background px-2 py-1.5 text-left transition-colors hover:bg-muted/60 disabled:cursor-default disabled:opacity-60"
+                  >
+                    <span
+                      className="mt-0.5 inline-flex size-4 shrink-0 items-center justify-center rounded font-bold font-mono text-[9px] text-white"
+                      style={{ backgroundColor: color }}
+                    >
+                      {i + 1}
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block break-words font-medium leading-snug">{s.title}</span>
+                      {s.detail && (
+                        <span className="mt-0.5 block break-words text-[10.5px] text-muted-foreground leading-snug">
+                          {s.detail}
+                        </span>
+                      )}
+                    </span>
+                    {s.nodeIds.length > 0 && <ArrowRightIcon className="mt-1 size-3 shrink-0 text-muted-foreground" />}
+                  </button>
+                </li>
+              ))}
+            </ol>
+          </div>
+        )}
+      </div>
     </div>
   );
 }
+
+function DiffInspectorPanel({
+  diff,
+  onLocate,
+  onClear,
+  onClose,
+}: {
+  diff: { added: string[]; removed: string[]; changed: string[]; label: string };
+  onLocate: (id: string) => void;
+  onClear?: () => void;
+  onClose: () => void;
+}) {
+  return (
+    <div className="flex min-h-0 w-full min-w-0 flex-1 flex-col overflow-hidden">
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b bg-primary/5 px-3 py-2.5">
+        <div className="min-w-0">
+          <div className="truncate font-semibold text-xs">{t("Regression Diff Overlay")}</div>
+          <div className="truncate text-[11px] text-muted-foreground">{diff.label}</div>
+        </div>
+        <div className="flex shrink-0 items-center gap-1">
+          {onClear && (
+            <Button size="xs" variant="outline" onClick={onClear}>
+              {t("Clear")}
+            </Button>
+          )}
+          <Button size="icon" variant="ghost" className="size-6" title={t("Close")} aria-label={t("Close")} onClick={onClose}>
+            <XIcon className="size-3.5" />
+          </Button>
+        </div>
+      </div>
+      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3 text-xs">
+        {diff.added.length > 0 && (
+          <div className="space-y-1">
+            <div className="font-medium text-emerald-700 dark:text-emerald-400">+{diff.added.length}</div>
+            <div className="space-y-1">
+              {diff.added.map((nid) => (
+                <button
+                  key={`add:${nid}`}
+                  type="button"
+                  onClick={() => onLocate(nid)}
+                  className="block w-full truncate rounded border border-emerald-500/30 bg-emerald-500/10 px-2 py-1 text-left font-mono text-[11px] text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300"
+                  title={nid}
+                >
+                  +{nid}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+        {diff.changed.length > 0 && (
+          <div className="space-y-1">
+            <div className="font-medium text-amber-700 dark:text-amber-400">~{diff.changed.length}</div>
+            <div className="space-y-1">
+              {diff.changed.map((nid) => (
+                <button
+                  key={`chg:${nid}`}
+                  type="button"
+                  onClick={() => onLocate(nid)}
+                  className="block w-full truncate rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-left font-mono text-[11px] text-amber-700 hover:bg-amber-500/15 dark:text-amber-300"
+                  title={nid}
+                >
+                  ~{nid}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+        {diff.removed.length > 0 && (
+          <div className="space-y-1">
+            <div className="font-medium text-destructive">
+              -{diff.removed.length} {t("removed")}
+            </div>
+            <div className="space-y-1">
+              {diff.removed.map((nid) => (
+                <div
+                  key={`rem:${nid}`}
+                  className="truncate rounded border border-destructive/30 bg-destructive/5 px-2 py-1 font-mono text-[11px] text-destructive"
+                  title={nid}
+                >
+                  -{nid}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Popover helpers: node picker · path tracer · report
+// ---------------------------------------------------------------------------
 
 function NodePicker({
   nodes,
@@ -2772,16 +2995,16 @@ function NodePicker({
   return (
     <Popover open={open} onOpenChange={setOpen}>
       {/* The clear button sits beside the trigger, not inside it: nested buttons are invalid HTML. */}
-      <div className="relative">
+      <div className="relative w-full min-w-0">
         <PopoverTrigger asChild>
           <button
             type="button"
             className={cn(
-              "inline-flex h-8 w-44 min-w-0 items-center gap-1.5 rounded-lg border bg-background px-1.5 text-left text-xs hover:bg-muted/50 xl:w-56",
-              selected && "pr-7",
+              "inline-flex h-7 w-full min-w-0 items-center gap-1.5 rounded-md border bg-background px-1.5 text-left text-xs hover:bg-muted/50",
+              selected && "pr-6",
             )}
           >
-            <AnchorBadge anchor={anchor} className="size-5 shrink-0 ring-0" />
+            <AnchorBadge anchor={anchor} className="size-4 shrink-0 text-[9px] ring-0" />
             <span className={cn("min-w-0 flex-1 truncate", !selected && "text-muted-foreground")}>
               {selected ? displayName(selected) : placeholder}
             </span>
@@ -2791,14 +3014,14 @@ function NodePicker({
           <button
             type="button"
             aria-label={t("Clear")}
-            className="absolute top-1/2 right-2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+            className="absolute top-1/2 right-1.5 -translate-y-1/2 text-muted-foreground hover:text-foreground"
             onClick={() => onChange(null)}
           >
-            <XIcon className="size-3.5" />
+            <XIcon className="size-3" />
           </button>
         )}
       </div>
-      <PopoverContent align="start" className="w-96 p-2">
+      <PopoverContent align="start" className="w-80 p-2">
         <div className="relative">
           <SearchIcon className="absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
           <Input
@@ -2806,10 +3029,10 @@ function NodePicker({
             value={q}
             onChange={(e) => setQ(e.target.value)}
             placeholder={t("Name, symbol, behavior, 0xaddr…")}
-            className="h-8 pl-8 text-xs"
+            className="h-7 pl-8 text-xs"
           />
         </div>
-        <div className="mt-1.5 max-h-72 overflow-y-auto">
+        <div className="mt-1.5 max-h-64 overflow-y-auto">
           {matches.length === 0 && (
             <p className="px-2 py-6 text-center text-muted-foreground text-xs">{t("No matching method.")}</p>
           )}
@@ -2854,7 +3077,7 @@ function NodePicker({
   );
 }
 
-function PathBar({
+function PathPopoverBody({
   nodes,
   layerOf,
   anchors,
@@ -2890,76 +3113,94 @@ function PathBar({
   const uid = React.useId();
   const n = paths.length;
   const step = (d: 1 | -1) => {
-    // -1 = all paths at once; cycles all → 1 → … → n → all.
     const order = [-1, ...paths.map((_, i) => i)];
     const pos = order.indexOf(index);
     onIndex(order[(pos + d + order.length) % order.length]);
   };
   const current = index >= 0 ? paths[index] : undefined;
   return (
-    <div className="flex flex-wrap items-center gap-2 border-b px-3 py-1.5">
-      <span className="flex shrink-0 items-center gap-1 font-medium text-[11px] text-muted-foreground">
-        <RouteIcon className="size-3.5" />
-        {t("Path tracing")}
-      </span>
-      <NodePicker nodes={nodes} layerOf={layerOf} value={anchors.a} anchor="A" onChange={(id) => onAnchor("A", id)} />
-      <Button
-        size="icon-sm"
-        variant="ghost"
-        className="size-7"
-        onClick={onSwap}
-        title={t("Swap A and B")}
-        aria-label={t("Swap A and B")}
-        disabled={!anchors.a && !anchors.b}
-      >
-        <ArrowLeftRightIcon />
-      </Button>
-      <NodePicker nodes={nodes} layerOf={layerOf} value={anchors.b} anchor="B" onChange={(id) => onAnchor("B", id)} />
-      <Button size="sm" className="h-8" disabled={!anchors.a || !anchors.b || !!loading} onClick={onTrace}>
-        {loading === "pair" ? <Loader2Icon className="animate-spin" /> : <WaypointsIcon />}
-        {t("Trace path")}
-      </Button>
-      <Button
-        size="sm"
-        variant="outline"
-        className="h-8 border-red-500/40 text-red-700 hover:bg-red-500/10 dark:text-red-300"
-        disabled={!!loading}
-        onClick={onSinks}
-        title={t("Every path from an entry point to a sensitive system behavior")}
-      >
-        {loading === "sinks" ? <Loader2Icon className="animate-spin" /> : <SirenIcon />}
-        {t("High-risk chains (entry → sink)")}
-      </Button>
+    <div className="space-y-2.5 text-xs">
+      <div className="flex items-center justify-between">
+        <span className="flex items-center gap-1.5 font-semibold">
+          <RouteIcon className="size-3.5 text-muted-foreground" />
+          {t("Path tracing")}
+        </span>
+        {mode && (
+          <Button size="xs" variant="ghost" className="h-6 px-1.5 text-[11px]" onClick={onClear}>
+            <XIcon className="size-3" />
+            {t("Clear")}
+          </Button>
+        )}
+      </div>
+
+      <div className="space-y-1.5">
+        <div className="flex items-center gap-1.5">
+          <div className="min-w-0 flex-1">
+            <NodePicker nodes={nodes} layerOf={layerOf} value={anchors.a} anchor="A" onChange={(id) => onAnchor("A", id)} />
+          </div>
+          <Button
+            size="icon"
+            variant="ghost"
+            className="size-7 shrink-0"
+            onClick={onSwap}
+            title={t("Swap A and B")}
+            aria-label={t("Swap A and B")}
+            disabled={!anchors.a && !anchors.b}
+          >
+            <ArrowLeftRightIcon className="size-3.5" />
+          </Button>
+        </div>
+        <NodePicker nodes={nodes} layerOf={layerOf} value={anchors.b} anchor="B" onChange={(id) => onAnchor("B", id)} />
+      </div>
+
+      <div className="flex flex-col gap-1.5">
+        <Button size="sm" className="h-7 w-full gap-1.5 text-xs" disabled={!anchors.a || !anchors.b || !!loading} onClick={onTrace}>
+          {loading === "pair" ? <Loader2Icon className="size-3.5 animate-spin" /> : <WaypointsIcon className="size-3.5" />}
+          {t("Trace path")}
+        </Button>
+        <Button
+          size="sm"
+          variant="outline"
+          className="h-7 w-full gap-1.5 border-red-500/40 text-xs text-red-700 hover:bg-red-500/10 dark:text-red-300"
+          disabled={!!loading}
+          onClick={onSinks}
+          title={t("Every path from an entry point to a sensitive system behavior")}
+        >
+          {loading === "sinks" ? <Loader2Icon className="size-3.5 animate-spin" /> : <SirenIcon className="size-3.5" />}
+          {t("High-risk chains (entry → sink)")}
+        </Button>
+      </div>
+
       {mode && (
-        <div className="ml-auto flex flex-wrap items-center gap-2">
+        <div className="space-y-2 border-t pt-2">
           {n > 0 ? (
             <>
-              <div className="inline-flex h-7 items-center rounded-lg bg-muted text-xs">
-                <Button size="icon-xs" variant="ghost" onClick={() => step(-1)} aria-label={t("Previous path")}>
-                  <ChevronLeftIcon />
-                </Button>
-                <span className="min-w-[84px] text-center font-medium tabular-nums">
-                  {index < 0 ? t("All {n} paths", { n }) : t("Path {i}/{n}", { i: index + 1, n })}
-                </span>
-                <Button size="icon-xs" variant="ghost" onClick={() => step(1)} aria-label={t("Next path")}>
-                  <ChevronRightIcon />
-                </Button>
+              <div className="flex items-center justify-between gap-2">
+                <div className="inline-flex h-7 items-center rounded-md bg-muted text-xs">
+                  <Button size="icon-xs" variant="ghost" onClick={() => step(-1)} aria-label={t("Previous path")}>
+                    <ChevronLeftIcon />
+                  </Button>
+                  <span className="min-w-[80px] text-center font-medium tabular-nums">
+                    {index < 0 ? t("All {n} paths", { n }) : t("Path {i}/{n}", { i: index + 1, n })}
+                  </span>
+                  <Button size="icon-xs" variant="ghost" onClick={() => step(1)} aria-label={t("Next path")}>
+                    <ChevronRightIcon />
+                  </Button>
+                </div>
+                {current && (
+                  <span className="font-mono text-[11px] text-muted-foreground">
+                    {t("{n} hops", { n: current.length })}
+                  </span>
+                )}
               </div>
-              {current && (
-                <span className="text-[11px] text-muted-foreground">{t("{n} hops", { n: current.length })}</span>
-              )}
-              <label htmlFor={`${uid}-only`} className="flex items-center gap-1.5 text-xs">
+              <label htmlFor={`${uid}-only`} className="flex cursor-pointer items-center justify-between gap-2 text-xs">
+                <span>{t("Path nodes only")}</span>
                 <Switch id={`${uid}-only`} size="sm" checked={focusOnly} onCheckedChange={onFocusOnly} />
-                {t("Path nodes only")}
               </label>
             </>
           ) : (
-            <span className="text-muted-foreground text-xs">{t("No path found")}</span>
+            <span className="block text-center text-muted-foreground text-xs">{t("No path found")}</span>
           )}
-          <Button size="xs" variant="ghost" onClick={onClear}>
-            <XIcon />
-            {t("Clear")}
-          </Button>
         </div>
       )}
     </div>
@@ -3149,6 +3390,14 @@ interface CallGraphProps {
    * graph (overview pipeline, signal counters) can refetch instead of going stale.
    */
   onDynamicTraceComplete?: () => void;
+  /** Unified active research line for node-anchored AI actions & verification. */
+  activeLine?: RevlabResearchLine;
+  onSelectLine?: (lineId: string) => void;
+  onResearchMutated?: () => void;
+  initialLens?: RevlabTopicLens;
+  /** Optional regression diff overlay from a frozen baseline comparison. */
+  diffOverlay?: { added: string[]; removed: string[]; changed: string[]; label: string } | null;
+  onClearDiffOverlay?: () => void;
 }
 
 export function CallGraph({
@@ -3158,11 +3407,17 @@ export function CallGraph({
   devices,
   onLaunchTask,
   className,
-  heightClass = "h-[680px]",
+  heightClass = "h-full",
   onNodeSelect,
   hasActiveTask = false,
   focusNodeId,
   onDynamicTraceComplete,
+  activeLine,
+  onSelectLine,
+  onResearchMutated,
+  initialLens = "feature-trace",
+  diffOverlay,
+  onClearDiffOverlay,
 }: CallGraphProps) {
   const [fetched, setFetched] = React.useState<CallGraphData | null>(null);
   const [loading, setLoading] = React.useState(false);
@@ -3185,6 +3440,10 @@ export function CallGraph({
   // Feature flow focus.
   const [activeFlowId, setActiveFlowId] = React.useState<string | null>(null);
   const [flowFocusOnly, setFlowFocusOnly] = React.useState(false);
+  const [pinnedOutline, setPinnedOutline] = React.useState(false);
+  const [flowSearch, setFlowSearch] = React.useState("");
+  const [inspectorMode, setInspectorMode] = React.useState<"none" | "flow" | "diff">("none");
+  const [fitViewSeq, setFitViewSeq] = React.useState(0);
   // A → B path tracing.
   const [anchors, setAnchors] = React.useState<{ a: string | null; b: string | null }>({ a: null, b: null });
   const [paths, setPaths] = React.useState<CallGraphPath[]>([]);
@@ -3199,10 +3458,39 @@ export function CallGraph({
   const [report, setReport] = React.useState<CallGraphReport | null>(null);
   const [reportLocal, setReportLocal] = React.useState(false);
   const [launchReq, setLaunchReq] = React.useState<LaunchTaskRequest | null>(null);
+  const [topicLens, setTopicLens] = React.useState<RevlabTopicLens>(initialLens);
+  const [topicProjection, setTopicProjection] = React.useState<RevlabTopicProjection | null>(null);
+  const [sseLive, setSseLive] = React.useState(false);
   const uid = React.useId();
+
+  React.useEffect(() => {
+    if (diffOverlay) setInspectorMode("diff");
+  }, [diffOverlay]);
 
   const data = dataProp ?? fetched;
   const graphTargetId = targetId ?? dataProp?.target_id;
+
+  React.useEffect(() => {
+    setTopicLens(initialLens);
+  }, [initialLens]);
+
+  React.useEffect(() => {
+    if (!graphTargetId) {
+      setTopicProjection(null);
+      return;
+    }
+    let cancelled = false;
+    getTopicCallGraph(graphTargetId, topicLens)
+      .then((proj) => {
+        if (!cancelled) setTopicProjection(proj);
+      })
+      .catch(() => {
+        if (!cancelled) setTopicProjection(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [graphTargetId, topicLens, lastSyncAt]);
 
   React.useEffect(() => {
     if (!focusNodeId) return;
@@ -3250,19 +3538,27 @@ export function CallGraph({
   }, []);
   const polling = (live || hasActiveTask) && !dataProp && !!targetId;
 
-  // Live mode: refetch the full graph. Selection, flow focus and path tracing are
-  // keyed by node id, so replacing the data does not reset what the operator is
-  // looking at; only growth is announced.
+  // Live mode: prefer real-time SSE incremental sync (<2s R13) with 300ms burst debounce,
+  // trailing refresh (P1-08), fallback timer stop on SSE reconnect (P2-01), and atomic tip cursor (P1-01).
   const fetchedRef = React.useRef(fetched);
   fetchedRef.current = fetched;
   React.useEffect(() => {
     if (!polling || !targetId) return;
+    let cancelled = false;
     let inFlight = false;
-    const tick = () => {
-      if (inFlight || document.visibilityState !== "visible") return;
+    let pendingRefresh = false;
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    const refreshNow = () => {
+      if (cancelled) return;
+      if (inFlight) {
+        pendingRefresh = true;
+        return;
+      }
       inFlight = true;
+      pendingRefresh = false;
       getCallGraph(targetId, { language, dynamicOnly })
         .then((g) => {
+          if (cancelled) return;
           const grown = graphGrowth(fetchedRef.current, g);
           setFetched(g);
           setLastSyncAt(Date.now());
@@ -3273,10 +3569,75 @@ export function CallGraph({
         })
         .finally(() => {
           inFlight = false;
+          if (!cancelled && pendingRefresh) {
+            pendingRefresh = false;
+            scheduleRefresh();
+          }
         });
     };
-    const id = setInterval(tick, LIVE_REFRESH_MS);
-    return () => clearInterval(id);
+
+    const scheduleRefresh = () => {
+      if (cancelled) return;
+      if (inFlight) {
+        pendingRefresh = true;
+        return;
+      }
+      if (debounceTimer) return;
+      debounceTimer = setTimeout(() => {
+        debounceTimer = null;
+        refreshNow();
+      }, 300);
+    };
+
+    let fallbackTimer: ReturnType<typeof setInterval> | null = null;
+    const stopFallback = () => {
+      if (fallbackTimer) {
+        clearInterval(fallbackTimer);
+        fallbackTimer = null;
+      }
+    };
+    const startFallback = () => {
+      if (fallbackTimer || cancelled) return;
+      fallbackTimer = setInterval(() => {
+        if (document.visibilityState === "visible") refreshNow();
+      }, LIVE_REFRESH_MS);
+    };
+
+    let stream: ReturnType<typeof openTargetEventsStream> | null = null;
+    void getTargetTimeline(targetId, { limit: 1 })
+      .then((tl) => tl.latest_seq ?? 0)
+      .catch(() => 0)
+      .then((sinceSeq) => {
+        if (cancelled) return;
+        try {
+          stream = openTargetEventsStream(targetId, sinceSeq);
+          stream.onopen = () => {
+            if (!cancelled) {
+              setSseLive(true);
+              stopFallback();
+            }
+          };
+          stream.onmessage = () => {
+            if (!cancelled) scheduleRefresh();
+          };
+          stream.onerror = () => {
+            if (!cancelled) {
+              setSseLive(false);
+              startFallback();
+            }
+          };
+        } catch {
+          startFallback();
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      setSseLive(false);
+      stream?.close();
+      if (debounceTimer) clearTimeout(debounceTimer);
+      stopFallback();
+    };
   }, [polling, targetId, language, dynamicOnly]);
 
   React.useEffect(() => {
@@ -3630,342 +3991,693 @@ export function CallGraph({
   const filteredEmpty =
     (!!data && data.nodes.length === 0 && serverFiltered) || (!!view && !graphEmpty && visibleCount === 0);
   const flowLike = renderer === "lanes" || renderer === "flow";
+  const activeFilterCount = (search.trim() ? 1 : 0) + (language !== "all" ? 1 : 0) + (dynamicOnly ? 1 : 0);
+  const gaps = topicProjection?.gaps ?? [];
+  const showNodeInspector = !!(selectedNode && data);
+  const showFlowInspector = !showNodeInspector && inspectorMode === "flow" && !!activeFlow;
+  const showDiffInspector = !showNodeInspector && !showFlowInspector && inspectorMode === "diff" && !!diffOverlay;
+  const showInspector = showNodeInspector || showFlowInspector || showDiffInspector;
+  const selectedEvidence = selectedNode
+    ? topicProjection?.nodes.find((tn) => tn.id === selectedNode.id)?.evidence
+    : undefined;
 
   return (
-    <div className={cn("flex flex-col overflow-hidden rounded-xl border bg-card", className)}>
-      {/* Action bar */}
-      <div className="flex flex-wrap items-center gap-2 border-b bg-gradient-to-r from-indigo-500/[0.06] via-transparent to-transparent px-3 py-2">
-        <div className="flex min-w-0 items-center gap-2">
-          <span className="flex size-7 items-center justify-center rounded-lg bg-indigo-500/10 text-indigo-600 dark:text-indigo-400">
-            <Columns3Icon className="size-4" />
-          </span>
-          <div className="min-w-0">
-            <div className="truncate font-semibold text-sm leading-tight">
-              {t("Cross-layer behavior & feature-flow graph")}
-            </div>
-            <div className="truncate font-mono text-[11px] text-muted-foreground">
-              {target ? targetLabel(target) : (data?.target_label ?? graphTargetId)}
-            </div>
-          </div>
-        </div>
-        <div className="ml-auto flex flex-wrap items-center gap-1.5">
-          <Button
-            size="sm"
-            variant="outline"
-            className="h-8"
-            disabled={!graphTargetId || analyzing}
-            onClick={() => void runStatic()}
-            title={t("Extract entries, JNI bridges, sinks and behavior hotspots in seconds")}
-          >
-            {analyzing ? <Loader2Icon className="animate-spin" /> : <ZapIcon className="text-emerald-500" />}
-            {analyzing ? t("Mapping…") : t("Quick static mapping")}
-          </Button>
-          <Button
-            size="sm"
-            variant="outline"
-            className="h-8"
-            disabled={!graphTargetId || tracing}
-            onClick={() => void runTrace()}
-            title={t("Start frida-server, launch the app, sample for 10s and write method hits back onto the graph")}
-          >
-            {tracing ? <Loader2Icon className="animate-spin" /> : <SyringeIcon className="text-rose-500" />}
-            {tracing ? t("Tracing…") : t("One-click dynamic trace")}
-          </Button>
-          <Button size="sm" className="h-8 bg-indigo-600 text-white hover:bg-indigo-600/90" onClick={() => launch()}>
-            <SparklesIcon />
-            {t("Launch AI deep analysis")}
-          </Button>
-          <Button
-            size="sm"
-            variant="outline"
-            className="h-8"
-            disabled={!data || graphEmpty}
-            onClick={() => void openReport(activeFlow)}
-          >
-            <FileDownIcon />
-            {t("Export report")}
-          </Button>
-        </div>
-      </div>
-
-      {/* Toolbar */}
-      <div className="flex flex-wrap items-center gap-2 border-b px-3 py-2">
-        <div className="relative w-56">
-          <SearchIcon className="absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
-          <Input
-            className="h-8 pl-8 text-xs"
-            value={search}
-            placeholder={t("Name, method, symbol, behavior, 0xaddr…")}
-            onChange={(e) => setSearch(e.target.value)}
-          />
-        </div>
-        <Select value={language} onValueChange={(v) => setLanguage(v as CallGraphLang | "all")}>
-          <SelectTrigger className="h-8 w-32 text-xs">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="all" className="text-xs">
-              {t("All languages")}
-            </SelectItem>
-            {(Object.keys(LANG_META) as CallGraphLang[])
-              .filter((l) => languages.length === 0 || languages.includes(l) || l === language)
-              .map((l) => (
-                <SelectItem key={l} value={l} className="text-xs">
-                  {LANG_META[l].label}
-                </SelectItem>
-              ))}
-          </SelectContent>
-        </Select>
-        <label htmlFor={`${uid}-hit`} className="flex items-center gap-1.5 text-xs">
-          <Switch id={`${uid}-hit`} checked={dynamicOnly} onCheckedChange={setDynamicOnly} />
-          {t("Hit only")}
-        </label>
-        {renderer !== "lanes" && (
-          <label
-            htmlFor={`${uid}-cluster`}
-            className="flex items-center gap-1.5 text-xs"
-            title={t("Fold methods into their package / module")}
-          >
-            <Switch id={`${uid}-cluster`} checked={clustered} onCheckedChange={(v) => setClusterChoice(v)} />
-            <LayersIcon className="size-3.5" />
-            {t("Cluster")}
-          </label>
-        )}
-
-        <div className="inline-flex h-8 items-center rounded-lg bg-muted p-0.5 text-xs">
-          {(
-            [
-              { id: "lanes", label: t("5-lane view"), icon: Columns3Icon },
-              { id: "flow", label: t("Dependency view"), icon: GitForkIcon },
-              { id: "g6", label: t("Large graph (G6)"), icon: ShareIcon },
-            ] as const
-          ).map(({ id, label, icon: ModeIcon }) => (
-            <button
-              key={id}
-              type="button"
-              onClick={() => setRendererChoice(id)}
-              className={cn(
-                "inline-flex h-7 items-center gap-1 rounded-md px-2 transition-colors",
-                renderer === id
-                  ? "bg-background text-foreground shadow-sm"
-                  : "text-muted-foreground hover:text-foreground",
-              )}
+    <div className={cn("flex min-h-0 min-w-0 flex-col overflow-hidden rounded-xl border bg-card", heightClass, className)}>
+      {/* Single 40px Graph Toolbar */}
+      <div
+        data-testid="graph-toolbar"
+        className="flex h-10 shrink-0 flex-nowrap items-center justify-between gap-1.5 overflow-visible border-b bg-card px-2.5"
+      >
+        {/* Left Controls */}
+        <div className="flex min-w-0 flex-nowrap items-center gap-1.5">
+          {/* 1. Topic Lens Select */}
+          <Select value={topicLens} onValueChange={(v) => setTopicLens(v as RevlabTopicLens)}>
+            <SelectTrigger
+              className="h-7 w-auto max-w-[136px] shrink-0 gap-1 px-2 text-xs font-medium"
+              aria-label={t("Feature Trace")}
             >
-              <ModeIcon className="size-3.5" />
-              {label}
-            </button>
-          ))}
-        </div>
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="feature-trace" className="text-xs">
+                {t("Feature Trace")}
+              </SelectItem>
+              <SelectItem value="decision-flow" className="text-xs">
+                {t("Decision Flow")}
+              </SelectItem>
+              <SelectItem value="protection-map" className="text-xs">
+                {t("Protection Map")}
+              </SelectItem>
+              <SelectItem value="security-audit" className="text-xs">
+                {t("Security Audit")}
+              </SelectItem>
+            </SelectContent>
+          </Select>
 
-        <div className="ml-auto flex items-center gap-2">
-          {!dataProp && targetId && (
-            <>
-              {growth && (
-                <span
-                  role="status"
-                  className="inline-flex h-7 items-center gap-1 rounded-md bg-amber-500/15 px-2 text-[11px] font-medium text-amber-700 dark:text-amber-300"
-                >
-                  <SparklesIcon className="size-3" />
-                  {growthText(growth)}
+          {/* 2. View Mode Select */}
+          <Select value={renderer} onValueChange={(v) => setRendererChoice(v as Renderer)}>
+            <SelectTrigger
+              className="h-7 w-auto max-w-[132px] shrink-0 gap-1 px-2 text-xs"
+              aria-label={t("5-lane view")}
+            >
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="lanes" className="text-xs">
+                <span className="inline-flex items-center gap-1.5">
+                  <Columns3Icon className="size-3.5 text-muted-foreground" />
+                  {t("5-lane view")}
                 </span>
-              )}
-              <label
-                htmlFor={`${uid}-live`}
-                className="flex items-center gap-1.5 text-xs"
-                title={
-                  hasActiveTask && !live
-                    ? t("An AI task is running on this project, so the graph keeps syncing every 5s")
-                    : t("Re-fetch the whole graph (nodes, edges, feature flows) every 5s")
-                }
+              </SelectItem>
+              <SelectItem value="flow" className="text-xs">
+                <span className="inline-flex items-center gap-1.5">
+                  <GitForkIcon className="size-3.5 text-muted-foreground" />
+                  {t("Dependency view")}
+                </span>
+              </SelectItem>
+              <SelectItem value="g6" className="text-xs">
+                <span className="inline-flex items-center gap-1.5">
+                  <ShareIcon className="size-3.5 text-muted-foreground" />
+                  {t("Large graph (G6)")}
+                </span>
+              </SelectItem>
+            </SelectContent>
+          </Select>
+
+          {/* 3. Feature Flow Picker (Popover + Pinnable Left Outline Rail) */}
+          <FlowPicker
+            flows={flows}
+            activeFlowId={activeFlowId}
+            focusOnly={flowFocusOnly}
+            pinnedOutline={pinnedOutline}
+            search={flowSearch}
+            onSearchChange={setFlowSearch}
+            onSelectFlow={(id) => {
+              setActiveFlowId(id);
+              if (!id) {
+                setFlowFocusOnly(false);
+                if (inspectorMode === "flow") setInspectorMode("none");
+              }
+            }}
+            onFocusOnlyChange={setFlowFocusOnly}
+            onPinnedOutlineChange={setPinnedOutline}
+            onInspectFlow={() => {
+              setSelectedId(null);
+              setInspectorMode("flow");
+            }}
+            onReport={(flow) => void openReport(flow)}
+            onLaunch={(flow) => launch({ flow })}
+            getFlowColor={flowColor}
+            getFlowNodeCount={(flow) => flowNodeIds(flow).size}
+          />
+
+          {/* 4. Filter Popover */}
+          <Popover>
+            <PopoverTrigger asChild>
+              <Button
+                size="sm"
+                type="button"
+                variant={activeFilterCount > 0 ? "secondary" : "outline"}
+                className="h-7 shrink-0 gap-1 px-2 text-xs"
+                aria-label={t("Advanced filters")}
+                title={t("Advanced filters")}
               >
-                <Switch id={`${uid}-live`} checked={live} onCheckedChange={setLive} />
-                <span className="relative flex size-2">
-                  {polling && (
-                    <span className="absolute inline-flex size-full animate-ping rounded-full bg-emerald-400 opacity-75" />
-                  )}
-                  <span
-                    className={cn(
-                      "relative inline-flex size-2 rounded-full",
-                      polling ? "bg-emerald-500" : "bg-neutral-400",
-                    )}
-                  />
-                </span>
-                <RadioIcon className={cn("size-3.5", polling && "text-emerald-500")} />
-                {t("Live")}
-                {lastSyncAt !== null && (
-                  <span className="text-muted-foreground font-mono tabular-nums">· {clockTime(lastSyncAt)}</span>
+                <SlidersHorizontalIcon className="size-3.5" />
+                <span className="hidden xl:inline">{t("Advanced filters")}</span>
+                {activeFilterCount > 0 && (
+                  <Badge variant="default" className="h-4 min-w-4 px-1 text-[10px] tabular-nums">
+                    {activeFilterCount}
+                  </Badge>
                 )}
+              </Button>
+            </PopoverTrigger>
+            <PopoverContent align="start" className="w-80 space-y-2.5 p-3 text-xs">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold">{t("Advanced filters")}</span>
+                {activeFilterCount > 0 && (
+                  <Button
+                    size="xs"
+                    type="button"
+                    variant="ghost"
+                    className="h-6 px-1.5 text-[11px]"
+                    onClick={() => {
+                      setSearch("");
+                      setLanguage("all");
+                      setDynamicOnly(false);
+                    }}
+                  >
+                    {t("Reset filters")}
+                  </Button>
+                )}
+              </div>
+              <div className="relative">
+                <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                <Input
+                  className="h-7 pl-8 text-xs"
+                  value={search}
+                  placeholder={t("Name, method, symbol, behavior, 0xaddr…")}
+                  onChange={(e) => setSearch(e.target.value)}
+                />
+              </div>
+              <Select value={language} onValueChange={(v) => setLanguage(v as CallGraphLang | "all")}>
+                <SelectTrigger className="h-7 w-full text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all" className="text-xs">
+                    {t("All languages")}
+                  </SelectItem>
+                  {(Object.keys(LANG_META) as CallGraphLang[])
+                    .filter((l) => languages.length === 0 || languages.includes(l) || l === language)
+                    .map((l) => (
+                      <SelectItem key={l} value={l} className="text-xs">
+                        {LANG_META[l].label}
+                      </SelectItem>
+                    ))}
+                </SelectContent>
+              </Select>
+              <label htmlFor={`${uid}-hit`} className="flex cursor-pointer items-center justify-between gap-2 text-xs">
+                <span>{t("Hit only")}</span>
+                <Switch id={`${uid}-hit`} size="sm" checked={dynamicOnly} onCheckedChange={setDynamicOnly} />
               </label>
+              {renderer !== "lanes" && (
+                <label
+                  htmlFor={`${uid}-cluster`}
+                  className="flex cursor-pointer items-center justify-between gap-2 text-xs"
+                  title={t("Fold methods into their package / module")}
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <LayersIcon className="size-3.5 text-muted-foreground" />
+                    {t("Cluster")}
+                  </span>
+                  <Switch id={`${uid}-cluster`} size="sm" checked={clustered} onCheckedChange={(v) => setClusterChoice(v)} />
+                </label>
+              )}
+              {behaviorCounts.length > 0 && (
+                <div className="flex flex-wrap gap-1 border-t pt-2">
+                  {behaviorCounts.slice(0, 8).map(([b, c]) => {
+                    const bm = behaviorMeta(b);
+                    if (!bm) return null;
+                    return (
+                      <button
+                        key={b}
+                        type="button"
+                        onClick={() => setSearch(search === b ? "" : b)}
+                        title={t("Search {behavior} nodes", { behavior: bm.label })}
+                        className={cn(
+                          "inline-flex items-center gap-0.5 rounded border px-1.5 py-0.5 font-medium text-[10px]",
+                          bm.chip,
+                          search === b && "ring-1 ring-foreground",
+                        )}
+                      >
+                        <bm.icon className="size-2.5" />
+                        {bm.label} {c}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </PopoverContent>
+          </Popover>
+
+          {/* 5. Path Tracer Popover */}
+          <div className="inline-flex shrink-0 items-center gap-0.5">
+            <Popover>
+              <PopoverTrigger asChild>
+                <Button
+                  size="sm"
+                  type="button"
+                  variant={pathMode ? "secondary" : "outline"}
+                  disabled={!data || graphEmpty}
+                  className={cn(
+                    "h-7 shrink-0 gap-1 px-2 text-xs",
+                    pathMode && "border-amber-500/50 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+                  )}
+                  aria-label={t("Path tracing")}
+                  title={t("Path tracing")}
+                >
+                  <RouteIcon className="size-3.5" />
+                  <span>{t("Path")}</span>
+                  {pathMode && paths.length > 0 && (
+                    <span className="font-mono text-[10px] tabular-nums">{paths.length}</span>
+                  )}
+                </Button>
+              </PopoverTrigger>
+              <PopoverContent align="start" className="w-[340px] p-3">
+                {data && (
+                  <PathPopoverBody
+                    nodes={data.nodes}
+                    layerOf={layerOf}
+                    anchors={anchors}
+                    onAnchor={setAnchor}
+                    onSwap={() => setAnchors((p) => ({ a: p.b, b: p.a }))}
+                    loading={pathLoading}
+                    onTrace={() => void runPaths("pair")}
+                    onSinks={() => void runPaths("sinks")}
+                    paths={paths}
+                    mode={pathMode}
+                    index={pathIndex}
+                    onIndex={setPathIndex}
+                    focusOnly={pathFocusOnly}
+                    onFocusOnly={setPathFocusOnly}
+                    onClear={clearPaths}
+                  />
+                )}
+              </PopoverContent>
+            </Popover>
+            {pathMode && (
               <Button
                 size="icon"
-                variant="outline"
-                className="size-8"
-                title={t("Refresh")}
-                disabled={loading}
-                onClick={() => setReloadKey((k) => k + 1)}
+                type="button"
+                variant="ghost"
+                className="size-7 shrink-0 text-muted-foreground"
+                title={t("Clear")}
+                aria-label={t("Clear")}
+                onClick={clearPaths}
               >
-                <RefreshCwIcon className={cn("size-4", loading && "animate-spin")} />
+                <XIcon className="size-3.5" />
               </Button>
-            </>
+            )}
+          </div>
+        </div>
+
+        {/* Right Controls */}
+        <div className="flex shrink-0 flex-nowrap items-center gap-1.5">
+          {/* Diff Overlay pill when active */}
+          {diffOverlay && (
+            <Button
+              size="sm"
+              type="button"
+              variant={showDiffInspector ? "secondary" : "outline"}
+              className="h-7 shrink-0 gap-1 border-primary/40 bg-primary/5 px-2 text-xs"
+              onClick={() => {
+                setSelectedId(null);
+                setInspectorMode((prev) => (prev === "diff" ? "none" : "diff"));
+              }}
+              title={diffOverlay.label}
+            >
+              <span>Diff</span>
+              <span className="font-mono text-[10px] text-emerald-600 dark:text-emerald-400">
+                +{diffOverlay.added.length}
+              </span>
+              <span className="font-mono text-[10px] text-amber-600 dark:text-amber-400">
+                ~{diffOverlay.changed.length}
+              </span>
+            </Button>
           )}
+
+          {/* 6. Evidence & Stats Popover */}
+          <Popover>
+            <PopoverTrigger asChild>
+              <Button
+                size="sm"
+                type="button"
+                variant="outline"
+                className="h-7 shrink-0 gap-1.5 px-2 text-xs"
+                aria-label={t("Evidence")}
+                title={t("Evidence")}
+              >
+                <ShieldCheckIcon className="size-3.5 text-muted-foreground" />
+                <span className="hidden sm:inline">{t("Evidence")}</span>
+                {topicProjection ? (
+                  <span className="inline-flex items-center gap-1 font-mono text-[10.5px] tabular-nums">
+                    <span className="text-muted-foreground">S:{topicProjection.stats.static_fact_nodes}</span>
+                    <span className="text-emerald-600 dark:text-emerald-400">
+                      D:{topicProjection.stats.dynamic_verified_nodes}
+                    </span>
+                    {topicProjection.stats.conflict_nodes > 0 && (
+                      <span className="rounded bg-destructive px-1 text-[9.5px] text-destructive-foreground">
+                        !{topicProjection.stats.conflict_nodes}
+                      </span>
+                    )}
+                  </span>
+                ) : stats ? (
+                  <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums">
+                    {stats.total_nodes}
+                  </span>
+                ) : null}
+                <ChevronDownIcon className="size-3 text-muted-foreground" />
+              </Button>
+            </PopoverTrigger>
+            <PopoverContent align="end" className="w-80 space-y-2.5 p-3 text-xs">
+              <div className="font-semibold">{t("Evidence")}</div>
+              {topicProjection && (
+                <div className="grid grid-cols-2 gap-1.5">
+                  <div className="flex items-center justify-between rounded border px-2 py-1">
+                    <span className="text-muted-foreground">S · {t("Static")}</span>
+                    <strong className="font-mono tabular-nums">{topicProjection.stats.static_fact_nodes}</strong>
+                  </div>
+                  <div className="flex items-center justify-between rounded border px-2 py-1 text-emerald-700 dark:text-emerald-400">
+                    <span>D · {t("Dynamic hit")}</span>
+                    <strong className="font-mono tabular-nums">{topicProjection.stats.dynamic_verified_nodes}</strong>
+                  </div>
+                  <div className="flex items-center justify-between rounded border px-2 py-1">
+                    <span className="text-muted-foreground">? · {t("Inferred by AI")}</span>
+                    <strong className="font-mono tabular-nums">{topicProjection.stats.inferred_nodes}</strong>
+                  </div>
+                  <div
+                    className={cn(
+                      "flex items-center justify-between rounded border px-2 py-1",
+                      topicProjection.stats.conflict_nodes > 0 && "border-destructive/50 bg-destructive/10 text-destructive",
+                    )}
+                  >
+                    <span>! · {t("Counterevidence")}</span>
+                    <strong className="font-mono tabular-nums">{topicProjection.stats.conflict_nodes}</strong>
+                  </div>
+                  <div className="col-span-2 flex items-center justify-between rounded border px-2 py-1">
+                    <span className="text-muted-foreground">✓ · {t("Reviewed")}</span>
+                    <strong className="font-mono tabular-nums">{topicProjection.stats.human_reviewed_nodes}</strong>
+                  </div>
+                </div>
+              )}
+
+              {stats && (
+                <div className="space-y-1 border-t pt-2 text-[11px] text-muted-foreground">
+                  <div className="flex items-center justify-between">
+                    <span>
+                      <CpuIcon className="mr-1 inline size-3" />
+                      {t("{n} methods", { n: stats.total_nodes })} · {t("{n} edges", { n: stats.total_edges })}
+                    </span>
+                    {view && (
+                      <span className="font-mono tabular-nums">
+                        {t("Showing {n}", { n: visibleCount })}
+                        {view.clusters.length > 0 && ` (${t("{n} clusters", { n: view.clusters.length })})`}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap gap-x-3 gap-y-0.5">
+                    <span className="text-emerald-700 dark:text-emerald-400">
+                      <ZapIcon className="mr-0.5 inline size-3" />
+                      {t("{n} hit methods", { n: stats.dynamic_nodes })} · {t("{n} hit edges", { n: stats.dynamic_edges })}
+                    </span>
+                    <span className="text-fuchsia-700 dark:text-fuchsia-400">
+                      {t("{n} JNI bridges", { n: stats.jni_bridges })}
+                    </span>
+                    <span className="text-violet-700 dark:text-violet-400">
+                      <SirenIcon className="mr-0.5 inline size-3" />
+                      {t("{n} sinks", { n: stats.sink_nodes ?? 0 })}
+                    </span>
+                  </div>
+                  {data?.truncated && (
+                    <div className="rounded bg-amber-500/10 px-2 py-1 text-[10.5px] text-amber-700 dark:text-amber-300">
+                      {t("Truncated by the server: narrow by language or Hit only to see the rest.")}
+                    </div>
+                  )}
+                  {flowLike && !foldClusters && visibleCount > LARGE_GRAPH_NODES * 2 && (
+                    <div className="rounded bg-amber-500/10 px-2 py-1 text-[10.5px] text-amber-700 dark:text-amber-300">
+                      {t("Large graph: switch to G6 or Cluster for smoother panning.")}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Quick Lane Jump inside Evidence/Overview Popover */}
+              {renderer === "lanes" && view && visibleCount > 0 && (
+                <div className="space-y-1 border-t pt-2">
+                  <div className="font-medium text-[11px] text-muted-foreground">{t("5-lane view")}</div>
+                  <div className="flex flex-wrap gap-1">
+                    {LAYER_ORDER.map((l, i) => {
+                      const m = layerMeta(l);
+                      return (
+                        <button
+                          key={l}
+                          type="button"
+                          onClick={() => setCenterRequest({ id: l, lane: true, seq: Date.now() })}
+                          title={t("Zoom to the {lane} lane", { lane: m.label })}
+                          className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10.5px] hover:bg-muted"
+                        >
+                          <span
+                            className="inline-flex size-3.5 items-center justify-center rounded font-bold font-mono text-[8.5px] text-white"
+                            style={{ backgroundColor: m.hex }}
+                          >
+                            {i + 1}
+                          </span>
+                          <span>{m.label}</span>
+                          <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
+                            {laneCounts.get(l) ?? 0}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </PopoverContent>
+          </Popover>
+
+          {/* 7. Single Compact Gap Popover (lists ALL gaps) */}
+          {gaps.length > 0 && (
+            <Popover>
+              <PopoverTrigger asChild>
+                <Button
+                  size="sm"
+                  type="button"
+                  variant="outline"
+                  className="h-7 shrink-0 gap-1 border-amber-500/50 bg-amber-500/10 px-2 text-xs text-amber-700 hover:bg-amber-500/15 dark:text-amber-300"
+                  aria-label={`${t("Gap")} ${gaps.length}`}
+                >
+                  <AlertTriangleIcon className="size-3.5" />
+                  <span>{t("Gap")}</span>
+                  <span className="font-mono text-[10.5px] tabular-nums">{gaps.length}</span>
+                  <ChevronDownIcon className="size-3 opacity-70" />
+                </Button>
+              </PopoverTrigger>
+              <PopoverContent align="end" className="flex max-h-[380px] w-[360px] flex-col gap-0 overflow-hidden p-0">
+                <div className="flex shrink-0 items-center justify-between border-b px-3 py-2 text-xs font-semibold">
+                  <span className="flex items-center gap-1.5 text-amber-700 dark:text-amber-300">
+                    <AlertTriangleIcon className="size-3.5" />
+                    {t("Gap")} ({gaps.length})
+                  </span>
+                </div>
+                <div className="min-h-0 flex-1 divide-y overflow-y-auto">
+                  {gaps.map((g) => (
+                    <button
+                      key={g.id}
+                      type="button"
+                      disabled={!g.anchor_node_id}
+                      onClick={() => {
+                        if (g.anchor_node_id) {
+                          selectMethod(g.anchor_node_id);
+                          setCenterRequest({ id: g.anchor_node_id, seq: Date.now() });
+                        }
+                      }}
+                      className="flex w-full flex-col gap-1 px-3 py-2 text-left text-xs transition-colors hover:bg-muted/60 disabled:cursor-default disabled:opacity-60"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <Badge
+                          variant="outline"
+                          className="h-4 border-amber-500/40 bg-amber-500/10 px-1.5 font-mono text-[10px] text-amber-700 dark:text-amber-300"
+                        >
+                          {g.reason}
+                        </Badge>
+                        {g.anchor_node_id && (
+                          <span className="truncate font-mono text-[10px] text-muted-foreground">
+                            {g.anchor_node_id}
+                          </span>
+                        )}
+                      </div>
+                      <p className="whitespace-normal break-words text-[11.5px] text-foreground/90 leading-snug">
+                        {g.summary}
+                      </p>
+                      {g.suggested_action && (
+                        <p className="whitespace-normal break-words text-[10.5px] text-muted-foreground">
+                          → {g.suggested_action}
+                        </p>
+                      )}
+                    </button>
+                  ))}
+                </div>
+              </PopoverContent>
+            </Popover>
+          )}
+
+          {/* 8. ONE Unified Sync Status Popover (NO duplicate SSE badge!) */}
+          {!dataProp && targetId && (
+            <Popover>
+              <PopoverTrigger asChild>
+                <Button
+                  size="sm"
+                  type="button"
+                  variant="outline"
+                  className={cn(
+                    "h-7 shrink-0 gap-1.5 px-2 text-xs",
+                    growth && "border-amber-500/50 bg-amber-500/10",
+                  )}
+                  aria-label={t("Live")}
+                  title={
+                    hasActiveTask && !live
+                      ? t("An AI task is running on this project, so the graph keeps syncing every 5s")
+                      : t("Re-fetch the whole graph (nodes, edges, feature flows) every 5s")
+                  }
+                >
+                  <span className="relative flex size-2 shrink-0">
+                    {polling && (
+                      <span className="absolute inline-flex size-full animate-ping rounded-full bg-emerald-400 opacity-75" />
+                    )}
+                    <span
+                      className={cn(
+                        "relative inline-flex size-2 rounded-full",
+                        polling ? "bg-emerald-500" : "bg-neutral-400",
+                      )}
+                    />
+                  </span>
+                  <span>{t("Live")}</span>
+                  <ChevronDownIcon className="size-3 text-muted-foreground" />
+                </Button>
+              </PopoverTrigger>
+              <PopoverContent align="end" className="w-72 space-y-2.5 p-3 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-1.5 font-semibold">
+                    <RadioIcon className={cn("size-3.5", polling ? "text-emerald-500" : "text-muted-foreground")} />
+                    {t("Live")}
+                  </span>
+                  <Badge variant="outline" className="h-4 px-1.5 font-mono text-[10px]">
+                    {sseLive ? t("SSE <2s") : polling ? "5s" : t("Off")}
+                  </Badge>
+                </div>
+                {lastSyncAt !== null && (
+                  <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+                    <span>{t("In sync")}</span>
+                    <span className="font-mono tabular-nums">{clockTime(lastSyncAt)}</span>
+                  </div>
+                )}
+                {growth && (
+                  <div
+                    role="status"
+                    className="flex items-center gap-1.5 rounded-md bg-amber-500/15 px-2 py-1.5 text-[11px] font-medium text-amber-700 dark:text-amber-300"
+                  >
+                    <SparklesIcon className="size-3 shrink-0" />
+                    <span>{growthText(growth)}</span>
+                  </div>
+                )}
+                <label htmlFor={`${uid}-live`} className="flex cursor-pointer items-center justify-between gap-2 border-t pt-2 text-xs">
+                  <span>{t("Live")}</span>
+                  <Switch id={`${uid}-live`} size="sm" checked={live} onCheckedChange={setLive} />
+                </label>
+                <Button
+                  size="sm"
+                  type="button"
+                  variant="outline"
+                  className="h-7 w-full gap-1.5 text-xs"
+                  disabled={loading}
+                  onClick={() => setReloadKey((k) => k + 1)}
+                >
+                  <RefreshCwIcon className={cn("size-3.5", loading && "animate-spin")} />
+                  {t("Refresh")}
+                </Button>
+              </PopoverContent>
+            </Popover>
+          )}
+
+          {/* 9. More Actions Menu (···) */}
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                size="icon"
+                type="button"
+                variant="outline"
+                className="size-7 shrink-0"
+                aria-label={t("More")}
+                title={t("More")}
+              >
+                {analyzing || tracing ? (
+                  <Loader2Icon className="size-3.5 animate-spin" />
+                ) : (
+                  <MoreHorizontalIcon className="size-3.5" />
+                )}
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="w-56 text-xs">
+              <DropdownMenuItem
+                disabled={!graphTargetId || analyzing}
+                onSelect={() => void runStatic()}
+                className="text-xs"
+              >
+                {analyzing ? <Loader2Icon className="size-3.5 animate-spin" /> : <ZapIcon className="size-3.5 text-emerald-500" />}
+                {analyzing ? t("Mapping…") : t("Quick static mapping")}
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                disabled={!graphTargetId || tracing}
+                onSelect={() => void runTrace()}
+                className="text-xs"
+              >
+                {tracing ? <Loader2Icon className="size-3.5 animate-spin" /> : <SyringeIcon className="size-3.5 text-rose-500" />}
+                {tracing ? t("Tracing…") : t("One-click dynamic trace")}
+              </DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => launch()} className="text-xs">
+                <SparklesIcon className="size-3.5 text-indigo-500" />
+                {t("Launch AI deep analysis")}
+              </DropdownMenuItem>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem
+                disabled={!data || graphEmpty}
+                onSelect={() => void openReport(activeFlow)}
+                className="text-xs"
+              >
+                <FileDownIcon className="size-3.5" />
+                {t("Export report")}
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                disabled={!view || visibleCount === 0}
+                onSelect={() => setFitViewSeq((s) => s + 1)}
+                className="text-xs"
+              >
+                <Maximize2Icon className="size-3.5" />
+                {t("Reset")}
+              </DropdownMenuItem>
+              {diffOverlay && onClearDiffOverlay && (
+                <>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem onSelect={onClearDiffOverlay} className="text-xs">
+                    <XIcon className="size-3.5" />
+                    {t("Clear")} · {t("Regression Diff Overlay")}
+                  </DropdownMenuItem>
+                </>
+              )}
+            </DropdownMenuContent>
+          </DropdownMenu>
         </div>
       </div>
 
-      {/* Feature flows */}
-      {flows.length > 0 && (
-        <FlowsBar
-          flows={flows}
-          activeId={activeFlowId}
-          onSelect={(id) => {
-            setActiveFlowId(id);
-            if (!id) setFlowFocusOnly(false);
-          }}
-        />
-      )}
-      {activeFlow && (
-        <FlowSummary
-          flow={activeFlow}
-          index={activeFlowIndex}
-          steps={activeSteps}
-          focusOnly={flowFocusOnly}
-          onFocusOnly={setFlowFocusOnly}
-          onLocate={locate}
-          onLaunch={() => launch({ flow: activeFlow })}
-          onReport={() => void openReport(activeFlow)}
-          onClose={() => {
-            setActiveFlowId(null);
-            setFlowFocusOnly(false);
-          }}
-        />
-      )}
+      {/* Main Graph Body: Optional Pinned Outline Rail + Canvas Viewport + Optional 360px Inspector */}
+      <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
+        {pinnedOutline && flows.length > 0 && (
+          <FlowOutlineRail
+            flows={flows}
+            activeFlowId={activeFlowId}
+            focusOnly={flowFocusOnly}
+            search={flowSearch}
+            onSearchChange={setFlowSearch}
+            onSelectFlow={(id) => {
+              setActiveFlowId(id);
+              if (!id) {
+                setFlowFocusOnly(false);
+                if (inspectorMode === "flow") setInspectorMode("none");
+              }
+            }}
+            onFocusOnlyChange={setFlowFocusOnly}
+            onInspectFlow={() => {
+              setSelectedId(null);
+              setInspectorMode("flow");
+            }}
+            onReport={(flow) => void openReport(flow)}
+            onLaunch={(flow) => launch({ flow })}
+            getFlowColor={flowColor}
+            getFlowNodeCount={(flow) => flowNodeIds(flow).size}
+            onUnpin={() => setPinnedOutline(false)}
+          />
+        )}
 
-      {/* A → B path tracing */}
-      {data && !graphEmpty && (
-        <PathBar
-          nodes={data.nodes}
-          layerOf={layerOf}
-          anchors={anchors}
-          onAnchor={setAnchor}
-          onSwap={() => setAnchors((p) => ({ a: p.b, b: p.a }))}
-          loading={pathLoading}
-          onTrace={() => void runPaths("pair")}
-          onSinks={() => void runPaths("sinks")}
-          paths={paths}
-          mode={pathMode}
-          index={pathIndex}
-          onIndex={setPathIndex}
-          focusOnly={pathFocusOnly}
-          onFocusOnly={setPathFocusOnly}
-          onClear={clearPaths}
-        />
-      )}
-
-      {/* Stats strip */}
-      {stats && !graphEmpty && (
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-b px-3 py-1.5 text-[11px] text-muted-foreground">
-          <span>
-            <CpuIcon className="mr-1 inline size-3" />
-            {t("{n} methods", { n: stats.total_nodes })} · {t("{n} edges", { n: stats.total_edges })}
-          </span>
-          <span className="text-emerald-700 dark:text-emerald-400">
-            <ZapIcon className="mr-1 inline size-3" />
-            {t("{n} hit methods", { n: stats.dynamic_nodes })} · {t("{n} hit edges", { n: stats.dynamic_edges })}
-          </span>
-          <span className="text-fuchsia-700 dark:text-fuchsia-400">
-            {t("{n} JNI bridges", { n: stats.jni_bridges })}
-          </span>
-          <span className="text-violet-700 dark:text-violet-400">
-            <SirenIcon className="mr-1 inline size-3" />
-            {t("{n} sinks", { n: stats.sink_nodes ?? 0 })}
-          </span>
-          {(stats.flows_count ?? 0) > 0 && (
-            <span className="text-indigo-700 dark:text-indigo-400">
-              {t("{n} feature flows", { n: stats.flows_count ?? 0 })}
-            </span>
+        {/* Dynamic full-height canvas container */}
+        <div
+          data-testid="graph-viewport"
+          className="relative h-full min-h-0 min-w-0 flex-1 bg-[#f3f4f8] dark:bg-neutral-950"
+        >
+          {error && (
+            <div className="absolute inset-x-3 top-3 z-20 rounded-md border border-red-500/40 bg-card/95 px-3 py-2 text-red-600 text-xs shadow-sm backdrop-blur dark:text-red-400">
+              {t("Failed to load call graph: {error}", { error })}
+            </div>
           )}
-          {behaviorCounts.length > 0 && (
-            <span className="flex flex-wrap items-center gap-1">
-              {behaviorCounts.slice(0, 6).map(([b, c]) => {
-                const bm = behaviorMeta(b);
-                if (!bm) return null;
-                return (
-                  <button
-                    key={b}
-                    type="button"
-                    onClick={() => setSearch(b)}
-                    title={t("Search {behavior} nodes", { behavior: bm.label })}
-                    className={cn(
-                      "inline-flex items-center gap-0.5 rounded border px-1 py-px font-medium text-[10px]",
-                      bm.chip,
-                    )}
-                  >
-                    <bm.icon className="size-2.5" />
-                    {bm.label} {c}
-                  </button>
-                );
-              })}
-            </span>
-          )}
-          {view && (
-            <span>
-              {t("Showing {n}", { n: visibleCount })}
-              {view.clusters.length > 0 && ` (${t("{n} clusters", { n: view.clusters.length })})`}
-            </span>
-          )}
-          {data?.truncated && (
-            <span className="text-amber-700 dark:text-amber-400">
-              {t("Truncated by the server: narrow by language or Hit only to see the rest.")}
-            </span>
-          )}
-          {flowLike && !foldClusters && visibleCount > LARGE_GRAPH_NODES * 2 && (
-            <span className="text-amber-700 dark:text-amber-400">
-              {t("Large graph: switch to G6 or Cluster for smoother panning.")}
-            </span>
-          )}
-        </div>
-      )}
-
-      {/* Lane headers: fixed above the canvas so counts stay readable while panning. */}
-      {renderer === "lanes" && view && visibleCount > 0 && (
-        <div className="grid grid-cols-5 border-b">
-          {LAYER_ORDER.map((l, i) => {
-            const m = layerMeta(l);
-            return (
-              <button
-                key={l}
-                type="button"
-                onClick={() => setCenterRequest({ id: l, lane: true, seq: Date.now() })}
-                className="flex min-w-0 items-center gap-1.5 border-r px-2.5 py-1.5 text-left last:border-r-0 hover:bg-muted/50"
-                title={t("Zoom to the {lane} lane", { lane: m.label })}
-              >
-                <span
-                  className="inline-flex size-4 shrink-0 items-center justify-center rounded font-bold font-mono text-[9px] text-white"
-                  style={{ backgroundColor: m.hex }}
-                >
-                  {i + 1}
-                </span>
-                <span className="min-w-0 truncate font-medium text-[11.5px]">{m.label}</span>
-                <span
-                  className="ml-auto shrink-0 rounded-full px-1.5 font-mono font-semibold text-[10px] tabular-nums"
-                  style={{ backgroundColor: `${m.hex}1a`, color: m.hex }}
-                >
-                  {laneCounts.get(l) ?? 0}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      )}
-
-      {error && (
-        <div className="border-red-500/30 border-b bg-red-500/5 px-3 py-2 text-red-600 text-xs dark:text-red-400">
-          {t("Failed to load call graph: {error}", { error })}
-        </div>
-      )}
-
-      {/* Canvas + detail */}
-      <div className={cn("flex min-h-0 flex-col lg:flex-row", heightClass)}>
-        <div className="relative min-h-[360px] min-w-0 flex-1 bg-[#f3f4f8] dark:bg-neutral-950">
           {!view && loading && (
             <div className="absolute inset-0 flex items-center justify-center gap-2 text-muted-foreground text-sm">
               <Loader2Icon className="size-4 animate-spin" />
@@ -4000,7 +4712,6 @@ export function CallGraph({
                 {dynamicOnly && (
                   <Button
                     size="sm"
-                    className="bg-indigo-600 text-white hover:bg-indigo-600/90"
                     disabled={!graphTargetId || tracing}
                     onClick={() => void runTrace()}
                   >
@@ -4035,6 +4746,7 @@ export function CallGraph({
                 highlight={highlight}
                 anchors={anchors}
                 centerRequest={centerRequest}
+                fitViewSeq={fitViewSeq}
                 onSelectMethod={selectMethod}
                 onToggleCluster={toggleCluster}
               />
@@ -4047,21 +4759,69 @@ export function CallGraph({
               selectedId={selectedId}
               highlight={highlight}
               centerRequest={centerRequest}
+              fitViewSeq={fitViewSeq}
               onSelectMethod={selectMethod}
             />
           )}
         </div>
-        {selectedNode && data && (
-          <NodeDetailPanel
-            node={selectedNode}
-            data={data}
-            layer={layerOf.get(selectedNode.id) ?? "app"}
-            anchors={anchors}
-            onSelect={(id) => locate([id])}
-            onSetAnchor={(a, id) => setAnchor(a, id)}
-            onLaunch={() => launch({ node: selectedNode })}
-            onClose={() => setSelectedId(null)}
-          />
+
+        {/* Single-Owner Right Inspector (360px, mounted ONLY when Node / Flow / Diff selected) */}
+        {showInspector && (
+          <aside
+            data-testid="inspector"
+            className="flex min-h-0 w-[360px] shrink-0 flex-col overflow-hidden border-l bg-card"
+          >
+            {showNodeInspector && selectedNode && data && (
+              <NodeInspectorPanel
+                key={selectedNode.id}
+                node={selectedNode}
+                data={data}
+                layer={layerOf.get(selectedNode.id) ?? "app"}
+                anchors={anchors}
+                evidenceFlags={selectedEvidence}
+                target={target}
+                lens={topicLens}
+                activeLine={activeLine}
+                onSelectLine={onSelectLine}
+                onResearchMutated={onResearchMutated}
+                onLaunchNodeAITask={(prompt, title) => {
+                  if (!target) return;
+                  const req: LaunchTaskRequest = {
+                    target,
+                    focusNode: selectedNode,
+                    researchGoal: `${title}\n\n${prompt}`,
+                  };
+                  if (onLaunchTask) onLaunchTask(req);
+                  else setLaunchReq(req);
+                }}
+                onSelect={(id) => locate([id])}
+                onSetAnchor={(a, id) => setAnchor(a, id)}
+                onLaunch={() => launch({ node: selectedNode })}
+                onClose={() => setSelectedId(null)}
+              />
+            )}
+            {showFlowInspector && activeFlow && (
+              <FlowInspectorPanel
+                flow={activeFlow}
+                index={activeFlowIndex}
+                steps={activeSteps}
+                focusOnly={flowFocusOnly}
+                onFocusOnly={setFlowFocusOnly}
+                onLocate={locate}
+                onLaunch={() => launch({ flow: activeFlow })}
+                onReport={() => void openReport(activeFlow)}
+                onClose={() => setInspectorMode("none")}
+              />
+            )}
+            {showDiffInspector && diffOverlay && (
+              <DiffInspectorPanel
+                diff={diffOverlay}
+                onLocate={(id) => locate([id])}
+                onClear={onClearDiffOverlay}
+                onClose={() => setInspectorMode("none")}
+              />
+            )}
+          </aside>
         )}
       </div>
 

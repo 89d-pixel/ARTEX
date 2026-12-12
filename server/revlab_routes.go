@@ -127,6 +127,9 @@ type revlabService struct {
 	bridges  map[string]*revlabBridge
 	closed   bool
 
+	eventBusMu sync.Mutex
+	eventBus   *revlabEventBus
+
 	// tasks overrides the ARTEX task bridge (tests); zero fields fall back
 	// to the real manager, see revlabTasks.
 	tasks revlabTaskBackend
@@ -168,6 +171,7 @@ func (s *Server) initRevlab(dataDir string) {
 		bridgeStallTimeout: revlabDefaultBridgeStallTimeout,
 		bridgeRetryBackoff: revlabDefaultBridgeRetryBackoff,
 		bridges:            make(map[string]*revlabBridge),
+		eventBus:           newRevlabEventBus(),
 	}
 	svc.initHTTPClients()
 
@@ -222,6 +226,12 @@ func (svc *revlabService) close() {
 	svc.bridgeMu.Unlock()
 	if svc.hub != nil {
 		svc.hub.Close()
+	}
+	svc.eventBusMu.Lock()
+	eb := svc.eventBus
+	svc.eventBusMu.Unlock()
+	if eb != nil {
+		eb.close()
 	}
 }
 
@@ -298,6 +308,42 @@ func (s *Server) registerRevlabRoutes(mux *apiMux) {
 
 	// Environment doctor (revlab_doctor.go).
 	handle("GET /api/revlab/doctor", s.revlabDoctor)
+
+	// RevLab 2.0 real-time incremental sync & unified timeline (revlab_sync.go).
+	handle("GET /api/revlab/targets/{id}/events/stream", s.revlabTargetEventsStream)
+	handle("GET /api/revlab/targets/{id}/timeline", s.revlabTargetTimeline)
+
+	// RevLab 2.0 workbench: topic lens, locators, structs, adapters, bridge, search, capabilities, policy & AI context (revlab_workbench.go).
+	handle("GET /api/revlab/callgraph/{targetId}/topic", s.revlabCallGraphTopic)
+	handle("POST /api/revlab/targets/{id}/locate/diff", s.revlabLocateDiff)
+	handle("POST /api/revlab/targets/{id}/locate/packet-backtrace", s.revlabLocatePacketBacktrace)
+	handle("POST /api/revlab/targets/{id}/locate/watchpoint", s.revlabLocateWatchpoint)
+	handle("POST /api/revlab/targets/{id}/ingest-dump", s.revlabIngestRuntimeDump)
+	handle("GET /api/revlab/targets/{id}/structs", s.revlabListStructs)
+	handle("POST /api/revlab/targets/{id}/structs", s.revlabUpsertStruct)
+	handle("DELETE /api/revlab/targets/{id}/structs/{structId}", s.revlabDeleteStruct)
+	handle("POST /api/revlab/targets/{id}/structs/decode", s.revlabDecodeStruct)
+	handle("POST /api/revlab/targets/{id}/adapters/import", s.revlabImportAdapter)
+	handle("GET /api/revlab/targets/{id}/bridge/sync", s.revlabBridgeExport)
+	handle("POST /api/revlab/targets/{id}/bridge/sync", s.revlabBridgeImport)
+	handle("GET /api/revlab/targets/{id}/search", s.revlabTargetSearch)
+	handle("GET /api/revlab/capabilities", s.revlabCapabilities)
+	handle("GET /api/revlab/targets/{id}/policy", s.revlabGetTargetPolicy)
+	handle("PUT /api/revlab/targets/{id}/policy", s.revlabPutTargetPolicy)
+	handle("POST /api/revlab/targets/{id}/ai-context", s.revlabBuildAIContext)
+
+	// RevLab 2.0 controlled verification & dual-side verdict engine (revlab_verification.go).
+	handle("GET /api/revlab/targets/{id}/verifications", s.revlabListVerifications)
+	handle("POST /api/revlab/targets/{id}/verifications", s.revlabCreateVerification)
+	handle("POST /api/revlab/targets/{id}/verifications/{planId}/approve", s.revlabApproveVerification)
+	handle("POST /api/revlab/targets/{id}/verifications/{planId}/run", s.revlabRunVerification)
+
+	// RevLab 2.0 baselines, regression diff, multi-audience reports & playbooks (revlab_reports.go).
+	handle("GET /api/revlab/targets/{id}/baselines", s.revlabListBaselines)
+	handle("POST /api/revlab/targets/{id}/baselines", s.revlabCreateBaseline)
+	handle("POST /api/revlab/targets/{id}/regression", s.revlabRunRegression)
+	handle("GET /api/revlab/targets/{id}/export-report", s.revlabExportReport)
+	handle("GET /api/revlab/playbooks", s.revlabListPlaybooks)
 }
 
 func (s *Server) revlabSvc() *revlabService {
@@ -2715,6 +2761,7 @@ func (s *Server) revlabDeleteTarget(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, fmt.Sprintf("project %q not found (deleted concurrently)", t.ID))
 		return
 	}
+	svc.cleanupTargetEvents(t.ID)
 	fileRemoved := false
 	if samplePath != "" {
 		stillUsed := false

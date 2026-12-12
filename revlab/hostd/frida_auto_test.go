@@ -1334,6 +1334,48 @@ func TestDeviceFridaTracePassesEnvBridgeAndReportsJavaHooks(t *testing.T) {
 	}
 }
 
+func TestTraceRejectsUnsupportedOptionsBeforeRunningTools(t *testing.T) {
+	runner := &fridaFakeRunner{}
+	srv := newFridaTestServer(t, runner, "", fakeFridaPy, nil)
+	for _, req := range []FridaTraceRequest{
+		{Mode: "spawn"}, {Mode: "other"}, {DiffPhase: "other"},
+	} {
+		req.Package = "com.example.app"
+		rec, _ := doJSON(t, srv, http.MethodPost, "/v1/devices/emulator-5554/frida/trace", "test-tok", req)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("%+v: got %d, want 400", req, rec.Code)
+		}
+	}
+	if n := len(runner.snapshot()); n != 0 {
+		t.Fatalf("ran %d commands for invalid options", n)
+	}
+}
+
+func TestTracePhaseMetadata(t *testing.T) {
+	t.Setenv(envFridaServerName, "")
+	t.Setenv("REVLAB_TOOLS_CONFIG", "")
+	for _, tc := range []struct {
+		mode, phase, output string
+		status              int
+	}{
+		{"", "", `{"ok":true,"hits":[]}`, http.StatusOK},
+		{"attach", "baseline", `{"ok":true,"hits":[]}`, http.StatusOK},
+		{"", "triggered", `{"ok":false,"error":"test failure"}`, http.StatusBadGateway},
+	} {
+		var captured fridaTracePayload
+		var mu sync.Mutex
+		runner := &fridaFakeRunner{}
+		runner.reply = fridaTraceFakeReply(t, "16.6.0", tc.output, &captured, &mu, nil)
+		srv := newFridaTestServer(t, runner, "", fakeFridaPy, nil)
+		req := FridaTraceRequest{Package: "com.xt.launcher", Mode: tc.mode, DiffPhase: tc.phase, DurationSec: 3}
+		rec, body := doJSON(t, srv, http.MethodPost, "/v1/devices/127.0.0.1:26688/frida/trace", "test-tok", req)
+		phase, present := body["diff_phase"]
+		if rec.Code != tc.status || present != (tc.phase != "") || (present && phase != tc.phase) {
+			t.Errorf("phase %q: got %d %s", tc.phase, rec.Code, rec.Body.String())
+		}
+	}
+}
+
 func TestParseFridaTraceOutputBackwardCompatible(t *testing.T) {
 	// Output from an agent that predates the Java bridge fields still parses.
 	out, err := parseFridaTraceOutput(`{"ok":true,"hooked_count":3,"hits":[]}`)

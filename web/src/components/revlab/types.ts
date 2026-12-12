@@ -877,5 +877,363 @@ export interface RevlabDynamicTraceResult {
   hit_nodes: number;
   total_hits: number;
   duration_ms?: number;
+  diff_phase?: "baseline" | "triggered";
   hits?: RevlabDynamicTraceHit[];
 }
+
+// ---------- RevLab 2.0 Commercial Workbench Domain Types ----------
+
+export type RevlabTopicLens = "feature-trace" | "decision-flow" | "protection-map" | "security-audit";
+
+export type RevlabEdgeGranularity = "module" | "class" | "function" | "branch";
+
+export type RevlabGapReason = "packed" | "reflection" | "async" | "permission" | "truncated" | "unobserved";
+
+export interface RevlabEvidenceFlags {
+  static_fact: boolean;
+  dynamic_verified: boolean;
+  inferred: boolean;
+  conflict: boolean;
+  human_reviewed: boolean;
+  dynamic_hit_count?: number;
+  seq_numbers?: number[];
+  conflict_reason?: string;
+}
+
+export interface RevlabGapAnchor {
+  id: string;
+  anchor_node_id: string;
+  reason: RevlabGapReason;
+  summary: string;
+  suggested_action?: string;
+}
+
+export interface RevlabTopicNode {
+  id: string;
+  name?: string;
+  semantic_name?: string;
+  layer?: string;
+  swimlane: string;
+  granularity?: RevlabEdgeGranularity;
+  evidence: RevlabEvidenceFlags;
+  relevance?: number;
+  highlight?: boolean;
+}
+
+export interface RevlabTopicEdge {
+  src_id: string;
+  dst_id: string;
+  kind: string;
+  hit_count?: number;
+  granularity: RevlabEdgeGranularity;
+  evidence: RevlabEvidenceFlags;
+}
+
+export interface RevlabTopicProjection {
+  target_id: string;
+  lens: RevlabTopicLens;
+  swimlanes: string[];
+  nodes: RevlabTopicNode[];
+  edges: RevlabTopicEdge[];
+  module_edges?: RevlabTopicEdge[];
+  method_edges?: RevlabTopicEdge[];
+  gaps: RevlabGapAnchor[];
+  stats: {
+    total_nodes: number;
+    total_edges?: number;
+    module_edge_count?: number;
+    method_edge_count?: number;
+    static_fact_nodes: number;
+    dynamic_verified_nodes: number;
+    inferred_nodes: number;
+    human_reviewed_nodes: number;
+    conflict_nodes: number;
+    conflict_edges?: number;
+    gap_count: number;
+  };
+}
+
+export interface RevlabTimelineEvent {
+  seq: number;
+  id?: string;
+  target_id: string;
+  line_id?: string;
+  kind: string;
+  title?: string;
+  node_id?: string;
+  summary?: string;
+  payload?: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface RevlabTimelineResponse {
+  target_id: string;
+  events: RevlabTimelineEvent[];
+  latest_seq: number;
+}
+
+export interface RevlabDiffCandidate {
+  node_id: string;
+  name: string;
+  layer?: string;
+  triggered_hits: number;
+  baseline_hits: number;
+  score: number;
+  reason: string;
+  exclusive_blocks?: string[];
+}
+
+export interface RevlabStructField {
+  offset: number;
+  name: string;
+  type:
+    | "int8"
+    | "uint8"
+    | "int16"
+    | "uint16"
+    | "int32"
+    | "uint32"
+    | "int64"
+    | "uint64"
+    | "float32"
+    | "float64"
+    | "bool"
+    | "ptr"
+    | "cstring"
+    | "bytes"
+    | "protobuf"
+    | "tlv";
+  size: number;
+  endian?: "little" | "big";
+  comment?: string;
+  node_refs?: string[];
+  verified?: boolean;
+}
+
+export interface RevlabStructRecord {
+  id: string;
+  target_id: string;
+  name: string;
+  base_addr?: string;
+  protocol_hint?: string;
+  fields: RevlabStructField[];
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface RevlabDecodedField {
+  offset: number;
+  name: string;
+  type: string;
+  raw_hex: string;
+  value: string;
+  confidence?: string;
+  warning?: string;
+}
+
+export interface RevlabStructDecodeResult {
+  struct_def: RevlabStructRecord;
+  fields: RevlabDecodedField[];
+  c_header: string;
+  python_struct: string;
+}
+
+export interface RevlabAdapterImportResult {
+  adapter: string;
+  nodes_added: number;
+  edges_added: number;
+  symbols_imported: number;
+  warnings?: string[];
+  rpc_findings?: string[];
+}
+
+export interface RevlabBridgeSymbol {
+  id?: string;
+  addr?: string;
+  original_name: string;
+  semantic_name: string;
+  comment?: string;
+  reviewed?: boolean;
+  source?: string;
+}
+
+export interface RevlabToolBridgeBundle {
+  tool: "ida" | "ghidra" | "jadx";
+  target_id: string;
+  exported_at?: string;
+  symbols: RevlabBridgeSymbol[];
+  bookmarks?: Array<{ addr: string; label: string; comment?: string; category?: string }>;
+}
+
+export interface RevlabBridgeSyncPreview {
+  tool: string;
+  to_add: RevlabBridgeSymbol[];
+  to_update: RevlabBridgeSymbol[];
+  conflicts: Array<{
+    symbol_id: string;
+    existing: RevlabBridgeSymbol;
+    incoming: RevlabBridgeSymbol;
+    protected_reviewed: boolean;
+    reason: string;
+  }>;
+  unchanged: number;
+}
+
+export interface RevlabSearchResult {
+  kind: string;
+  id: string;
+  title: string;
+  subtitle?: string;
+  location?: string;
+  score: number;
+  meta?: Record<string, unknown>;
+}
+
+export interface RevlabCapabilityRow {
+  platform: string;
+  format: string;
+  arch: string;
+  capability: string;
+  status: "verified" | "available" | "preview_only" | "unavailable";
+  tools: string[];
+  missing_tools: string[];
+  notes?: string;
+  host_ids?: string[];
+}
+
+export interface RevlabCapabilitiesResponse {
+  hosts: Array<{
+    host_id: string;
+    host_name?: string;
+    host_os: string;
+    host_arch: string;
+    online: boolean;
+    live: boolean;
+    rows: RevlabCapabilityRow[];
+  }>;
+  matrix: RevlabCapabilityRow[];
+}
+
+export interface RevlabTargetPolicy {
+  target_id: string;
+  auth_mode: "read_only" | "authorized_test";
+  egress_mode: "allow_external" | "redacted_only" | "local_only";
+  require_approval: boolean;
+  owner_note?: string;
+  notes?: string;
+  updated_at?: string;
+}
+
+export interface RevlabAIContextResponse {
+  target_id: string;
+  target_sha256?: string;
+  node_id?: string;
+  line_id?: string;
+  lens?: string;
+  action?: string;
+  egress_mode?: string;
+  policy?: RevlabTargetPolicy;
+  external_model_blocked: boolean;
+  redacted_count: number;
+  injection_warnings: string[];
+  included_items: Array<{ kind: string; id: string; label?: string; title?: string }>;
+  excluded_items: Array<{ kind: string; id: string; reason: string }>;
+  safe_prompt_envelope: string;
+}
+
+export interface RevlabVerificationTrial {
+  case_id: string;
+  input?: Record<string, unknown>;
+  client_outcome: "allowed" | "blocked" | "mutated" | "crash" | "error";
+  server_status?: number;
+  server_rejected?: boolean;
+  stack_matched: boolean;
+  call_stack?: string[];
+  protection_triggered?: boolean;
+  crash_detected?: boolean;
+  restored_ok?: boolean;
+  notes?: string;
+}
+
+export interface RevlabVerificationPlan {
+  id: string;
+  target_id: string;
+  line_id?: string;
+  node_id: string;
+  title: string;
+  mode: string;
+  test_kind?: string;
+  status: string;
+  verdict?: string;
+  verdict_summary?: string;
+  restore_status?: string;
+  restore_verified?: boolean;
+  approved_by?: string;
+  approval_note?: string;
+  approved_at?: string;
+  test_matrix?: Array<Record<string, unknown>>;
+  results?: Record<string, unknown>;
+  attribution?: Record<string, unknown>;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface RevlabBaselineRecord {
+  id: string;
+  target_id: string;
+  label: string;
+  target_sha256?: string;
+  node_count: number;
+  edge_count: number;
+  created_at: string;
+}
+
+export interface RevlabRegressionResult {
+  target_id?: string;
+  baseline_id: string;
+  baseline_label?: string;
+  baseline_target_id?: string;
+  current_target_id: string;
+  diff: {
+    baseline_id: string;
+    current_target_id: string;
+    added_nodes?: string[];
+    removed_nodes?: string[];
+    changed_nodes?: string[];
+    migrated_nodes?: Array<{ old_node_id: string; new_node_id: string; old_id?: string; new_id?: string; reason: string }>;
+    added_flows?: string[];
+    removed_flows?: string[];
+    stale_evidence_ids?: string[];
+    summary: string;
+  };
+  stale_entries: Array<{
+    entry_id: string;
+    line_id: string;
+    kind: string;
+    title: string;
+    source: string;
+    reason: string;
+  }>;
+}
+
+export interface RevlabPlaybookStep {
+  id: string;
+  title: string;
+  action: string;
+  description: string;
+}
+
+export interface RevlabPlaybook {
+  id: string;
+  title: string;
+  name?: string;
+  category?: string;
+  summary: string;
+  recommended_lens: RevlabTopicLens;
+  required_tools: string[];
+  steps: Array<RevlabPlaybookStep | string>;
+  prompt_template?: string;
+  prompt_templates?: string[];
+}
+
+export type RevlabIDELayoutPreset = "research" | "reading" | "observation" | "compare" | "focus";

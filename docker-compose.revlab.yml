@@ -5,6 +5,11 @@
 #   docker compose -f docker-compose.yml -f docker-compose.revlab.yml --profile build-only build artex-mcp-revlab-static
 services:
   artex:
+    build:
+      context: .
+      args:
+        ARTEX_VERSION: ${ARTEX_VERSION:-dev}
+        ARTEX_REVISION: ${ARTEX_REVISION:-dev}
     environment:
       ARTEX_REVLAB_ENABLED: ${ARTEX_REVLAB_ENABLED:-true}
       ARTEX_REVLAB_HOSTD_URL: ${ARTEX_REVLAB_HOSTD_URL:-}

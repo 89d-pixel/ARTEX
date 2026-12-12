@@ -1,0 +1,955 @@
+package callgraph
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// AdapterImportResult summarizes the symbols, nodes, edges, and findings
+// ingested by a runtime/engine symbol adapter.
+type AdapterImportResult struct {
+	Adapter         string   `json:"adapter"`
+	NodesAdded      int      `json:"nodes_added"`
+	EdgesAdded      int      `json:"edges_added"`
+	SymbolsImported int      `json:"symbols_imported"`
+	Warnings        []string `json:"warnings,omitempty"`
+	RPCFindings     []string `json:"rpc_findings,omitempty"`
+}
+
+// flexAddr unmarshals an address represented either as a JSON integer (Il2CppDumper
+// script.json uses numeric RVAs) or as a string ("0x1234" / "4660").
+type flexAddr string
+
+func (a *flexAddr) UnmarshalJSON(data []byte) error {
+	s := strings.TrimSpace(string(data))
+	if s == "" || s == "null" {
+		*a = ""
+		return nil
+	}
+	if strings.HasPrefix(s, `"`) {
+		var str string
+		if err := json.Unmarshal(data, &str); err != nil {
+			return err
+		}
+		str = strings.TrimSpace(str)
+		if str == "" {
+			*a = ""
+			return nil
+		}
+		if n, err := strconv.ParseUint(str, 0, 64); err == nil {
+			*a = flexAddr(fmt.Sprintf("0x%x", n))
+			return nil
+		}
+		*a = flexAddr(str)
+		return nil
+	}
+	var num json.Number
+	if err := json.Unmarshal(data, &num); err != nil {
+		return err
+	}
+	if u, err := strconv.ParseUint(num.String(), 10, 64); err == nil {
+		*a = flexAddr(fmt.Sprintf("0x%x", u))
+		return nil
+	}
+	*a = flexAddr(num.String())
+	return nil
+}
+
+type il2cppScript struct {
+	ScriptMethod []struct {
+		Address       flexAddr `json:"Address"`
+		Name          string   `json:"Name"`
+		Signature     string   `json:"Signature"`
+		TypeSignature string   `json:"TypeSignature"`
+	} `json:"ScriptMethod"`
+	ScriptString []struct {
+		Address flexAddr `json:"Address"`
+		Value   string   `json:"Value"`
+	} `json:"ScriptString"`
+	ScriptMetadataMethod []struct {
+		Address       flexAddr `json:"Address"`
+		Name          string   `json:"Name"`
+		MethodAddress flexAddr `json:"MethodAddress"`
+	} `json:"ScriptMetadataMethod"`
+}
+
+// ImportUnityIL2CPP parses an Il2CppDumper script.json payload and populates
+// LangCSharp managed method nodes, native RVA implementation nodes, metadata
+// method bridges, and string evidence sinks inside g.
+func ImportUnityIL2CPP(g *Graph, scriptJSON []byte) (*AdapterImportResult, error) {
+	if g == nil {
+		return nil, errors.New("target graph is required")
+	}
+	if len(strings.TrimSpace(string(scriptJSON))) == 0 {
+		return nil, errors.New("il2cpp script.json payload is empty")
+	}
+	var payload il2cppScript
+	if err := json.Unmarshal(scriptJSON, &payload); err != nil {
+		return nil, fmt.Errorf("parse il2cpp script.json: %w", err)
+	}
+
+	res := &AdapterImportResult{Adapter: "unity_il2cpp"}
+	var nodes []Node
+	var edges []Edge
+
+	const il2cppModuleID = "module:libil2cpp.so"
+	if len(payload.ScriptMethod) > 0 || len(payload.ScriptMetadataMethod) > 0 || len(payload.ScriptString) > 0 {
+		nodes = append(nodes, Node{
+			ID:   il2cppModuleID,
+			Name: "libil2cpp.so",
+			Lang: LangNative,
+			Pkg:  "libil2cpp.so",
+			Meta: map[string]any{
+				"layer":   string(LayerNative),
+				"source":  "adapter",
+				"adapter": "unity_il2cpp",
+			},
+		})
+	}
+
+	methodByAddr := make(map[string]string, len(payload.ScriptMethod))
+	for _, m := range payload.ScriptMethod {
+		name := strings.TrimSpace(m.Name)
+		addr := string(m.Address)
+		if name == "" && addr == "" {
+			continue
+		}
+		if name == "" {
+			name = "il2cpp_method_" + addr
+		}
+		pkg := il2cppNamespace(name)
+		csID := "il2cpp:" + sanitizeIDToken(name)
+		csNode := Node{
+			ID:   csID,
+			Name: name,
+			Lang: LangCSharp,
+			Pkg:  pkg,
+			Addr: addr,
+			Meta: map[string]any{
+				"layer":          string(LayerApp),
+				"source":         "adapter",
+				"adapter":        "unity_il2cpp",
+				"signature":      strings.TrimSpace(m.Signature),
+				"type_signature": strings.TrimSpace(m.TypeSignature),
+				"rva":            addr,
+			},
+		}
+		nodes = append(nodes, csNode)
+		res.SymbolsImported++
+
+		if addr != "" {
+			nativeID := fmt.Sprintf("native:il2cpp!%s", addr)
+			nativeNode := Node{
+				ID:   nativeID,
+				Name: name,
+				Lang: LangNative,
+				Pkg:  "libil2cpp.so",
+				Addr: addr,
+				Meta: map[string]any{
+					"layer":     string(LayerNative),
+					"source":    "adapter",
+					"adapter":   "unity_il2cpp",
+					"signature": strings.TrimSpace(m.Signature),
+				},
+			}
+			nodes = append(nodes, nativeNode)
+			edges = append(edges,
+				Edge{SrcID: csID, DstID: nativeID, Kind: EdgeJNI, SampleArgs: "il2cpp_rva=" + addr},
+				Edge{SrcID: nativeID, DstID: il2cppModuleID, Kind: EdgeStatic},
+			)
+			methodByAddr[normalizeHexAddr(addr)] = nativeID
+		}
+	}
+
+	// Metadata method thunks -> native RVA bridges.
+	for _, mm := range payload.ScriptMetadataMethod {
+		name := strings.TrimSpace(mm.Name)
+		addr := string(mm.Address)
+		targetAddr := string(mm.MethodAddress)
+		if name == "" && targetAddr == "" {
+			continue
+		}
+		if name == "" {
+			name = "meta_" + firstNonEmpty(addr, targetAddr)
+		}
+		bridgeID := "bridge:il2cpp!" + sanitizeIDToken(name)
+		nodes = append(nodes, Node{
+			ID:   bridgeID,
+			Name: name,
+			Lang: LangCSharp,
+			Pkg:  "il2cpp.metadata",
+			Addr: addr,
+			Meta: map[string]any{
+				"layer":          string(LayerBridge),
+				"source":         "adapter",
+				"adapter":        "unity_il2cpp",
+				"method_address": targetAddr,
+			},
+		})
+		res.SymbolsImported++
+
+		if norm := normalizeHexAddr(targetAddr); norm != "" {
+			if targetID, ok := methodByAddr[norm]; ok {
+				edges = append(edges, Edge{SrcID: bridgeID, DstID: targetID, Kind: EdgeJNI, SampleArgs: "metadata_method=" + targetAddr})
+			} else {
+				nativeID := "native:il2cpp!" + targetAddr
+				nodes = append(nodes, Node{
+					ID:   nativeID,
+					Name: name,
+					Lang: LangNative,
+					Pkg:  "libil2cpp.so",
+					Addr: targetAddr,
+					Meta: map[string]any{
+						"layer":   string(LayerNative),
+						"source":  "adapter",
+						"adapter": "unity_il2cpp",
+					},
+				})
+				edges = append(edges, Edge{SrcID: bridgeID, DstID: nativeID, Kind: EdgeJNI, SampleArgs: "metadata_method=" + targetAddr})
+			}
+		}
+	}
+
+	// ScriptString evidence scan.
+	stringEvidence := make(map[BehaviorKind][]string)
+	for _, st := range payload.ScriptString {
+		val := strings.TrimSpace(st.Value)
+		if val == "" {
+			continue
+		}
+		res.SymbolsImported++
+		for _, hit := range classifyEvidenceString(val) {
+			if len(stringEvidence[hit.kind]) < 16 {
+				stringEvidence[hit.kind] = append(stringEvidence[hit.kind], hit.evidence)
+			}
+		}
+	}
+	for bk, evs := range stringEvidence {
+		sinkID := "sink:" + string(bk)
+		bm := behaviorCatalog[bk]
+		nodes = append(nodes, Node{
+			ID:   sinkID,
+			Name: BehaviorLabelZH(bk),
+			Lang: LangNative,
+			Meta: map[string]any{
+				"layer":           string(LayerSink),
+				"behavior":        string(bk),
+				"is_sink":         true,
+				"process_zone":    bm.zone,
+				"source":          "adapter",
+				"adapter":         "unity_il2cpp",
+				"static_evidence": evs,
+			},
+		})
+		kind := bm.edge
+		if kind == "" {
+			kind = EdgeDataFlow
+		}
+		edges = append(edges, Edge{SrcID: il2cppModuleID, DstID: sinkID, Kind: kind})
+	}
+
+	if res.SymbolsImported == 0 {
+		res.Warnings = append(res.Warnings, "il2cpp script.json contained no ScriptMethod, ScriptMetadataMethod, or ScriptString entries")
+	}
+
+	res.NodesAdded, res.EdgesAdded = g.Merge(nodes, edges)
+	return res, nil
+}
+
+func il2cppNamespace(name string) string {
+	// Il2CppDumper formats methods like "Namespace.Class$$Method" or "Class__Method".
+	if idx := strings.Index(name, "$$"); idx > 0 {
+		return name[:idx]
+	}
+	if idx := strings.LastIndexByte(name, '.'); idx > 0 {
+		return name[:idx]
+	}
+	return "il2cpp"
+}
+
+type unrealFunctionSpec struct {
+	Name        string   `json:"name"`
+	Class       string   `json:"class,omitempty"`
+	RVA         flexAddr `json:"rva,omitempty"`
+	Addr        flexAddr `json:"addr,omitempty"`
+	Flags       []string `json:"flags,omitempty"`
+	Params      string   `json:"params,omitempty"`
+	IsServerRPC bool     `json:"is_server_rpc,omitempty"`
+	IsClientRPC bool     `json:"is_client_rpc,omitempty"`
+}
+
+type unrealClassSpec struct {
+	Name      string               `json:"name"`
+	Super     string               `json:"super,omitempty"`
+	Package   string               `json:"package,omitempty"`
+	IsActor   bool                 `json:"is_actor,omitempty"`
+	IsObject  bool                 `json:"is_object,omitempty"`
+	Functions []unrealFunctionSpec `json:"functions,omitempty"`
+}
+
+type unrealSDKPayload struct {
+	Classes   []unrealClassSpec    `json:"classes"`
+	Objects   []unrealClassSpec    `json:"objects"`
+	Actors    []unrealClassSpec    `json:"actors"`
+	Functions []unrealFunctionSpec `json:"functions"`
+	ServerRPC []unrealFunctionSpec `json:"server_rpcs"`
+}
+
+// ImportUnrealSDK parses Unreal Engine UObject/AActor/UFunction/ServerRPC SDK
+// dump JSON, populating native/bridge nodes and flagging ServerRPC methods with
+// explicit authority audit indicators.
+func ImportUnrealSDK(g *Graph, sdkJSON []byte) (*AdapterImportResult, error) {
+	if g == nil {
+		return nil, errors.New("target graph is required")
+	}
+	if len(strings.TrimSpace(string(sdkJSON))) == 0 {
+		return nil, errors.New("unreal sdk json payload is empty")
+	}
+	var payload unrealSDKPayload
+	if err := json.Unmarshal(sdkJSON, &payload); err != nil {
+		return nil, fmt.Errorf("parse unreal sdk json: %w", err)
+	}
+
+	res := &AdapterImportResult{Adapter: "unreal_sdk"}
+	var nodes []Node
+	var edges []Edge
+
+	allClasses := make([]unrealClassSpec, 0, len(payload.Classes)+len(payload.Objects)+len(payload.Actors))
+	allClasses = append(allClasses, payload.Classes...)
+	allClasses = append(allClasses, payload.Objects...)
+	for _, a := range payload.Actors {
+		a.IsActor = true
+		allClasses = append(allClasses, a)
+	}
+
+	addFunction := func(clsName, pkg string, fn unrealFunctionSpec, forceServerRPC bool) {
+		fnName := strings.TrimSpace(fn.Name)
+		if fnName == "" {
+			return
+		}
+		if clsName == "" {
+			clsName = strings.TrimSpace(fn.Class)
+		}
+		fullName := fnName
+		if clsName != "" {
+			fullName = clsName + "::" + fnName
+		}
+		addr := firstNonEmpty(string(fn.RVA), string(fn.Addr))
+		isServer := forceServerRPC || fn.IsServerRPC || isUnrealServerRPC(fnName, fn.Flags)
+		isClient := fn.IsClientRPC || hasFlagCI(fn.Flags, "NetClient", "Client")
+
+		layer := LayerNative
+		tags := []string{"unreal_ufunction"}
+		meta := map[string]any{
+			"source":  "adapter",
+			"adapter": "unreal_sdk",
+			"flags":   fn.Flags,
+			"params":  fn.Params,
+		}
+		if isServer {
+			layer = LayerBridge
+			tags = append(tags, "server_rpc", "authority_audit")
+			meta["is_server_rpc"] = true
+			meta["authority_audit"] = true
+			meta["security_risk"] = "server_rpc_authority_check"
+			meta["summary"] = fmt.Sprintf("Unreal ServerRPC %s — verify server-side authority/parameter validation", fullName)
+			res.RPCFindings = append(res.RPCFindings, fmt.Sprintf("ServerRPC %s (%s)", fullName, firstNonEmpty(addr, "no-rva")))
+		} else if isClient {
+			tags = append(tags, "client_rpc")
+			meta["is_client_rpc"] = true
+		}
+		meta["layer"] = string(layer)
+		meta["tags"] = tags
+
+		fnID := "ue:" + sanitizeIDToken(fullName)
+		nodes = append(nodes, Node{
+			ID:   fnID,
+			Name: fullName,
+			Lang: LangNative,
+			Pkg:  firstNonEmpty(pkg, clsName, "UnrealEngine"),
+			Addr: addr,
+			Meta: meta,
+		})
+		res.SymbolsImported++
+
+		if clsName != "" {
+			clsID := "class:ue:" + sanitizeIDToken(clsName)
+			edges = append(edges, Edge{SrcID: clsID, DstID: fnID, Kind: EdgeStatic})
+		}
+		if isServer {
+			sinkID := "sink:network"
+			nodes = append(nodes, Node{
+				ID:   sinkID,
+				Name: BehaviorLabelZH(BehaviorNetwork),
+				Lang: LangNative,
+				Meta: map[string]any{
+					"layer":        string(LayerSink),
+					"behavior":     string(BehaviorNetwork),
+					"is_sink":      true,
+					"process_zone": "remote_endpoint",
+					"source":       "adapter",
+				},
+			})
+			edges = append(edges, Edge{SrcID: fnID, DstID: sinkID, Kind: EdgeNetwork, SampleArgs: "ue_server_rpc=" + fullName})
+		}
+	}
+
+	for _, cls := range allClasses {
+		clsName := strings.TrimSpace(cls.Name)
+		if clsName == "" {
+			continue
+		}
+		clsID := "class:ue:" + sanitizeIDToken(clsName)
+		role := "UObject"
+		if cls.IsActor || strings.HasPrefix(clsName, "A") {
+			role = "AActor"
+		}
+		nodes = append(nodes, Node{
+			ID:   clsID,
+			Name: clsName,
+			Lang: LangNative,
+			Pkg:  firstNonEmpty(cls.Package, "UnrealEngine"),
+			Meta: map[string]any{
+				"layer":       string(LayerApp),
+				"granularity": string(GranularityClass),
+				"source":      "adapter",
+				"adapter":     "unreal_sdk",
+				"ue_role":     role,
+				"super":       cls.Super,
+			},
+		})
+		res.SymbolsImported++
+		if super := strings.TrimSpace(cls.Super); super != "" {
+			superID := "class:ue:" + sanitizeIDToken(super)
+			nodes = append(nodes, Node{
+				ID:   superID,
+				Name: super,
+				Lang: LangNative,
+				Pkg:  "UnrealEngine",
+				Meta: map[string]any{
+					"layer":       string(LayerApp),
+					"granularity": string(GranularityClass),
+					"source":      "adapter",
+					"adapter":     "unreal_sdk",
+				},
+			})
+			edges = append(edges, Edge{SrcID: clsID, DstID: superID, Kind: EdgeStatic})
+		}
+		for _, fn := range cls.Functions {
+			addFunction(clsName, cls.Package, fn, false)
+		}
+	}
+
+	for _, fn := range payload.Functions {
+		addFunction(fn.Class, "", fn, false)
+	}
+	for _, fn := range payload.ServerRPC {
+		addFunction(fn.Class, "", fn, true)
+	}
+
+	sort.Strings(res.RPCFindings)
+	if res.SymbolsImported == 0 {
+		res.Warnings = append(res.Warnings, "unreal sdk json contained no classes, objects, actors, or functions")
+	}
+
+	res.NodesAdded, res.EdgesAdded = g.Merge(nodes, edges)
+	return res, nil
+}
+
+func isUnrealServerRPC(name string, flags []string) bool {
+	if hasFlagCI(flags, "NetServer", "FUNC_NetServer", "ServerRPC") {
+		return true
+	}
+	if hasFlagCI(flags, "Net", "FUNC_Net") && strings.HasPrefix(name, "Server") {
+		return true
+	}
+	return false
+}
+
+func hasFlagCI(flags []string, targets ...string) bool {
+	for _, f := range flags {
+		fl := strings.ToLower(strings.TrimSpace(f))
+		for _, t := range targets {
+			if fl == strings.ToLower(t) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+type scriptVMFunc struct {
+	Name          string   `json:"name"`
+	File          string   `json:"file,omitempty"`
+	Line          int      `json:"line,omitempty"`
+	Addr          flexAddr `json:"addr,omitempty"`
+	NativeBinding string   `json:"native_binding,omitempty"`
+	CFunction     string   `json:"c_function,omitempty"`
+	Calls         []string `json:"calls,omitempty"`
+}
+
+type scriptVMPayload struct {
+	Functions []scriptVMFunc `json:"functions"`
+	Bridges   []struct {
+		ScriptName string   `json:"script_name"`
+		NativeName string   `json:"native_name"`
+		Addr       flexAddr `json:"addr,omitempty"`
+	} `json:"bridges"`
+}
+
+// ImportScriptVM imports Lua, QuickJS, or V8 script symbols and native C/C++
+// VM binding bridges into g.
+func ImportScriptVM(g *Graph, runtime string, symbolsJSON []byte) (*AdapterImportResult, error) {
+	if g == nil {
+		return nil, errors.New("target graph is required")
+	}
+	rt := strings.ToLower(strings.TrimSpace(runtime))
+	if rt == "" {
+		rt = "lua"
+	}
+	switch rt {
+	case "lua", "quickjs", "v8":
+	default:
+		return nil, fmt.Errorf("unsupported script VM runtime %q (expected lua, quickjs, or v8)", runtime)
+	}
+	if len(strings.TrimSpace(string(symbolsJSON))) == 0 {
+		return nil, errors.New("script VM symbols json payload is empty")
+	}
+
+	var payload scriptVMPayload
+	trimmed := strings.TrimSpace(string(symbolsJSON))
+	if strings.HasPrefix(trimmed, "[") {
+		if err := json.Unmarshal(symbolsJSON, &payload.Functions); err != nil {
+			return nil, fmt.Errorf("parse %s symbols array: %w", rt, err)
+		}
+	} else {
+		if err := json.Unmarshal(symbolsJSON, &payload); err != nil {
+			return nil, fmt.Errorf("parse %s symbols object: %w", rt, err)
+		}
+	}
+
+	lang := LangJS
+	if rt == "lua" {
+		lang = MethodLang("lua")
+	}
+
+	res := &AdapterImportResult{Adapter: "script_vm:" + rt}
+	var nodes []Node
+	var edges []Edge
+
+	for _, fn := range payload.Functions {
+		name := strings.TrimSpace(fn.Name)
+		if name == "" {
+			continue
+		}
+		id := fmt.Sprintf("vm:%s:%s", rt, sanitizeIDToken(name))
+		meta := map[string]any{
+			"layer":      string(LayerApp),
+			"source":     "adapter",
+			"adapter":    "script_vm",
+			"vm_runtime": rt,
+		}
+		if fn.Line > 0 {
+			meta["line"] = fn.Line
+		}
+		nodes = append(nodes, Node{
+			ID:       id,
+			Name:     name,
+			Lang:     lang,
+			Pkg:      firstNonEmpty(fn.File, rt),
+			Addr:     string(fn.Addr),
+			FilePath: fn.File,
+			Meta:     meta,
+		})
+		res.SymbolsImported++
+
+		binding := firstNonEmpty(strings.TrimSpace(fn.NativeBinding), strings.TrimSpace(fn.CFunction))
+		if binding != "" {
+			bridgeID := fmt.Sprintf("bridge:%s!%s", rt, sanitizeIDToken(binding))
+			nodes = append(nodes, Node{
+				ID:   bridgeID,
+				Name: binding,
+				Lang: LangNative,
+				Pkg:  rt + "_bridge",
+				Addr: string(fn.Addr),
+				Meta: map[string]any{
+					"layer":      string(LayerBridge),
+					"source":     "adapter",
+					"adapter":    "script_vm",
+					"vm_runtime": rt,
+				},
+			})
+			edges = append(edges, Edge{SrcID: id, DstID: bridgeID, Kind: EdgeVMHandler, SampleArgs: rt + "_binding=" + binding})
+		}
+
+		for _, callee := range fn.Calls {
+			callee = strings.TrimSpace(callee)
+			if callee == "" {
+				continue
+			}
+			calleeID := fmt.Sprintf("vm:%s:%s", rt, sanitizeIDToken(callee))
+			nodes = append(nodes, Node{
+				ID:   calleeID,
+				Name: callee,
+				Lang: lang,
+				Pkg:  rt,
+				Meta: map[string]any{
+					"layer":      string(LayerApp),
+					"source":     "adapter",
+					"adapter":    "script_vm",
+					"vm_runtime": rt,
+				},
+			})
+			edges = append(edges, Edge{SrcID: id, DstID: calleeID, Kind: EdgeStatic})
+		}
+	}
+
+	for _, br := range payload.Bridges {
+		sn := strings.TrimSpace(br.ScriptName)
+		nn := strings.TrimSpace(br.NativeName)
+		if sn == "" || nn == "" {
+			continue
+		}
+		scriptID := fmt.Sprintf("vm:%s:%s", rt, sanitizeIDToken(sn))
+		nativeID := fmt.Sprintf("bridge:%s!%s", rt, sanitizeIDToken(nn))
+		nodes = append(nodes,
+			Node{
+				ID:   scriptID,
+				Name: sn,
+				Lang: lang,
+				Pkg:  rt,
+				Meta: map[string]any{"layer": string(LayerApp), "source": "adapter", "vm_runtime": rt},
+			},
+			Node{
+				ID:   nativeID,
+				Name: nn,
+				Lang: LangNative,
+				Pkg:  rt + "_bridge",
+				Addr: string(br.Addr),
+				Meta: map[string]any{"layer": string(LayerBridge), "source": "adapter", "vm_runtime": rt},
+			},
+		)
+		edges = append(edges, Edge{SrcID: scriptID, DstID: nativeID, Kind: EdgeVMHandler})
+		res.SymbolsImported++
+	}
+
+	if res.SymbolsImported == 0 {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("%s payload contained no functions or bridges", rt))
+	}
+
+	res.NodesAdded, res.EdgesAdded = g.Merge(nodes, edges)
+	return res, nil
+}
+
+// BridgeSymbol represents one symbol rename/comment record exchanged with
+// IDA Pro, Ghidra, or JADX.
+type BridgeSymbol struct {
+	ID           string `json:"id,omitempty"`
+	Addr         string `json:"addr,omitempty"`
+	OriginalName string `json:"original_name"`
+	SemanticName string `json:"semantic_name"`
+	Comment      string `json:"comment,omitempty"`
+	Reviewed     bool   `json:"reviewed,omitempty"`
+	Source       string `json:"source,omitempty"`
+}
+
+// BridgeBookmark represents an annotated address/function bookmark for external tools.
+type BridgeBookmark struct {
+	Addr     string `json:"addr"`
+	Label    string `json:"label"`
+	Comment  string `json:"comment,omitempty"`
+	Category string `json:"category,omitempty"`
+}
+
+// ToolBridgeBundle is the bidirectional sync payload exchanged with IDA, Ghidra, or JADX.
+type ToolBridgeBundle struct {
+	Tool       string           `json:"tool"` // ida | ghidra | jadx
+	TargetID   string           `json:"target_id"`
+	ExportedAt time.Time        `json:"exported_at,omitempty"`
+	Symbols    []BridgeSymbol   `json:"symbols"`
+	Bookmarks  []BridgeBookmark `json:"bookmarks,omitempty"`
+}
+
+// BridgeConflict describes an incoming symbol that conflicts with an existing
+// symbol (especially a protected human-reviewed mapping).
+type BridgeConflict struct {
+	Key               string       `json:"key"`
+	Existing          BridgeSymbol `json:"existing"`
+	Incoming          BridgeSymbol `json:"incoming"`
+	Reason            string       `json:"reason"`
+	ProtectedReviewed bool         `json:"protected_reviewed"`
+}
+
+// BridgeSyncPreview is the dry-run diff produced before applying an external
+// tool bridge import.
+type BridgeSyncPreview struct {
+	Tool      string           `json:"tool"`
+	ToAdd     []BridgeSymbol   `json:"to_add"`
+	ToUpdate  []BridgeSymbol   `json:"to_update"`
+	Conflicts []BridgeConflict `json:"conflicts"`
+	Unchanged int              `json:"unchanged"`
+}
+
+// ExportToolBridge constructs a ToolBridgeBundle from g and explicit symbols,
+// and generates a ready-to-run sync script for IDA Pro, Ghidra, or JADX.
+func ExportToolBridge(g *Graph, tool string, symbols []BridgeSymbol) (*ToolBridgeBundle, string, error) {
+	t := strings.ToLower(strings.TrimSpace(tool))
+	switch t {
+	case "ida", "ghidra", "jadx":
+	default:
+		return nil, "", fmt.Errorf("unsupported bridge tool %q (expected ida, ghidra, or jadx)", tool)
+	}
+
+	targetID := ""
+	symMap := make(map[string]BridgeSymbol)
+	var bookmarks []BridgeBookmark
+
+	if g != nil {
+		targetID = g.TargetID()
+		for _, n := range g.Nodes() {
+			sem := metaString(n.Meta, "semantic_name")
+			sum := metaString(n.Meta, "summary")
+			rev := metaBool(n.Meta, "symbol_reviewed") || metaBool(n.Meta, "human_reviewed")
+			if sem != "" || rev {
+				bs := BridgeSymbol{
+					ID:           n.ID,
+					Addr:         n.Addr,
+					OriginalName: n.Name,
+					SemanticName: firstNonEmpty(sem, n.Name),
+					Comment:      sum,
+					Reviewed:     rev,
+					Source:       firstNonEmpty(metaString(n.Meta, "source"), "revlab"),
+				}
+				symMap[bridgeSymbolKey(bs)] = bs
+			}
+			if n.Addr != "" && (rev || n.HitCount > 0 || InferLayer(n) == LayerBridge || metaBool(n.Meta, "is_server_rpc")) {
+				bookmarks = append(bookmarks, BridgeBookmark{
+					Addr:     n.Addr,
+					Label:    nodeDisplayName(n),
+					Comment:  sum,
+					Category: string(InferLayer(n)),
+				})
+			}
+		}
+	}
+
+	for _, s := range symbols {
+		if strings.TrimSpace(s.SemanticName) == "" && strings.TrimSpace(s.OriginalName) == "" && strings.TrimSpace(s.Addr) == "" {
+			continue
+		}
+		symMap[bridgeSymbolKey(s)] = s
+	}
+
+	mergedSyms := make([]BridgeSymbol, 0, len(symMap))
+	for _, s := range symMap {
+		mergedSyms = append(mergedSyms, s)
+	}
+	sort.Slice(mergedSyms, func(i, j int) bool {
+		return bridgeSymbolKey(mergedSyms[i]) < bridgeSymbolKey(mergedSyms[j])
+	})
+	sort.Slice(bookmarks, func(i, j int) bool {
+		if bookmarks[i].Addr != bookmarks[j].Addr {
+			return bookmarks[i].Addr < bookmarks[j].Addr
+		}
+		return bookmarks[i].Label < bookmarks[j].Label
+	})
+
+	bundle := &ToolBridgeBundle{
+		Tool:       t,
+		TargetID:   targetID,
+		ExportedAt: time.Now().UTC(),
+		Symbols:    mergedSyms,
+		Bookmarks:  bookmarks,
+	}
+
+	script := renderToolBridgeScript(bundle)
+	return bundle, script, nil
+}
+
+func renderToolBridgeScript(b *ToolBridgeBundle) string {
+	var sb strings.Builder
+	switch b.Tool {
+	case "ida":
+		sb.WriteString("# ARTEX RevLab -> IDA Pro Sync Script\n")
+		sb.WriteString("import idc\nimport ida_name\nimport ida_funcs\n\n")
+		fmt.Fprintf(&sb, "TARGET_ID = %q\n\n", b.TargetID)
+		sb.WriteString("def apply_revlab_symbols():\n")
+		if len(b.Symbols) == 0 && len(b.Bookmarks) == 0 {
+			sb.WriteString("    pass\n")
+		}
+		for _, s := range b.Symbols {
+			if s.Addr != "" {
+				fmt.Fprintf(&sb, "    ea = %s\n", pythonAddrExpr(s.Addr))
+				if s.SemanticName != "" {
+					fmt.Fprintf(&sb, "    idc.set_name(ea, %q, ida_name.SN_NOWARN | ida_name.SN_NOCHECK)\n", sanitizeCIdent(s.SemanticName))
+				}
+				if s.Comment != "" {
+					fmt.Fprintf(&sb, "    idc.set_func_cmt(ea, %q, 0)\n", s.Comment)
+				}
+			} else if s.OriginalName != "" && s.SemanticName != "" {
+				fmt.Fprintf(&sb, "    ea = idc.get_name_ea_simple(%q)\n", s.OriginalName)
+				fmt.Fprintf(&sb, "    if ea != idc.BADADDR:\n        idc.set_name(ea, %q, ida_name.SN_NOWARN | ida_name.SN_NOCHECK)\n", sanitizeCIdent(s.SemanticName))
+			}
+		}
+		for _, bm := range b.Bookmarks {
+			fmt.Fprintf(&sb, "    idc.set_cmt(%s, %q, 0)\n", pythonAddrExpr(bm.Addr), fmt.Sprintf("[RevLab:%s] %s %s", bm.Category, bm.Label, bm.Comment))
+		}
+		sb.WriteString("\nif __name__ == '__main__':\n    apply_revlab_symbols()\n")
+
+	case "ghidra":
+		sb.WriteString("# ARTEX RevLab -> Ghidra Sync Script (Jython/PyGhidra)\n")
+		sb.WriteString("from ghidra.program.model.symbol import SourceType\n\n")
+		fmt.Fprintf(&sb, "# Target: %s\n", b.TargetID)
+		sb.WriteString("sym_table = currentProgram.getSymbolTable()\n")
+		sb.WriteString("bm_mgr = currentProgram.getBookmarkManager()\n\n")
+		for _, s := range b.Symbols {
+			if s.Addr != "" {
+				fmt.Fprintf(&sb, "addr = toAddr(%q)\n", s.Addr)
+				if s.SemanticName != "" {
+					fmt.Fprintf(&sb, "sym_table.createLabel(addr, %q, SourceType.USER_DEFINED)\n", sanitizeCIdent(s.SemanticName))
+				}
+				if s.Comment != "" {
+					fmt.Fprintf(&sb, "setPlateComment(addr, %q)\n", s.Comment)
+				}
+			}
+		}
+		for _, bm := range b.Bookmarks {
+			fmt.Fprintf(&sb, "bm_mgr.setBookmark(toAddr(%q), 'Analysis', %q, %q)\n", bm.Addr, firstNonEmpty(bm.Category, "RevLab"), firstNonEmpty(bm.Comment, bm.Label))
+		}
+
+	case "jadx":
+		sb.WriteString("# ARTEX RevLab -> JADX Rename Mapping (.jobf compatible)\n")
+		fmt.Fprintf(&sb, "# Target: %s\n", b.TargetID)
+		for _, s := range b.Symbols {
+			orig := firstNonEmpty(s.OriginalName, s.ID)
+			if orig != "" && s.SemanticName != "" {
+				fmt.Fprintf(&sb, "m %s = %s\n", orig, sanitizeCIdent(s.SemanticName))
+			}
+			if s.Comment != "" {
+				fmt.Fprintf(&sb, "# comment %s: %s\n", orig, strings.ReplaceAll(s.Comment, "\n", " "))
+			}
+		}
+	}
+	return sb.String()
+}
+
+func pythonAddrExpr(addr string) string {
+	norm := normalizeHexAddr(addr)
+	if norm != "" {
+		return norm
+	}
+	return fmt.Sprintf("int(%q, 0)", addr)
+}
+
+func bridgeSymbolKey(s BridgeSymbol) string {
+	if id := strings.TrimSpace(s.ID); id != "" {
+		return "id:" + id
+	}
+	if addr := normalizeHexAddr(s.Addr); addr != "" {
+		return "addr:" + addr
+	}
+	return "name:" + strings.TrimSpace(s.OriginalName)
+}
+
+// PreviewToolBridgeImport compares incoming symbols against existing mappings
+// without mutating state. Existing human-reviewed symbols (Reviewed == true)
+// are ALWAYS routed to Conflicts with ProtectedReviewed=true and never placed
+// in ToUpdate.
+func PreviewToolBridgeImport(existing []BridgeSymbol, incoming ToolBridgeBundle) (*BridgeSyncPreview, error) {
+	t := strings.ToLower(strings.TrimSpace(incoming.Tool))
+	if t == "" {
+		t = "unknown"
+	}
+
+	preview := &BridgeSyncPreview{
+		Tool:      t,
+		ToAdd:     []BridgeSymbol{},
+		ToUpdate:  []BridgeSymbol{},
+		Conflicts: []BridgeConflict{},
+	}
+
+	// Build multi-key lookup into existing symbols (ID, normalized Addr, OriginalName).
+	byKey := make(map[string]BridgeSymbol, len(existing)*2)
+	for _, ex := range existing {
+		if id := strings.TrimSpace(ex.ID); id != "" {
+			byKey["id:"+id] = ex
+		}
+		if addr := normalizeHexAddr(ex.Addr); addr != "" {
+			byKey["addr:"+addr] = ex
+		}
+		if orig := strings.TrimSpace(ex.OriginalName); orig != "" {
+			byKey["name:"+orig] = ex
+		}
+	}
+
+	findExisting := func(inc BridgeSymbol) (BridgeSymbol, string, bool) {
+		if id := strings.TrimSpace(inc.ID); id != "" {
+			if ex, ok := byKey["id:"+id]; ok {
+				return ex, "id:" + id, true
+			}
+		}
+		if addr := normalizeHexAddr(inc.Addr); addr != "" {
+			if ex, ok := byKey["addr:"+addr]; ok {
+				return ex, "addr:" + addr, true
+			}
+		}
+		if orig := strings.TrimSpace(inc.OriginalName); orig != "" {
+			if ex, ok := byKey["name:"+orig]; ok {
+				return ex, "name:" + orig, true
+			}
+		}
+		return BridgeSymbol{}, bridgeSymbolKey(inc), false
+	}
+
+	for _, inc := range incoming.Symbols {
+		if strings.TrimSpace(inc.ID) == "" && strings.TrimSpace(inc.Addr) == "" && strings.TrimSpace(inc.OriginalName) == "" {
+			continue
+		}
+		ex, key, found := findExisting(inc)
+		if !found {
+			preview.ToAdd = append(preview.ToAdd, inc)
+			continue
+		}
+		sameName := strings.TrimSpace(ex.SemanticName) == strings.TrimSpace(inc.SemanticName)
+		sameComment := strings.TrimSpace(ex.Comment) == strings.TrimSpace(inc.Comment)
+		if sameName && (sameComment || strings.TrimSpace(inc.Comment) == "") {
+			preview.Unchanged++
+			continue
+		}
+
+		// Hard rule: never overwrite human-reviewed symbols without explicit force.
+		if ex.Reviewed {
+			preview.Conflicts = append(preview.Conflicts, BridgeConflict{
+				Key:               key,
+				Existing:          ex,
+				Incoming:          inc,
+				Reason:            "existing symbol is human-reviewed and protected from overwrite",
+				ProtectedReviewed: true,
+			})
+			continue
+		}
+
+		if strings.TrimSpace(ex.SemanticName) != "" &&
+			strings.TrimSpace(inc.SemanticName) != "" &&
+			!sameName &&
+			strings.EqualFold(strings.TrimSpace(ex.Source), "human") {
+			preview.Conflicts = append(preview.Conflicts, BridgeConflict{
+				Key:               key,
+				Existing:          ex,
+				Incoming:          inc,
+				Reason:            "existing human-authored symbol differs from incoming bridge symbol",
+				ProtectedReviewed: false,
+			})
+			continue
+		}
+
+		preview.ToUpdate = append(preview.ToUpdate, inc)
+	}
+
+	return preview, nil
+}

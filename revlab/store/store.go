@@ -122,6 +122,12 @@ type memState struct {
 	projects          map[string]BusinessProjectRecord
 	projectObjects    map[string]ProjectObjectRecord // key: projectID + "\x00" + targetID
 	symbolMappings    map[string]SymbolMappingRecord // key: targetID + "\x00" + symbolID
+	structDefs        map[string]StructRecord        // key: targetID + "\x00" + structID
+	verificationPlans map[string]VerificationPlan    // key: targetID + "\x00" + planID
+	baselines         map[string]BaselineRecord      // key: targetID + "\x00" + baselineID
+	timelineEvents    map[string][]TimelineEvent     // key: targetID
+	timelineSeq       map[string]int64               // key: targetID -> last assigned seq
+	targetPolicies    map[string]TargetPolicy        // key: targetID
 }
 
 func newMemState() *memState {
@@ -137,6 +143,12 @@ func newMemState() *memState {
 		projects:          make(map[string]BusinessProjectRecord),
 		projectObjects:    make(map[string]ProjectObjectRecord),
 		symbolMappings:    make(map[string]SymbolMappingRecord),
+		structDefs:        make(map[string]StructRecord),
+		verificationPlans: make(map[string]VerificationPlan),
+		baselines:         make(map[string]BaselineRecord),
+		timelineEvents:    make(map[string][]TimelineEvent),
+		timelineSeq:       make(map[string]int64),
+		targetPolicies:    make(map[string]TargetPolicy),
 	}
 }
 
@@ -761,6 +773,24 @@ func (s *Store) DeleteTarget(ctx context.Context, id string) (bool, error) {
 				delete(s.mem.symbolMappings, k)
 			}
 		}
+		for k, sr := range s.mem.structDefs {
+			if sr.TargetID == id {
+				delete(s.mem.structDefs, k)
+			}
+		}
+		for k, vp := range s.mem.verificationPlans {
+			if vp.TargetID == id {
+				delete(s.mem.verificationPlans, k)
+			}
+		}
+		for k, bl := range s.mem.baselines {
+			if bl.TargetID == id {
+				delete(s.mem.baselines, k)
+			}
+		}
+		delete(s.mem.timelineEvents, id)
+		delete(s.mem.timelineSeq, id)
+		delete(s.mem.targetPolicies, id)
 		return true, nil
 	}
 
@@ -769,6 +799,11 @@ func (s *Store) DeleteTarget(ctx context.Context, id string) (bool, error) {
 		return false, err
 	}
 	for _, q := range []string{
+		`DELETE FROM revlab_target_policies WHERE target_id = $1`,
+		`DELETE FROM revlab_timeline_events WHERE target_id = $1`,
+		`DELETE FROM revlab_baselines WHERE target_id = $1`,
+		`DELETE FROM revlab_verification_plans WHERE target_id = $1`,
+		`DELETE FROM revlab_struct_defs WHERE target_id = $1`,
 		`DELETE FROM revlab_symbol_mappings WHERE target_id = $1`,
 		`DELETE FROM revlab_project_objects WHERE target_id = $1`,
 		`DELETE FROM revlab_research_entries WHERE target_id = $1`,

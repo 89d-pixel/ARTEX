@@ -2,32 +2,67 @@
 
 import * as React from "react";
 
-import { CheckIcon, CopyIcon, DownloadIcon, FileTextIcon, Loader2Icon, RefreshCwIcon } from "lucide-react";
+import {
+  AlertTriangleIcon,
+  CheckIcon,
+  ChevronDownIcon,
+  ChevronUpIcon,
+  CopyIcon,
+  DownloadIcon,
+  FileTextIcon,
+  GitCompareIcon,
+  Loader2Icon,
+  RefreshCwIcon,
+  ShieldCheckIcon,
+} from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { toast } from "sonner";
 
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { t } from "@/i18n";
 import { cn } from "@/lib/utils";
 
-import { getCallGraphReport, sampleRelPath } from "./api";
+import {
+  createBaseline,
+  exportAudienceReport,
+  getCallGraphReport,
+  listBaselines,
+  runRegressionAgainstBaseline,
+  sampleRelPath,
+} from "./api";
 import { present, targetLabel } from "./device-meta";
 import { projectKindLabel } from "./project-list";
+import {
+  createRegressionGuard,
+  isRegressionResultCurrent,
+  resolveRegressionBaselineLabel,
+  shouldApplyFreezeSelection,
+  shouldClearSelectionOnBaselineLoadError,
+} from "./report-utils";
 import type {
   CallGraphReport,
+  RevlabBaselineRecord,
   RevlabDevice,
   RevlabProjectTask,
+  RevlabRegressionResult,
   RevlabResearchEntry,
   RevlabResearchWorkspace,
   RevlabTarget,
 } from "./types";
 
-interface ProjectReportProps {
+export interface ProjectReportProps {
   project: RevlabTarget;
+  projectTargets?: RevlabTarget[];
   boundDevice?: RevlabDevice;
   research: RevlabResearchWorkspace | null;
   tasks: RevlabProjectTask[];
+  onViewDiffOnGraph?: (diff: { added: string[]; removed: string[]; changed: string[]; label: string }) => void;
 }
+
+type ExportAudienceOption = "consolidated" | "rd" | "security" | "executive" | "ci";
 
 const KIND_LABELS: Record<RevlabResearchEntry["kind"], string> = {
   checkpoint: "检查点",
@@ -152,27 +187,309 @@ function buildComprehensiveMarkdown(opts: {
   return lines.join("\n");
 }
 
-export function ProjectReport({ project, boundDevice, research, tasks }: ProjectReportProps) {
+const MARKDOWN_COMPONENTS: React.ComponentProps<typeof ReactMarkdown>["components"] = {
+  pre: ({ children, ...props }) => (
+    <pre
+      {...props}
+      className="my-3 max-w-full overflow-x-auto rounded-lg border border-border/50 bg-muted/50 p-3 font-mono text-xs leading-relaxed"
+    >
+      {children}
+    </pre>
+  ),
+  table: ({ children, ...props }) => (
+    <div className="my-3 w-full max-w-full overflow-x-auto rounded-md border border-border/60">
+      <table {...props} className="w-full border-collapse text-xs">
+        {children}
+      </table>
+    </div>
+  ),
+  code: ({ className, children, ...props }) => {
+    const isBlock = Boolean(className?.includes("language-"));
+    if (isBlock) {
+      return (
+        <code {...props} className={cn("font-mono text-xs", className)}>
+          {children}
+        </code>
+      );
+    }
+    return (
+      <code {...props} className={cn("break-words [overflow-wrap:anywhere] font-mono text-[11.5px]", className)}>
+        {children}
+      </code>
+    );
+  },
+};
+
+export function ProjectReport({
+  project,
+  projectTargets,
+  boundDevice,
+  research,
+  tasks,
+  onViewDiffOnGraph,
+}: ProjectReportProps) {
   const [graphReport, setGraphReport] = React.useState<CallGraphReport | null>(null);
   const [loading, setLoading] = React.useState(false);
   const [mode, setMode] = React.useState<"preview" | "source">("preview");
   const [copied, setCopied] = React.useState(false);
+  const [selectedAudience, setSelectedAudience] = React.useState<ExportAudienceOption>("rd");
+  const [exporting, setExporting] = React.useState(false);
+  const [sidebarOpen, setSidebarOpen] = React.useState(true);
+
+  // Baseline & cross-version regression state
+  const targetOptions = React.useMemo(() => {
+    const list = projectTargets && projectTargets.length > 0 ? [...projectTargets] : [project];
+    if (!list.some((item) => item.id === project.id)) {
+      list.unshift(project);
+    }
+    return list;
+  }, [project, projectTargets]);
+
+  const [baselineTargetId, setBaselineTargetId] = React.useState<string>(project.id);
+  const [baselines, setBaselines] = React.useState<RevlabBaselineRecord[]>([]);
+  const [baselineLabel, setBaselineLabel] = React.useState("");
+  const [selectedBaselineId, setSelectedBaselineId] = React.useState("");
+  const [regression, setRegression] = React.useState<RevlabRegressionResult | null>(null);
+  const [runningRegression, setRunningRegression] = React.useState(false);
+  const [freezingBaseline, setFreezingBaseline] = React.useState(false);
+
+  // R2-P1-03 & P2-02: Generation & identity guards preventing stale async responses from committing
+  const regressionReqSeqRef = React.useRef(0);
+  const regressionGuardRef = React.useRef(createRegressionGuard(project.id, "", project.id));
+  const baselinesReqSeqRef = React.useRef(0);
+  const baselineSelectionSeqRef = React.useRef(0);
+  const graphReportReqSeqRef = React.useRef(0);
+
+  const activeTargetIdRef = React.useRef(project.id);
+  activeTargetIdRef.current = project.id;
+  const activeBaselineTargetIdRef = React.useRef(baselineTargetId);
+  activeBaselineTargetIdRef.current = baselineTargetId;
+  const activeBaselineIdRef = React.useRef(selectedBaselineId);
+  activeBaselineIdRef.current = selectedBaselineId;
+
+  const invalidateRegression = React.useCallback(
+    (nextTargetId?: string, nextBaselineId?: string, nextBaselineTargetId?: string) => {
+      regressionReqSeqRef.current += 1;
+      regressionGuardRef.current.invalidate(nextTargetId, nextBaselineId, nextBaselineTargetId);
+      setRegression(null);
+      setRunningRegression(false);
+    },
+    [],
+  );
 
   const loadGraphReport = React.useCallback(async () => {
+    const reqSeq = ++graphReportReqSeqRef.current;
+    const reqTargetId = project.id;
     setLoading(true);
     try {
-      const rep = await getCallGraphReport(project.id);
+      const rep = await getCallGraphReport(reqTargetId);
+      if (graphReportReqSeqRef.current !== reqSeq || activeTargetIdRef.current !== reqTargetId) return;
       setGraphReport(rep);
     } catch {
+      if (graphReportReqSeqRef.current !== reqSeq || activeTargetIdRef.current !== reqTargetId) return;
       setGraphReport(null);
     } finally {
-      setLoading(false);
+      if (graphReportReqSeqRef.current === reqSeq && activeTargetIdRef.current === reqTargetId) {
+        setLoading(false);
+      }
     }
   }, [project.id]);
 
   React.useEffect(() => {
     void loadGraphReport();
   }, [loadGraphReport]);
+
+  const loadBaselinesForTarget = React.useCallback(
+    async (
+      sourceTargetId: string,
+      preferredBaselineId?: string,
+      opts?: { preserveSelectionOnError?: boolean; reqSelectionSeq?: number },
+    ) => {
+      const reqSeq = ++baselinesReqSeqRef.current;
+      const reqTargetId = activeTargetIdRef.current;
+      const reqBaselineTargetId = sourceTargetId;
+      const reqSelectionSeq = opts?.reqSelectionSeq ?? baselineSelectionSeqRef.current;
+      const preserveSelectionOnError = opts?.preserveSelectionOnError ?? false;
+      try {
+        const list = await listBaselines(sourceTargetId);
+        if (
+          baselinesReqSeqRef.current !== reqSeq ||
+          activeTargetIdRef.current !== reqTargetId ||
+          activeBaselineTargetIdRef.current !== reqBaselineTargetId
+        ) {
+          return;
+        }
+        setBaselines(list);
+        const canUsePreferred =
+          Boolean(preferredBaselineId) &&
+          shouldApplyFreezeSelection(
+            reqTargetId,
+            activeTargetIdRef.current,
+            reqBaselineTargetId,
+            activeBaselineTargetIdRef.current,
+            reqSelectionSeq,
+            baselineSelectionSeqRef.current,
+          ) &&
+          list.some((b) => b.id === preferredBaselineId);
+        if (canUsePreferred) {
+          activeBaselineIdRef.current = preferredBaselineId!;
+          setSelectedBaselineId(preferredBaselineId!);
+        } else if (baselineSelectionSeqRef.current === reqSelectionSeq) {
+          const nextId = list.some((b) => b.id === activeBaselineIdRef.current)
+            ? activeBaselineIdRef.current
+            : (list[0]?.id ?? "");
+          activeBaselineIdRef.current = nextId;
+          setSelectedBaselineId(nextId);
+        }
+      } catch {
+        if (baselinesReqSeqRef.current !== reqSeq) return;
+        if (
+          !shouldClearSelectionOnBaselineLoadError(
+            reqTargetId,
+            activeTargetIdRef.current,
+            reqBaselineTargetId,
+            activeBaselineTargetIdRef.current,
+            reqSelectionSeq,
+            baselineSelectionSeqRef.current,
+            preserveSelectionOnError,
+          )
+        ) {
+          return;
+        }
+        setBaselines([]);
+        activeBaselineIdRef.current = "";
+        setSelectedBaselineId("");
+      }
+    },
+    [],
+  );
+
+  // Reset baseline target and invalidate any in-flight regression when switching active project
+  React.useEffect(() => {
+    baselineSelectionSeqRef.current += 1;
+    activeTargetIdRef.current = project.id;
+    activeBaselineTargetIdRef.current = project.id;
+    activeBaselineIdRef.current = "";
+    setBaselineTargetId(project.id);
+    setSelectedBaselineId("");
+    setBaselines([]);
+    invalidateRegression(project.id, "", project.id);
+    void loadBaselinesForTarget(project.id);
+  }, [project.id, invalidateRegression, loadBaselinesForTarget]);
+
+  const handleSelectBaselineTarget = (nextTargetId: string) => {
+    baselineSelectionSeqRef.current += 1;
+    activeBaselineTargetIdRef.current = nextTargetId;
+    activeBaselineIdRef.current = "";
+    setBaselineTargetId(nextTargetId);
+    setSelectedBaselineId("");
+    setBaselines([]);
+    invalidateRegression(project.id, "", nextTargetId);
+    void loadBaselinesForTarget(nextTargetId);
+  };
+
+  // R2-P1-03: Invalidate in-flight & displayed regression whenever baseline changes
+  const handleSelectBaseline = (nextId: string) => {
+    baselineSelectionSeqRef.current += 1;
+    activeBaselineIdRef.current = nextId;
+    setSelectedBaselineId(nextId);
+    invalidateRegression(project.id, nextId, baselineTargetId);
+  };
+
+  const handleFreezeBaseline = async () => {
+    const reqTargetId = project.id;
+    const reqBaselineTargetId = activeBaselineTargetIdRef.current || project.id;
+    const reqSelSeq = baselineSelectionSeqRef.current;
+
+    setFreezingBaseline(true);
+    try {
+      const b = await createBaseline(
+        reqTargetId,
+        baselineLabel.trim() || `baseline-${new Date().toISOString().slice(0, 10)}`,
+      );
+      if (activeTargetIdRef.current !== reqTargetId) return;
+      setBaselineLabel("");
+
+      const applySelection = shouldApplyFreezeSelection(
+        reqTargetId,
+        activeTargetIdRef.current,
+        reqBaselineTargetId,
+        activeBaselineTargetIdRef.current,
+        reqSelSeq,
+        baselineSelectionSeqRef.current,
+      );
+
+      if (applySelection) {
+        activeBaselineTargetIdRef.current = reqTargetId;
+        setBaselineTargetId(reqTargetId);
+        activeBaselineIdRef.current = b.id;
+        setSelectedBaselineId(b.id);
+        invalidateRegression(reqTargetId, b.id, reqTargetId);
+        await loadBaselinesForTarget(reqTargetId, b.id, {
+          preserveSelectionOnError: true,
+          reqSelectionSeq: reqSelSeq,
+        });
+      } else if (activeBaselineTargetIdRef.current === reqTargetId) {
+        // User changed baseline selection while freeze was in flight:
+        // refresh the baselines list for the matching target WITHOUT overwriting selectedBaselineId,
+        // invalidating regression, or clearing selection if the follow-up list refresh fails.
+        await loadBaselinesForTarget(reqTargetId, undefined, {
+          preserveSelectionOnError: true,
+          reqSelectionSeq: reqSelSeq,
+        });
+      }
+      toast.success(t("Frozen version baseline"));
+    } catch (e) {
+      if (activeTargetIdRef.current === reqTargetId) {
+        toast.error(e instanceof Error ? e.message : t("Failed to freeze baseline"));
+      }
+    } finally {
+      setFreezingBaseline(false);
+    }
+  };
+
+  const handleRunRegression = async () => {
+    if (!selectedBaselineId) return;
+    const reqTargetId = project.id;
+    const reqBaselineId = selectedBaselineId;
+    const reqBaselineTargetId = baselineTargetId || project.id;
+    const reqSeq = ++regressionReqSeqRef.current;
+    const token = regressionGuardRef.current.next(reqTargetId, reqBaselineId, reqBaselineTargetId);
+    const requestedLabel = baselines.find((b) => b.id === reqBaselineId)?.label || reqBaselineId;
+
+    setRunningRegression(true);
+    try {
+      const res = await runRegressionAgainstBaseline(reqTargetId, reqBaselineId, reqBaselineTargetId);
+      const isCurrent =
+        regressionGuardRef.current.isCurrent(token) &&
+        isRegressionResultCurrent(
+          reqSeq,
+          regressionReqSeqRef.current,
+          reqTargetId,
+          activeTargetIdRef.current,
+          reqBaselineId,
+          activeBaselineIdRef.current,
+          reqBaselineTargetId,
+          activeBaselineTargetIdRef.current,
+        );
+      if (!isCurrent) return;
+      setRegression({
+        ...res,
+        baseline_id: res.baseline_id || reqBaselineId,
+        baseline_label: res.baseline_label || requestedLabel,
+        baseline_target_id: res.baseline_target_id || reqBaselineTargetId,
+      });
+      toast.success(t("Regression diff computed"));
+    } catch (e) {
+      if (reqSeq === regressionReqSeqRef.current && activeTargetIdRef.current === reqTargetId) {
+        toast.error(e instanceof Error ? e.message : t("Failed to run regression"));
+      }
+    } finally {
+      if (reqSeq === regressionReqSeqRef.current) {
+        setRunningRegression(false);
+      }
+    }
+  };
 
   const markdown = React.useMemo(
     () => buildComprehensiveMarkdown({ project, boundDevice, research, tasks, graphReport }),
@@ -183,10 +500,10 @@ export function ProjectReport({ project, boundDevice, research, tasks }: Project
     try {
       await navigator.clipboard.writeText(markdown);
       setCopied(true);
-      toast.success("已复制综合报告 Markdown");
+      toast.success(t("Copied consolidated Markdown report"));
       setTimeout(() => setCopied(false), 1800);
     } catch {
-      toast.error("无法写入剪贴板，请切换到源码视图手动复制");
+      toast.error(t("Failed to write clipboard; switch to source view to copy manually"));
     }
   };
 
@@ -200,13 +517,44 @@ export function ProjectReport({ project, boundDevice, research, tasks }: Project
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 10_000);
-    toast.success("已触发综合报告下载（桌面端如未弹出保存框，可直接点「复制 Markdown」）");
+    toast.success(t("Started consolidated report download"));
   };
 
+  const handlePrimaryExport = async () => {
+    if (selectedAudience === "consolidated") {
+      downloadMarkdown();
+      return;
+    }
+    const audience = selectedAudience;
+    setExporting(true);
+    try {
+      const content = await exportAudienceReport(project.id, audience);
+      const ext = audience === "security" ? "json" : audience === "ci" ? "sarif.json" : "md";
+      const mime = ext.endsWith("json") ? "application/json;charset=utf-8" : "text/markdown;charset=utf-8";
+      const blob = new Blob([content], { type: mime });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `revlab-${project.id}-${audience}.${ext}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 10_000);
+      toast.success(t("Exported {audience} report", { audience: audience.toUpperCase() }));
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : t("Export failed"));
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const resolvedRegressionLabel = resolveRegressionBaselineLabel(regression, baselines);
+
   return (
-    <div className="flex flex-col gap-3">
-      <div className="flex flex-wrap items-center gap-2 rounded-xl border bg-muted/20 px-3 py-2">
-        <div className="inline-flex h-8 items-center rounded-lg bg-muted p-0.5 text-xs">
+    <div className="flex min-w-0 max-w-full flex-col gap-3">
+      {/* Compact Header Action Bar: Preview/Source + Audience Selector + Single Primary Export */}
+      <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2 rounded-xl border bg-muted/20 px-3 py-2">
+        <div className="inline-flex h-8 shrink-0 items-center rounded-lg bg-muted p-0.5 text-xs">
           <button
             type="button"
             onClick={() => setMode("preview")}
@@ -215,7 +563,7 @@ export function ProjectReport({ project, boundDevice, research, tasks }: Project
               mode === "preview" ? "bg-background text-foreground shadow-xs" : "text-muted-foreground",
             )}
           >
-            报告预览
+            {t("Report preview")}
           </button>
           <button
             type="button"
@@ -225,50 +573,231 @@ export function ProjectReport({ project, boundDevice, research, tasks }: Project
               mode === "source" ? "bg-background text-foreground shadow-xs" : "text-muted-foreground",
             )}
           >
-            Markdown 源码
+            {t("Markdown source")}
           </button>
         </div>
-        <div className="ml-auto flex flex-wrap items-center gap-2">
+
+        <div className="ml-auto flex min-w-0 flex-wrap items-center gap-1.5">
           <Button
-            size="sm"
+            size="icon"
             variant="outline"
-            className="h-8 text-xs"
+            className="size-8 shrink-0"
             disabled={loading}
             onClick={() => void loadGraphReport()}
+            title={t("Refresh call graph report")}
+            aria-label={t("Refresh call graph report")}
           >
             <RefreshCwIcon className={cn("size-3.5", loading && "animate-spin")} />
-            刷新调用图报告
           </Button>
-          <Button size="sm" variant="outline" className="h-8 text-xs" onClick={() => void copyMarkdown()}>
+          <Button
+            size="icon"
+            variant="outline"
+            className="size-8 shrink-0"
+            onClick={() => void copyMarkdown()}
+            title={t("Copy Markdown")}
+            aria-label={t("Copy Markdown")}
+          >
             {copied ? <CheckIcon className="size-3.5 text-emerald-500" /> : <CopyIcon className="size-3.5" />}
-            复制 Markdown
           </Button>
-          <Button size="sm" className="h-8 text-xs" onClick={downloadMarkdown}>
-            <DownloadIcon className="size-3.5" />
-            导出 .md
+          <select
+            aria-label={t("Commercial Delivery, Baselines & Regression")}
+            value={selectedAudience}
+            onChange={(e) => setSelectedAudience(e.target.value as ExportAudienceOption)}
+            className="h-8 max-w-full min-w-0 rounded-md border border-input bg-background px-2 text-xs"
+          >
+            <option value="rd">{t("R&D Report (.md)")}</option>
+            <option value="security">{t("Security Evidence (.json)")}</option>
+            <option value="executive">{t("Executive Redacted")}</option>
+            <option value="ci">{t("CI SARIF 2.1.0")}</option>
+            <option value="consolidated">{t("Export .md")}</option>
+          </select>
+          <Button size="sm" className="h-8 shrink-0 gap-1.5 text-xs" disabled={exporting} onClick={() => void handlePrimaryExport()}>
+            {exporting ? <Loader2Icon className="size-3.5 animate-spin" /> : <DownloadIcon className="size-3.5" />}
+            {t("Export .md")}
           </Button>
         </div>
       </div>
 
-      <div className="rounded-xl border bg-card p-5">
-        {loading && !graphReport ? (
-          <div className="flex min-h-[260px] items-center justify-center gap-2 text-sm text-muted-foreground">
-            <Loader2Icon className="size-4 animate-spin" />
-            正在整合调用图与研究证据…
-          </div>
-        ) : mode === "source" ? (
-          <pre className="max-h-[70vh] overflow-auto rounded-lg bg-muted/40 p-4 font-mono text-xs leading-relaxed whitespace-pre-wrap">
-            {markdown}
-          </pre>
-        ) : (
-          <article className="prose prose-sm dark:prose-invert max-w-none">
-            <div className="mb-3 flex items-center gap-1.5 text-xs text-muted-foreground">
-              <FileTextIcon className="size-3.5" />
-              汇总了样本信息、研究目标、研究线证据、关联 AI 任务与调用图报告
+      {/* Report-Body-First Split: Prominent Report Content + Collapsible Baseline/Regression Sidebar */}
+      <div className="flex min-w-0 max-w-full flex-col gap-3 xl:flex-row xl:items-start">
+        {/* Main Report Column */}
+        <div className="min-w-0 flex-1 overflow-hidden rounded-xl border bg-card p-4 sm:p-5">
+          {loading && !graphReport ? (
+            <div className="flex min-h-[260px] items-center justify-center gap-2 text-sm text-muted-foreground">
+              <Loader2Icon className="size-4 animate-spin" />
+              {t("Consolidating call graph and research evidence...")}
             </div>
-            <ReactMarkdown remarkPlugins={[remarkGfm]}>{markdown}</ReactMarkdown>
-          </article>
-        )}
+          ) : mode === "source" ? (
+            <pre className="max-h-[70vh] max-w-full overflow-auto rounded-lg bg-muted/40 p-4 font-mono text-xs leading-relaxed whitespace-pre-wrap break-words">
+              {markdown}
+            </pre>
+          ) : (
+            <article className="prose prose-sm dark:prose-invert min-w-0 max-w-full break-words [&_a]:break-all [&_li]:break-words">
+              <div className="mb-3 flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+                <FileTextIcon className="size-3.5 shrink-0" />
+                <span className="min-w-0 break-words">
+                  {t("Consolidates sample metadata, research goal, thread evidence, linked AI tasks, and call graph report")}
+                </span>
+              </div>
+              <ReactMarkdown remarkPlugins={[remarkGfm]} components={MARKDOWN_COMPONENTS}>
+                {markdown}
+              </ReactMarkdown>
+            </article>
+          )}
+        </div>
+
+        {/* Collapsible Right Sidebar: Baseline Freeze + Cross-Version Regression Diff */}
+        <aside className="w-full min-w-0 shrink-0 rounded-xl border bg-card text-xs xl:w-[320px]">
+          <button
+            type="button"
+            onClick={() => setSidebarOpen((open) => !open)}
+            className="flex w-full min-w-0 items-center justify-between gap-2 px-3 py-2.5 text-left font-medium hover:bg-muted/30"
+          >
+            <span className="flex min-w-0 items-center gap-1.5">
+              <ShieldCheckIcon className="size-4 shrink-0 text-primary" />
+              <span className="truncate">{t("Commercial Delivery, Baselines & Regression")}</span>
+            </span>
+            {sidebarOpen ? (
+              <ChevronUpIcon className="size-3.5 shrink-0 text-muted-foreground" />
+            ) : (
+              <ChevronDownIcon className="size-3.5 shrink-0 text-muted-foreground" />
+            )}
+          </button>
+
+          {sidebarOpen && (
+            <div className="min-w-0 space-y-3 border-t p-3">
+              {/* Freeze new baseline for current target */}
+              <div className="min-w-0 space-y-1.5">
+                <Input
+                  value={baselineLabel}
+                  onChange={(e) => setBaselineLabel(e.target.value)}
+                  placeholder={t("Baseline label (e.g. v1.2-pre-fix)")}
+                  className="h-8 w-full min-w-0 text-xs"
+                />
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-7 w-full text-xs"
+                  disabled={freezingBaseline}
+                  onClick={() => void handleFreezeBaseline()}
+                >
+                  {freezingBaseline ? <Loader2Icon className="size-3 animate-spin" /> : null}
+                  {t("Freeze Baseline")}
+                </Button>
+              </div>
+
+              {/* Cross-target baseline source selector (R2-P2-06) */}
+              {targetOptions.length > 1 && (
+                <div className="min-w-0 space-y-1 border-t pt-2.5">
+                  <select
+                    aria-label={t("Choose source sample…")}
+                    value={baselineTargetId}
+                    onChange={(e) => handleSelectBaselineTarget(e.target.value)}
+                    className="h-8 w-full min-w-0 rounded-md border border-input bg-background px-2 text-xs"
+                  >
+                    {targetOptions.map((tgt) => (
+                      <option key={tgt.id} value={tgt.id}>
+                        {targetLabel(tgt)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              {/* Baseline snapshot selector & Regression Diff trigger */}
+              {baselines.length > 0 && (
+                <div className="min-w-0 space-y-2 border-t pt-2.5">
+                  <select
+                    aria-label={t("Baseline snapshot")}
+                    value={selectedBaselineId}
+                    onChange={(e) => handleSelectBaseline(e.target.value)}
+                    className="h-8 w-full min-w-0 rounded-md border border-input bg-background px-2 text-xs"
+                  >
+                    {baselines.map((b) => (
+                      <option key={b.id} value={b.id}>
+                        {b.label} ({b.node_count} nodes)
+                      </option>
+                    ))}
+                  </select>
+                  <Button
+                    size="sm"
+                    className="h-8 w-full gap-1.5 text-xs"
+                    disabled={runningRegression || !selectedBaselineId}
+                    onClick={() => void handleRunRegression()}
+                  >
+                    {runningRegression ? (
+                      <Loader2Icon className="size-3.5 animate-spin" />
+                    ) : (
+                      <GitCompareIcon className="size-3.5" />
+                    )}
+                    {t("Run Regression Diff")}
+                  </Button>
+                </div>
+              )}
+
+              {/* Regression Diff Result */}
+              {regression && (
+                <div className="min-w-0 space-y-2 rounded-md border border-border/60 bg-muted/20 p-2.5">
+                  <div className="min-w-0 space-y-1">
+                    {resolvedRegressionLabel && (
+                      <Badge variant="outline" className="max-w-full truncate font-mono text-[10px]">
+                        {resolvedRegressionLabel}
+                      </Badge>
+                    )}
+                    <div className="break-words font-medium text-foreground">{regression.diff.summary}</div>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    <Badge variant="secondary">
+                      +{regression.diff.added_nodes?.length ?? 0} {t("added")}
+                    </Badge>
+                    <Badge variant="outline">
+                      -{regression.diff.removed_nodes?.length ?? 0} {t("removed")}
+                    </Badge>
+                    <Badge variant="outline">
+                      ~{regression.diff.changed_nodes?.length ?? 0} {t("changed")}
+                    </Badge>
+                    <Badge variant={regression.stale_entries.length > 0 ? "destructive" : "secondary"}>
+                      {regression.stale_entries.length} {t("stale evidence")}
+                    </Badge>
+                  </div>
+                  {onViewDiffOnGraph && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-7 w-full px-2 text-[11px]"
+                      onClick={() =>
+                        onViewDiffOnGraph({
+                          added: regression.diff.added_nodes ?? [],
+                          removed: regression.diff.removed_nodes ?? [],
+                          changed: regression.diff.changed_nodes ?? [],
+                          label: resolvedRegressionLabel || regression.baseline_label || regression.baseline_id,
+                        })
+                      }
+                    >
+                      {t("Highlight Diff on Graph")}
+                    </Button>
+                  )}
+                  {regression.stale_entries.length > 0 && (
+                    <div className="min-w-0 space-y-1 pt-1">
+                      {regression.stale_entries.map((se) => (
+                        <div
+                          key={se.entry_id}
+                          className="flex min-w-0 items-start gap-1.5 text-[11px] text-amber-700 dark:text-amber-300"
+                        >
+                          <AlertTriangleIcon className="mt-0.5 size-3 shrink-0" />
+                          <div className="min-w-0 break-words">
+                            <span className="font-medium">{se.title}</span>
+                            <span className="text-muted-foreground"> — {se.reason}</span>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </aside>
       </div>
     </div>
   );

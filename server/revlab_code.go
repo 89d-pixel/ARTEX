@@ -2,6 +2,7 @@ package server
 
 import (
 	"archive/zip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -438,6 +439,19 @@ func (s *Server) revlabCodeTree(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) revlabAnnotateCodeWithStructs(ctx context.Context, targetID, content string) (string, int, int) {
+	recs, err := s.revlabSvc().store.ListStructs(ctx, targetID)
+	if err != nil || len(recs) == 0 {
+		return content, 0, 0
+	}
+	defs := make([]callgraph.StructDef, 0, len(recs))
+	for _, rec := range recs {
+		defs = append(defs, rec.ToStructDef())
+	}
+	annotated, matchedNames := callgraph.AnnotatePseudocodeOffsetsDetailed(content, defs)
+	return annotated, len(defs), len(matchedNames)
+}
+
 // GET /api/revlab/targets/{id}/code/file?kind=symbol|archive|workspace&node_id=...&path=...
 func (s *Server) revlabCodeFile(w http.ResponseWriter, r *http.Request) {
 	t, ok := s.revlabLoadTargetOr404(w, r)
@@ -587,18 +601,21 @@ func (s *Server) revlabCodeFile(w http.ResponseWriter, r *http.Request) {
 		if hasNode && (node.Lang == callgraph.LangJava || node.Lang == callgraph.LangKotlin) {
 			lang = string(node.Lang)
 		}
+		content, structDefsCount, matchedStructs := s.revlabAnnotateCodeWithStructs(r.Context(), t.ID, content)
 		writeJSON(w, http.StatusOK, map[string]any{
-			"kind":         "symbol",
-			"node_id":      nodeID,
-			"title":        firstNonEmpty(node.Name, nodeID),
-			"language":     lang,
-			"content":      content,
-			"is_synthetic": isSynthetic,
-			"is_binary":    false,
-			"node":         node,
-			"mapping":      mapping,
-			"callers":      callers,
-			"callees":      callees,
+			"kind":              "symbol",
+			"node_id":           nodeID,
+			"title":             firstNonEmpty(node.Name, nodeID),
+			"language":          lang,
+			"content":           content,
+			"is_synthetic":      isSynthetic,
+			"is_binary":         false,
+			"struct_defs_count": structDefsCount,
+			"annotated_structs": matchedStructs,
+			"node":              node,
+			"mapping":           mapping,
+			"callers":           callers,
+			"callees":           callees,
 		})
 
 	case "workspace", "archive":
@@ -677,7 +694,22 @@ func (s *Server) revlabCodeFile(w http.ResponseWriter, r *http.Request) {
 				content = fmt.Sprintf("// 二进制文件只读十六进制预览（总大小 %d 字节，前 %d 字节）\n// 预览片 SHA-256: %s\n\n%s", size, len(raw), hex.EncodeToString(sum[:]), content)
 			}
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"kind": kind, "path": rel, "title": path.Base(rel), "language": inferCodeLanguage(rel), "size": size, "truncated": truncated, "is_binary": binary, "content": content})
+		structDefsCount, matchedStructs := 0, 0
+		if !binary {
+			content, structDefsCount, matchedStructs = s.revlabAnnotateCodeWithStructs(r.Context(), t.ID, content)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"kind":              kind,
+			"path":              rel,
+			"title":             path.Base(rel),
+			"language":          inferCodeLanguage(rel),
+			"size":              size,
+			"truncated":         truncated,
+			"is_binary":         binary,
+			"struct_defs_count": structDefsCount,
+			"annotated_structs": matchedStructs,
+			"content":           content,
+		})
 
 	default:
 		writeErr(w, http.StatusBadRequest, "unsupported code file kind (allowed: symbol, archive, workspace)")

@@ -205,6 +205,7 @@ func (s *Server) registerRoutes() {
 
 	// Authenticated REST APIs.
 	s.mux.HandleFunc("GET /v1/probe", s.requireAuth(s.handleProbe))
+	s.mux.HandleFunc("GET /v1/capabilities", s.requireAuth(s.handleCapabilities))
 	s.mux.HandleFunc("GET /v1/config/tools", s.requireAuth(s.handleToolsConfig))
 	s.mux.HandleFunc("PUT /v1/config/tools", s.requireAuth(s.handleToolsConfig))
 	s.mux.HandleFunc("GET /v1/devices", s.requireAuth(s.handleDevices))

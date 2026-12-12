@@ -315,6 +315,8 @@ type revlabTraceTarget struct {
 }
 
 type revlabHostdTraceRequest struct {
+	Mode            string              `json:"mode,omitempty"`
+	DiffPhase       string              `json:"diff_phase,omitempty"`
 	Package         string              `json:"package"`
 	DurationSec     int                 `json:"duration_sec"`
 	LaunchIfStopped bool                `json:"launch_if_stopped"`
@@ -338,6 +340,7 @@ type revlabHostdTraceHit struct {
 }
 
 type revlabHostdTraceResponse struct {
+	DiffPhase    string                `json:"diff_phase,omitempty"`
 	OK           bool                  `json:"ok"`
 	DeviceID     string                `json:"device_id,omitempty"`
 	Package      string                `json:"package,omitempty"`
@@ -365,6 +368,8 @@ func (s *Server) revlabTargetDynamicTrace(w http.ResponseWriter, r *http.Request
 		HostID          string `json:"host_id"`
 		DeviceID        string `json:"device_id"`
 		Package         string `json:"package"`
+		Mode            string `json:"mode"`
+		DiffPhase       string `json:"diff_phase"`
 		DurationSec     int    `json:"duration_sec"`
 		LaunchIfStopped *bool  `json:"launch_if_stopped"`
 	}
@@ -375,6 +380,16 @@ func (s *Server) revlabTargetDynamicTrace(w http.ResponseWriter, r *http.Request
 	req.HostID = strings.TrimSpace(req.HostID)
 	req.DeviceID = strings.TrimSpace(req.DeviceID)
 	req.Package = strings.TrimSpace(req.Package)
+	req.Mode = strings.ToLower(strings.TrimSpace(req.Mode))
+	req.DiffPhase = strings.ToLower(strings.TrimSpace(req.DiffPhase))
+	if req.Mode != "" && req.Mode != "attach" && req.Mode != "spawn" {
+		writeErr(w, http.StatusBadRequest, "invalid mode: want attach or spawn")
+		return
+	}
+	if req.DiffPhase != "" && req.DiffPhase != "baseline" && req.DiffPhase != "triggered" {
+		writeErr(w, http.StatusBadRequest, "invalid diff_phase: want baseline or triggered")
+		return
+	}
 	if req.HostID != "" {
 		if err := revlabValidateHostID(req.HostID); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
@@ -459,6 +474,8 @@ func (s *Server) revlabTargetDynamicTrace(w http.ResponseWriter, r *http.Request
 
 	// (e) Call hostd POST /v1/devices/{deviceId}/frida/trace with dedicated streamClient timeout.
 	hostdReq := revlabHostdTraceRequest{
+		Mode:            req.Mode,
+		DiffPhase:       req.DiffPhase,
 		Package:         pkg,
 		DurationSec:     durationSec,
 		LaunchIfStopped: launchIfStopped,
@@ -525,10 +542,31 @@ func (s *Server) revlabTargetDynamicTrace(w http.ResponseWriter, r *http.Request
 		"duration_ms":   durationMs,
 		"hits":          hitsOut,
 	}
+	if req.Mode != "" {
+		resp["mode"] = req.Mode
+	}
+	if dp := firstNonEmpty(hostdResp.DiffPhase, req.DiffPhase); dp != "" {
+		resp["diff_phase"] = dp
+	}
 	if crossFlowUpdated && crossFlowID != "" {
 		resp["cross_flows_updated"] = true
 		resp["cross_flow_id"] = crossFlowID
 	}
+	s.revlabEmitEvent(r.Context(), revlabstore.TimelineEvent{
+		TargetID: t.ID,
+		Kind:     "dynamic_trace",
+		Title:    fmt.Sprintf("Dynamic trace completed on %s (%d hit nodes)", pkg, len(hitsOut)),
+		Summary:  fmt.Sprintf("total_hits=%d duration_ms=%d mode=%s diff_phase=%s", totalHits, durationMs, firstNonEmpty(req.Mode, "attach"), firstNonEmpty(hostdResp.DiffPhase, req.DiffPhase, "none")),
+		Payload: map[string]any{
+			"device_id":   deviceID,
+			"package":     pkg,
+			"mode":        firstNonEmpty(req.Mode, "attach"),
+			"diff_phase":  firstNonEmpty(hostdResp.DiffPhase, req.DiffPhase),
+			"hit_nodes":   len(hitsOut),
+			"total_hits":  totalHits,
+			"duration_ms": durationMs,
+		},
+	})
 	writeJSON(w, http.StatusOK, resp)
 }
 

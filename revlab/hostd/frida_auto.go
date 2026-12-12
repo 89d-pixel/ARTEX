@@ -106,6 +106,8 @@ type FridaTraceTarget struct {
 
 // FridaTraceRequest is the body of POST /v1/devices/{id}/frida/trace.
 type FridaTraceRequest struct {
+	Mode            string             `json:"mode,omitempty"`
+	DiffPhase       string             `json:"diff_phase,omitempty"`
 	Package         string             `json:"package"`
 	Targets         []FridaTraceTarget `json:"targets,omitempty"`
 	DurationSec     int                `json:"duration_sec,omitempty"`
@@ -123,6 +125,7 @@ type FridaTraceHit struct {
 
 // FridaTraceResult is returned by POST /v1/devices/{id}/frida/trace.
 type FridaTraceResult struct {
+	DiffPhase    string          `json:"diff_phase,omitempty"`
 	OK           bool            `json:"ok"`
 	DeviceID     string          `json:"device_id"`
 	Package      string          `json:"package"`
@@ -222,6 +225,14 @@ func (s *Server) handleDeviceFridaTrace(w http.ResponseWriter, r *http.Request) 
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if req.Mode != "" && req.Mode != "attach" {
+		writeJSONError(w, http.StatusBadRequest, "unsupported mode: only attach is available")
+		return
+	}
+	if req.DiffPhase != "" && req.DiffPhase != "baseline" && req.DiffPhase != "triggered" {
+		writeJSONError(w, http.StatusBadRequest, "diff_phase must be baseline or triggered")
+		return
+	}
 	durationSec := req.DurationSec
 	if durationSec == 0 {
 		durationSec = defaultFridaTraceSec
@@ -240,6 +251,11 @@ func (s *Server) handleDeviceFridaTrace(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	// Keep the caller's label out of the device and Python payloads.
+	respond := func(status int, result FridaTraceResult) {
+		result.DiffPhase = req.DiffPhase
+		writeJSON(w, status, result)
+	}
 	totalTimeout := time.Duration(durationSec)*time.Second + 90*time.Second
 	ctx, cancel := context.WithTimeout(r.Context(), totalTimeout)
 	defer cancel()
@@ -257,7 +273,7 @@ func (s *Server) handleDeviceFridaTrace(w http.ResponseWriter, r *http.Request) 
 		if errMsg == "" && err != nil {
 			errMsg = err.Error()
 		}
-		writeJSON(w, status, FridaTraceResult{
+		respond(status, FridaTraceResult{
 			OK:         false,
 			DeviceID:   deviceID,
 			Package:    pkg,
@@ -270,7 +286,7 @@ func (s *Server) handleDeviceFridaTrace(w http.ResponseWriter, r *http.Request) 
 
 	pid, launchedErr, launchStatus := s.resolveOrLaunchPackagePID(ctx, adbPath, deviceID, pkg, req.LaunchIfStopped)
 	if launchedErr != nil {
-		writeJSON(w, launchStatus, FridaTraceResult{
+		respond(launchStatus, FridaTraceResult{
 			OK:           false,
 			DeviceID:     deviceID,
 			Package:      pkg,
@@ -284,7 +300,7 @@ func (s *Server) handleDeviceFridaTrace(w http.ResponseWriter, r *http.Request) 
 
 	pyPath := s.resolveFridaPython()
 	if pyPath == "" {
-		writeJSON(w, http.StatusServiceUnavailable, FridaTraceResult{
+		respond(http.StatusServiceUnavailable, FridaTraceResult{
 			OK:           false,
 			DeviceID:     deviceID,
 			Package:      pkg,
@@ -358,7 +374,7 @@ func (s *Server) handleDeviceFridaTrace(w http.ResponseWriter, r *http.Request) 
 		if errors.Is(execErr, context.DeadlineExceeded) {
 			status = http.StatusGatewayTimeout
 		}
-		writeJSON(w, status, FridaTraceResult{
+		respond(status, FridaTraceResult{
 			OK:           false,
 			DeviceID:     deviceID,
 			Package:      pkg,
@@ -374,7 +390,7 @@ func (s *Server) handleDeviceFridaTrace(w http.ResponseWriter, r *http.Request) 
 
 	parsed, parseErr := parseFridaTraceOutput(execRes.Stdout)
 	if parseErr != nil {
-		writeJSON(w, http.StatusBadGateway, FridaTraceResult{
+		respond(http.StatusBadGateway, FridaTraceResult{
 			OK:           false,
 			DeviceID:     deviceID,
 			Package:      pkg,
@@ -392,7 +408,7 @@ func (s *Server) handleDeviceFridaTrace(w http.ResponseWriter, r *http.Request) 
 		if errMsg == "" {
 			errMsg = fmt.Sprintf("frida trace exited %d: %s", execRes.ExitCode, firstLine(execRes.Stderr, execRes.Stdout))
 		}
-		writeJSON(w, http.StatusBadGateway, FridaTraceResult{
+		respond(http.StatusBadGateway, FridaTraceResult{
 			OK:              false,
 			DeviceID:        deviceID,
 			Package:         pkg,
@@ -409,7 +425,7 @@ func (s *Server) handleDeviceFridaTrace(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	writeJSON(w, http.StatusOK, FridaTraceResult{
+	respond(http.StatusOK, FridaTraceResult{
 		OK:              true,
 		DeviceID:        deviceID,
 		Package:         pkg,

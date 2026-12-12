@@ -139,11 +139,14 @@ function latestCheckpoint(line: RevlabResearchLine): RevlabResearchEntry | undef
   return latest;
 }
 
-interface ProjectResearchProps {
+export interface ProjectResearchProps {
   project: RevlabTarget;
   workspace: RevlabResearchWorkspace | null;
   loading: boolean;
   error: string | null;
+  compact?: boolean;
+  activeLineId?: string;
+  onActiveLineChange?: (lineId: string) => void;
   onWorkspaceChange: (ws: RevlabResearchWorkspace) => void;
   onReload: () => void;
   onLaunchTask: (req: LaunchTaskRequest) => void;
@@ -154,14 +157,29 @@ export function ProjectResearch({
   workspace,
   loading,
   error,
+  compact = false,
+  activeLineId: controlledLineId,
+  onActiveLineChange,
   onWorkspaceChange,
   onReload,
   onLaunchTask,
 }: ProjectResearchProps) {
   const lines = workspace?.lines ?? [];
-  const [activeLineId, setActiveLineId] = React.useState<string>("");
+  const [internalLineId, setInternalLineId] = React.useState<string>("");
+  const activeLineId = controlledLineId !== undefined ? controlledLineId : internalLineId;
+  const setActiveLineId = React.useCallback(
+    (nextId: string) => {
+      if (controlledLineId === undefined) {
+        setInternalLineId(nextId);
+      }
+      onActiveLineChange?.(nextId);
+    },
+    [controlledLineId, onActiveLineChange],
+  );
   const [selectedEntryId, setSelectedEntryId] = React.useState<string>("");
   const [sideTab, setSideTab] = React.useState<"detail" | "files">("detail");
+  const [compactComposerOpen, setCompactComposerOpen] = React.useState(false);
+  const [compactFilesOpen, setCompactFilesOpen] = React.useState(false);
   const [kindFilter, setKindFilter] = React.useState<RevlabResearchKind | "all">("all");
   const [order, setOrder] = React.useState<"desc" | "asc">("desc");
   const [search, setSearch] = React.useState("");
@@ -478,8 +496,406 @@ export function ProjectResearch({
     );
   }
 
+  if (compact) {
+    return (
+      <div className="flex h-full min-h-0 min-w-0 flex-col gap-2">
+        {/* Compact top bar: research-line selector + quick actions */}
+        <div className="flex min-w-0 shrink-0 flex-col gap-1.5 rounded-lg border bg-muted/20 p-2">
+          <div className="flex min-w-0 items-center gap-1.5">
+            {lines.length > 0 ? (
+              <NativeSelect
+                aria-label="研究线"
+                value={activeLine?.id ?? ""}
+                onChange={(e) => {
+                  setActiveLineId(e.target.value);
+                  setSelectedEntryId("");
+                }}
+                className="h-7 min-w-0 flex-1 text-xs"
+              >
+                {lines.map((line) => (
+                  <NativeSelectOption key={line.id} value={line.id}>
+                    {line.title} ({line.entries.length})
+                  </NativeSelectOption>
+                ))}
+              </NativeSelect>
+            ) : (
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-7 flex-1 text-xs"
+                disabled={busyLine}
+                onClick={() => void handleCreateLine("主线")}
+              >
+                <PlusIcon className="size-3" />
+                创建「主线」
+              </Button>
+            )}
+            <Button
+              size="icon-xs"
+              variant="outline"
+              onClick={() => setAddingLine((v) => !v)}
+              aria-label="新增研究线"
+              title="新增研究线"
+            >
+              <PlusIcon />
+            </Button>
+            <Button
+              size="icon-xs"
+              variant={compactFilesOpen ? "secondary" : "outline"}
+              onClick={() => setCompactFilesOpen((v) => !v)}
+              aria-label="本地目录接管"
+              title="本地目录接管"
+            >
+              <FileSearchIcon />
+            </Button>
+            {activeLine && (
+              <Button
+                size="icon-xs"
+                className="bg-indigo-600 text-white hover:bg-indigo-600/90"
+                title="基于当前研究线启动 AI 任务"
+                aria-label="基于当前研究线启动 AI 任务"
+                onClick={() =>
+                  onLaunchTask({
+                    target: project,
+                    researchGoal: workspace?.research_goal || undefined,
+                    researchLine: activeLine,
+                    template: "custom",
+                  })
+                }
+              >
+                <SparklesIcon />
+              </Button>
+            )}
+          </div>
+
+          {addingLine && (
+            <form
+              className="flex min-w-0 items-center gap-1"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleCreateLine();
+              }}
+            >
+              <Input
+                autoFocus
+                value={newLineTitle}
+                onChange={(e) => setNewLineTitle(e.target.value)}
+                placeholder="例如：登录签名主线"
+                className="h-7 min-w-0 flex-1 text-xs"
+              />
+              <Button type="submit" size="icon-xs" variant="ghost" disabled={busyLine || !newLineTitle.trim()}>
+                <CheckIcon />
+              </Button>
+              <Button type="button" size="icon-xs" variant="ghost" onClick={() => setAddingLine(false)}>
+                <XIcon />
+              </Button>
+            </form>
+          )}
+
+          <div className="flex min-w-0 items-center gap-1.5">
+            <div className="relative min-w-0 flex-1">
+              <SearchIcon className="pointer-events-none absolute top-1/2 left-2 size-3 -translate-y-1/2 text-muted-foreground" />
+              <Input
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="搜索研究记录或证据…"
+                className="h-7 min-w-0 pl-7 text-xs"
+              />
+            </div>
+            <Button
+              size="icon-xs"
+              variant="ghost"
+              title={order === "desc" ? "最新在前" : "最早在前"}
+              onClick={() => setOrder((o) => (o === "desc" ? "asc" : "desc"))}
+            >
+              <ArrowDownUpIcon className="size-3" />
+            </Button>
+          </div>
+
+          {activeLine && (
+            <div className="flex flex-wrap items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setKindFilter("all")}
+                className={cn(
+                  "inline-flex h-5 items-center gap-1 rounded-full border px-1.5 text-[11px]",
+                  kindFilter === "all"
+                    ? "border-primary/40 bg-primary/10 text-foreground"
+                    : "border-transparent text-muted-foreground hover:bg-muted",
+                )}
+              >
+                全部 <span className="tabular-nums">{activeLine.entries.length}</span>
+              </button>
+              {KIND_ORDER.map((kind) => (
+                <button
+                  key={kind}
+                  type="button"
+                  onClick={() => setKindFilter(kind)}
+                  className={cn(
+                    "inline-flex h-5 items-center gap-1 rounded-full border px-1.5 text-[11px]",
+                    kindFilter === kind
+                      ? "border-primary/40 bg-primary/10 text-foreground"
+                      : "border-transparent text-muted-foreground hover:bg-muted",
+                  )}
+                >
+                  <span className={cn("size-1.5 rounded-full", KIND_META[kind].dot)} />
+                  {KIND_META[kind].label}
+                  <span className="tabular-nums">{kindCounts[kind]}</span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {error && (
+          <div className="flex min-w-0 items-center justify-between gap-2 rounded-lg border border-red-500/40 bg-red-500/5 px-2.5 py-1.5 text-xs text-red-600 dark:text-red-400">
+            <span className="min-w-0 truncate">{error}</span>
+            <Button size="sm" variant="outline" className="h-6 shrink-0 text-[11px]" onClick={onReload}>
+              重试
+            </Button>
+          </div>
+        )}
+
+        {/* Keep FileIndex mounted when hidden so toggling preserves the 100k-file local index */}
+        <div
+          className={cn(
+            "min-h-0 flex-1 overflow-y-auto rounded-lg border bg-card p-2",
+            !compactFilesOpen && "hidden",
+          )}
+        >
+          <FileIndex projectId={project.id} onCite={handleCiteFile} />
+        </div>
+
+        {/* Single-column records stream */}
+        <div
+          className={cn(
+            "min-h-0 flex-1 overflow-y-auto rounded-lg border bg-card p-2",
+            compactFilesOpen && "hidden",
+          )}
+        >
+          {!activeLine ? (
+            <div className="flex flex-col items-center justify-center gap-2 py-8 text-center text-xs text-muted-foreground">
+              <NotebookPenIcon className="size-6 opacity-40" />
+              <p>点击上方按钮创建研究线开始记录。</p>
+            </div>
+          ) : dayGroups.length === 0 ? (
+            <p className="py-8 text-center text-xs text-muted-foreground">
+              {activeLine.entries.length === 0 ? "本条研究线暂无记录。" : "没有符合当前筛选条件的记录。"}
+            </p>
+          ) : (
+            <div className="flex min-w-0 flex-col gap-3">
+              {dayGroups.map((group) => (
+                <section key={group.key} className="flex min-w-0 flex-col gap-1.5">
+                  <h4 className="text-[10.5px] font-medium text-muted-foreground">{group.label}</h4>
+                  <div className="flex min-w-0 flex-col gap-1.5">
+                    {group.entries.map((entry) => {
+                      const meta = KIND_META[entry.kind];
+                      const Icon = meta.icon;
+                      const selected = entry.id === selectedEntry?.id;
+                      const sources = sourceList(entry.source);
+                      return (
+                        <div
+                          key={entry.id}
+                          className={cn(
+                            "flex min-w-0 flex-col gap-1.5 rounded-lg border p-2 text-left transition-colors",
+                            selected
+                              ? "border-indigo-500/60 bg-indigo-500/5"
+                              : entry.kind === "checkpoint"
+                                ? "border-violet-500/30 bg-violet-500/5"
+                                : "hover:bg-muted/40",
+                          )}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => setSelectedEntryId(selected ? "" : entry.id)}
+                            className="flex min-w-0 flex-col gap-1 text-left"
+                          >
+                            <div className="flex min-w-0 items-center gap-1.5">
+                              <span
+                                className={cn(
+                                  "inline-flex h-5 shrink-0 items-center gap-1 rounded border px-1.5 text-[10.5px] font-medium",
+                                  meta.tone,
+                                )}
+                              >
+                                <Icon className="size-3" />
+                                {meta.label}
+                              </span>
+                              <span
+                                className="min-w-0 flex-1 truncate text-xs font-semibold"
+                                title={entry.title || "未命名记录"}
+                              >
+                                {entry.title || "未命名记录"}
+                              </span>
+                              <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                                {timeFmt.format(new Date(Date.parse(entry.created_at) || Date.now()))}
+                              </span>
+                            </div>
+                            {!selected && entry.body && (
+                              <p className="line-clamp-2 whitespace-pre-wrap break-words text-xs leading-relaxed text-muted-foreground">
+                                {entry.body}
+                              </p>
+                            )}
+                            {!selected && sources.length > 0 && (
+                              <div className="flex min-w-0 flex-wrap gap-1 pt-0.5">
+                                {sources.slice(0, 2).map((src) => (
+                                  <Badge
+                                    key={src}
+                                    variant="outline"
+                                    className="max-w-full truncate font-mono text-[10px]"
+                                  >
+                                    {src}
+                                  </Badge>
+                                ))}
+                                {sources.length > 2 && (
+                                  <Badge variant="secondary" className="text-[10px]">
+                                    +{sources.length - 2}
+                                  </Badge>
+                                )}
+                              </div>
+                            )}
+                          </button>
+
+                          {selected && selectedEntry && (
+                            <div className="flex min-w-0 flex-col gap-2 border-t pt-2">
+                              <Input
+                                value={editTitle}
+                                onChange={(e) => setEditTitle(e.target.value)}
+                                className="h-7 min-w-0 text-xs"
+                              />
+                              <Textarea
+                                value={editBody}
+                                onChange={(e) => setEditBody(e.target.value)}
+                                rows={3}
+                                className="min-w-0 text-xs leading-relaxed"
+                              />
+                              <Textarea
+                                value={editSource}
+                                onChange={(e) => setEditSource(e.target.value)}
+                                rows={2}
+                                className="min-w-0 font-mono text-[11px]"
+                                placeholder="证据来源（每行一条）"
+                              />
+                              <div className="flex items-center justify-between gap-1.5">
+                                <Button
+                                  size="sm"
+                                  variant="ghost"
+                                  className="h-6 px-2 text-[11px] text-red-600 hover:bg-red-500/10 hover:text-red-600"
+                                  disabled={savingEntry}
+                                  onClick={() => void handleDeleteEntry(selectedEntry)}
+                                >
+                                  <Trash2Icon className="size-3" />
+                                  删除
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  className="h-6 px-2 text-[11px]"
+                                  disabled={savingEntry || !entryDirty}
+                                  onClick={() => void handleSaveEntry()}
+                                >
+                                  {savingEntry ? (
+                                    <Loader2Icon className="size-3 animate-spin" />
+                                  ) : (
+                                    <SaveIcon className="size-3" />
+                                  )}
+                                  保存修改
+                                </Button>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* Expandable bottom composer */}
+        {activeLine && (
+          <div className="shrink-0 rounded-lg border bg-card">
+            <button
+              type="button"
+              onClick={() => setCompactComposerOpen((v) => !v)}
+              className="flex w-full items-center justify-between gap-2 px-2.5 py-2 text-left text-xs font-medium hover:bg-muted/30"
+            >
+              <span className="flex items-center gap-1.5">
+                <PlusIcon className="size-3.5 text-primary" />
+                新增研究记录
+              </span>
+              <Badge variant="outline" className="text-[10px]">
+                {KIND_META[compKind].label}
+              </Badge>
+            </button>
+            {compactComposerOpen && (
+              <div className="flex flex-col gap-2 border-t bg-muted/15 p-2.5">
+                <div className="flex flex-wrap items-center gap-1">
+                  {KIND_ORDER.map((kind) => {
+                    const meta = KIND_META[kind];
+                    const Icon = meta.icon;
+                    const active = compKind === kind;
+                    return (
+                      <button
+                        key={kind}
+                        type="button"
+                        onClick={() => setCompKind(kind)}
+                        className={cn(
+                          "inline-flex h-6 items-center gap-1 rounded-md border px-1.5 text-[11px] transition-colors",
+                          active
+                            ? meta.tone
+                            : "border-transparent text-muted-foreground hover:bg-muted hover:text-foreground",
+                        )}
+                      >
+                        <Icon className="size-3" />
+                        {meta.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <Input
+                  value={compTitle}
+                  onChange={(e) => setCompTitle(e.target.value)}
+                  placeholder={`记录一条「${KIND_META[compKind].label}」标题`}
+                  className="h-7 min-w-0 text-xs"
+                />
+                <Textarea
+                  value={compBody}
+                  onChange={(e) => setCompBody(e.target.value)}
+                  rows={2}
+                  placeholder="详细说明、反编译偏移、抓包现象或验证结果…"
+                  className="min-w-0 text-xs"
+                />
+                <div className="flex items-center gap-1.5">
+                  <Input
+                    value={compSource}
+                    onChange={(e) => setCompSource(e.target.value)}
+                    placeholder="证据来源…"
+                    className="h-7 min-w-0 flex-1 font-mono text-[11px]"
+                  />
+                  <Button
+                    size="sm"
+                    className="h-7 shrink-0 text-xs"
+                    disabled={creatingEntry || (!compTitle.trim() && !compBody.trim())}
+                    onClick={async () => {
+                      await handleCreateEntry();
+                      setCompactComposerOpen(false);
+                    }}
+                  >
+                    {creatingEntry ? <Loader2Icon className="size-3 animate-spin" /> : <PlusIcon className="size-3" />}
+                    保存
+                  </Button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  }
+
   return (
-    <div className="flex flex-col gap-3">
+    <div className="flex min-w-0 flex-col gap-3">
       {/* Toolbar */}
       <div className="flex flex-wrap items-center gap-2 rounded-xl border bg-muted/20 px-3 py-2">
         <div className="relative w-full sm:w-64">
@@ -553,9 +969,9 @@ export function ProjectResearch({
       )}
 
       {/* Three-column workspace: Lines | Timeline + Composer | Detail + FileIndex */}
-      <div className="grid min-h-[580px] gap-3 lg:grid-cols-[240px_minmax(0,1fr)_360px]">
+      <div className="grid min-h-[580px] min-w-0 gap-3 lg:grid-cols-[240px_minmax(0,1fr)_360px]">
         {/* Left: Research Lines */}
-        <nav aria-label="研究线" className="flex min-h-0 flex-col overflow-hidden rounded-xl border bg-card">
+        <nav aria-label="研究线" className="flex min-h-0 min-w-0 flex-col overflow-hidden rounded-xl border bg-card">
           <div className="flex h-10 shrink-0 items-center justify-between border-b px-3">
             <span className="text-xs font-medium text-muted-foreground">研究线 · {lines.length}</span>
             <Button
@@ -650,17 +1066,23 @@ export function ProjectResearch({
                     >
                       <button
                         type="button"
+                        title={line.title}
                         onClick={() => {
                           setActiveLineId(line.id);
                           setSelectedEntryId("");
                         }}
                         className="flex min-w-0 flex-1 flex-col gap-0.5 rounded-lg px-2 py-1.5 text-left"
                       >
-                        <span className="flex items-center gap-1.5">
+                        <span className="flex min-w-0 items-start gap-1.5">
                           <GitBranchIcon
-                            className={cn("size-3.5 shrink-0", active ? "text-primary" : "text-muted-foreground")}
+                            className={cn("mt-0.5 size-3.5 shrink-0", active ? "text-primary" : "text-muted-foreground")}
                           />
-                          <span className={cn("min-w-0 flex-1 truncate text-xs", active && "font-semibold")}>
+                          <span
+                            className={cn(
+                              "min-w-0 flex-1 break-words line-clamp-2 text-xs leading-snug",
+                              active && "font-semibold",
+                            )}
+                          >
                             {line.title}
                           </span>
                           <span className="shrink-0 text-[11px] text-muted-foreground tabular-nums">
@@ -705,7 +1127,7 @@ export function ProjectResearch({
         </nav>
 
         {/* Center: Composer + Timeline */}
-        <div className="flex min-h-0 flex-col overflow-hidden rounded-xl border bg-card">
+        <div className="flex min-h-0 min-w-0 flex-col overflow-hidden rounded-xl border bg-card">
           {!activeLine ? (
             <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center text-sm text-muted-foreground">
               <NotebookPenIcon className="size-8 opacity-40" />
@@ -928,7 +1350,7 @@ export function ProjectResearch({
         </div>
 
         {/* Right: Detail Editor | Read-Only Local FileIndex */}
-        <aside className="flex min-h-0 flex-col overflow-hidden rounded-xl border bg-card">
+        <aside className="flex min-h-0 min-w-0 flex-col overflow-hidden rounded-xl border bg-card">
           <div className="flex h-10 shrink-0 items-center gap-1 border-b px-2">
             <button
               type="button"

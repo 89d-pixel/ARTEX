@@ -64,6 +64,7 @@ import type {
 export interface ProjectCodeReaderProps {
   project: RevlabTarget;
   siblingTargets?: RevlabTarget[];
+  compact?: boolean;
   onJumpToCallGraph: (nodeId?: string) => void;
   onCiteToResearch?: (citation: string, summary?: string) => void;
   onLaunchTask: (req: LaunchTaskRequest) => void;
@@ -489,12 +490,22 @@ function XrefList({ title, items, direction, emptyText, onOpenSymbol }: XrefList
 export function ProjectCodeReader({
   project,
   siblingTargets,
+  compact = false,
   onJumpToCallGraph,
   onCiteToResearch,
   onLaunchTask,
   onSymbolUpdated,
 }: ProjectCodeReaderProps) {
   const uid = React.useId();
+
+  // Compact mode panel visibility (secondary sidebars collapsed by default to preserve code editor width)
+  const [showLeftTree, setShowLeftTree] = React.useState(!compact);
+  const [showRightInspector, setShowRightInspector] = React.useState(!compact);
+
+  React.useEffect(() => {
+    setShowLeftTree(!compact);
+    setShowRightInspector(!compact);
+  }, [compact]);
 
   // Left tree state
   const [tree, setTree] = React.useState<RevlabCodeTree | null>(null);
@@ -1097,12 +1108,45 @@ export function ProjectCodeReader({
         </div>
       )}
 
-      {/* Three-column IDE workspace: Symbol/File Tree | Multi-tab Code Reader | Symbol Inspector & Inheritance */}
-      <div className="grid min-w-0 gap-3 lg:h-[min(78vh,840px)] lg:min-h-[620px] lg:grid-cols-[288px_minmax(0,1fr)_312px] xl:grid-cols-[310px_minmax(0,1fr)_332px]">
+      {/* Compact mode drawer toggles to open Symbol Tree or XRefs on demand without crushing editor width */}
+      {compact && (
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5 rounded-lg border bg-muted/20 px-2.5 py-1.5">
+          <Button
+            size="xs"
+            variant={showLeftTree ? "secondary" : "outline"}
+            onClick={() => setShowLeftTree((v) => !v)}
+          >
+            <LayersIcon className="size-3" />
+            {t("Symbols and files overview")} ({stats.symbol_count})
+          </Button>
+          <Button
+            size="xs"
+            variant={showRightInspector ? "secondary" : "outline"}
+            onClick={() => setShowRightInspector((v) => !v)}
+          >
+            <Code2Icon className="size-3" />
+            {t("Review panel")}
+          </Button>
+        </div>
+      )}
+
+      {/* Three-column IDE workspace (full mode) or single-column full-width reader with on-demand drawers (compact mode) */}
+      <div
+        className={cn(
+          "min-w-0 gap-3",
+          compact
+            ? "flex flex-col"
+            : "grid lg:h-[min(78vh,840px)] lg:min-h-[620px] lg:grid-cols-[288px_minmax(0,1fr)_312px] xl:grid-cols-[310px_minmax(0,1fr)_332px]",
+        )}
+      >
         {/* ======================== LEFT COLUMN: DUAL-VIEW TREE ======================== */}
+        {(!compact || showLeftTree) && (
         <aside
           aria-label={t("Symbol and file tree")}
-          className="flex max-h-[520px] min-h-[380px] min-w-0 flex-col overflow-hidden rounded-xl border bg-card lg:max-h-none"
+          className={cn(
+            "flex min-w-0 flex-col overflow-hidden rounded-xl border bg-card",
+            compact ? "max-h-[300px] min-h-[200px]" : "max-h-[520px] min-h-[380px] lg:max-h-none",
+          )}
         >
           {/* Stats strip + refresh */}
           <div className="shrink-0 border-b bg-muted/20 p-2.5">
@@ -1270,10 +1314,13 @@ export function ProjectCodeReader({
                       const layerInfo = layerBadgeInfo(sym.layer);
                       const behaviorInfo = behaviorBadgeInfo(sym.behavior);
                       return (
-                        <li key={sym.id}>
+                        <li key={sym.id} className="min-w-0">
                           <button
                             type="button"
-                            onClick={() => openSymbolTab(sym.id, sem ?? sym.original_name)}
+                            onClick={() => {
+                              openSymbolTab(sym.id, sem ?? sym.original_name);
+                              if (compact) setShowLeftTree(false);
+                            }}
                             className={cn(
                               "flex w-full min-w-0 flex-col gap-1 rounded-lg border px-2.5 py-2 text-left transition-colors",
                               isActive
@@ -1408,10 +1455,13 @@ export function ProjectCodeReader({
                               const isActive = activeTabKey === key;
                               const dir = parentDir(file.path, file.name);
                               return (
-                                <li key={key}>
+                                <li key={key} className="min-w-0">
                                   <button
                                     type="button"
-                                    onClick={() => openFileTab(file)}
+                                    onClick={() => {
+                                      openFileTab(file);
+                                      if (compact) setShowLeftTree(false);
+                                    }}
                                     title={file.path}
                                     className={cn(
                                       "flex w-full min-w-0 items-start gap-2 rounded-lg border px-2 py-1.5 text-left transition-colors",
@@ -1458,11 +1508,15 @@ export function ProjectCodeReader({
             })()}
           </div>
         </aside>
+        )}
 
         {/* ======================== MIDDLE COLUMN: IDE MULTI-TAB READER ======================== */}
         <section
           aria-label={t("Code and decompilation reader")}
-          className="flex max-h-[680px] min-h-[460px] min-w-0 flex-col overflow-hidden rounded-xl border bg-card lg:max-h-none"
+          className={cn(
+            "flex min-w-0 flex-col overflow-hidden rounded-xl border bg-card",
+            compact ? "min-h-[420px] flex-1" : "max-h-[680px] min-h-[460px] lg:max-h-none",
+          )}
         >
           {/* Tab Strip */}
           <div className="flex h-10 shrink-0 items-center border-b bg-muted/25">
@@ -1800,9 +1854,13 @@ export function ProjectCodeReader({
         </section>
 
         {/* ======================== RIGHT COLUMN: SYMBOL REVIEW, XREFS & INHERIT ======================== */}
+        {(!compact || showRightInspector) && (
         <aside
           aria-label={t("Symbol review and inheritance across versions")}
-          className="flex max-h-[640px] min-h-[380px] min-w-0 flex-col overflow-hidden rounded-xl border bg-card lg:max-h-none"
+          className={cn(
+            "flex min-w-0 flex-col overflow-hidden rounded-xl border bg-card",
+            compact ? "max-h-[340px] min-h-[220px]" : "max-h-[640px] min-h-[380px] lg:max-h-none",
+          )}
         >
           {/* Inspector Header */}
           <div className="flex h-10 shrink-0 items-center justify-between border-b bg-muted/20 px-3">
@@ -2058,6 +2116,7 @@ export function ProjectCodeReader({
             </div>
           )}
         </aside>
+        )}
       </div>
     </div>
   );

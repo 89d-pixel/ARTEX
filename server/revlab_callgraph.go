@@ -724,6 +724,18 @@ func (s *Server) revlabUpsertCallGraph(ctx context.Context, targetID string, req
 		return nil, err
 	}
 	res.Stats = revlabBuildCallGraphView(stored, allFlows, revlabGraphFilter{}).Stats
+	s.revlabEmitEvent(ctx, revlabstore.TimelineEvent{
+		TargetID: targetID,
+		Kind:     "graph_delta",
+		Title:    fmt.Sprintf("Call graph updated (+%d nodes, +%d edges)", res.NodesAdded, res.EdgesAdded),
+		Summary:  fmt.Sprintf("flows_saved=%d replaced=%v", res.FlowsSaved, res.Replaced),
+		Payload: map[string]any{
+			"nodes_added": res.NodesAdded,
+			"edges_added": res.EdgesAdded,
+			"flows_saved": res.FlowsSaved,
+			"replaced":    res.Replaced,
+		},
+	})
 	return res, nil
 }
 
@@ -1023,6 +1035,17 @@ func (s *Server) revlabAnalyzeStatic(ctx context.Context, targetID string, repla
 	out.View.TargetLabel = target.Label
 	out.View.Modules = res.Modules
 	out.View.Indicators = res.Indicators
+	s.revlabEmitEvent(ctx, revlabstore.TimelineEvent{
+		TargetID: targetID,
+		Kind:     "static_analysis",
+		Title:    fmt.Sprintf("Static skeleton analyzed (+%d nodes, +%d edges)", out.NodesAdded, out.EdgesAdded),
+		Summary:  fmt.Sprintf("replaced=%v", out.Replaced),
+		Payload: map[string]any{
+			"nodes_added": out.NodesAdded,
+			"edges_added": out.EdgesAdded,
+			"replaced":    out.Replaced,
+		},
+	})
 	return out, nil
 }
 
