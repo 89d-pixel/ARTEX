@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { resolveActivityTabNavigation } from "./layout-utils.ts";
+import { resolveActivityTabNavigation, shouldShowGapTrigger } from "./layout-utils.ts";
 import {
   createRegressionGuard,
   isRegressionResultCurrent,
@@ -553,4 +553,12 @@ test("P1-03: resolveActivityTabNavigation guarantees visible view reachability a
     openBottomDrawer: false,
     openNarrowResearchSheet: false,
   });
+});
+
+test("V05: shouldShowGapTrigger hides Gap Popover trigger at 0 gaps and shows single trigger for positive gaps", () => {
+  assert.equal(shouldShowGapTrigger(0), false);
+  assert.equal(shouldShowGapTrigger(-1), false);
+  assert.equal(shouldShowGapTrigger(Number.NaN), false);
+  assert.equal(shouldShowGapTrigger(1), true);
+  assert.equal(shouldShowGapTrigger(12), true);
 });

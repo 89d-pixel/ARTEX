@@ -85,6 +85,8 @@ export const sidebarItems: NavGroup[] = [
       { id: "assets", title: t("Assets"), url: "/function/assets", icon: Network },
       { id: "sync", title: t("Asset Sync"), url: "/function/sync", icon: FolderSync },
       { id: "workspace", title: t("Workspace"), url: "/function/workspace", icon: FolderOpen },
+      { id: "revlab", title: t("RevLab"), url: "/function/revlab", icon: Cpu },
+      { id: "studio", title: t("Research Studio"), url: "/function/studio", icon: NotebookTabs },
     ],
   },
   {
@@ -93,8 +95,6 @@ export const sidebarItems: NavGroup[] = [
     items: [
       { id: "traffic", title: t("Traffic"), url: "/function/traffic", icon: Activity },
       { id: "browser", title: t("Browser"), url: "/function/browser", icon: Globe },
-      { id: "revlab", title: t("RevLab"), url: "/function/revlab", icon: Cpu },
-      { id: "studio", title: t("Research Studio"), url: "/function/studio", icon: NotebookTabs },
       { id: "commands", title: t("Tool Execution"), url: "/function/commands", icon: Terminal },
       { id: "llm-records", title: t("LLM Recording"), url: "/function/llm-records", icon: Radio },
     ],

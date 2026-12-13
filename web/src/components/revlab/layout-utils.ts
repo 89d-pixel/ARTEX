@@ -127,3 +127,12 @@ export function resolveActivityTabNavigation<TSub extends string>(
     openNarrowResearchSheet: false,
   };
 }
+
+/**
+ * V05 Toolbar Gap Trigger rule:
+ * Render strictly 1 compact Gap Popover trigger when topic gaps > 0,
+ * and strictly 0 Gap triggers when topic gaps === 0 (or invalid).
+ */
+export function shouldShowGapTrigger(gapCount: number): boolean {
+  return Number.isFinite(gapCount) && gapCount > 0;
+}

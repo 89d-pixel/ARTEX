@@ -27,6 +27,7 @@ func TestWorkbenchRealPostgreSQLContract(t *testing.T) {
 		}
 		t.Skip("set ARTEX_TEST_PG_DSN to run real PostgreSQL workbench integration test")
 	}
+	t.Logf("pg_contract_env: ARTEX_TEST_PG_REQUIRED=%q", os.Getenv("ARTEX_TEST_PG_REQUIRED"))
 	db, err := sql.Open("pgx", dsn)
 	if err != nil {
 		t.Fatalf("open pg: %v", err)
@@ -124,9 +125,11 @@ func TestWorkbenchRealPostgreSQLContract(t *testing.T) {
 	// AND inserts a paired struct into revlab_struct_defs so GetReportWorkbenchSnapshot
 	// readers prove true cross-source REPEATABLE READ snapshot consistency.
 	const totalEpochs = 20
+	readerStarted := make(chan struct{})
 	writerWG.Add(1)
 	go func() {
 		defer writerWG.Done()
+		<-readerStarted
 		for e := 1; e <= totalEpochs; e++ {
 			tx, err := db.BeginTx(ctx, nil)
 			if err != nil {
@@ -161,7 +164,7 @@ ON CONFLICT (target_id, id) DO UPDATE SET
 				errCh <- fmt.Errorf("commit atomic epoch %d tx: %w", e, err)
 				return
 			}
-			time.Sleep(time.Millisecond)
+			time.Sleep(6 * time.Millisecond)
 		}
 	}()
 
@@ -207,9 +210,13 @@ ON CONFLICT (target_id, id) DO UPDATE SET
 
 	// Reader goroutine #2: interleaved GetReportWorkbenchSnapshot checks proving
 	// strict cross-source REPEATABLE READ consistency across Target, Structs, and Timeline.
+	observedEpochs := make(map[int]int)
+	intermediateEpochs := make(map[int]int)
+	totalSnapshotReads := 0
 	readerWG.Add(1)
 	go func() {
 		defer readerWG.Done()
+		close(readerStarted)
 		var prevBoundarySeq int64
 		for {
 			snap, err := s.GetReportWorkbenchSnapshot(ctx, tid)
@@ -274,6 +281,11 @@ ON CONFLICT (target_id, id) DO UPDATE SET
 					snap.TotalEvents, snap.BoundarySeq)
 				return
 			}
+			totalSnapshotReads++
+			observedEpochs[epoch]++
+			if epoch >= 1 && epoch < totalEpochs {
+				intermediateEpochs[epoch]++
+			}
 			select {
 			case <-writersDone:
 				return
@@ -288,6 +300,14 @@ ON CONFLICT (target_id, id) DO UPDATE SET
 	close(errCh)
 	for err := range errCh {
 		t.Fatalf("concurrent PG contract check failed: %v", err)
+	}
+	t.Logf("pg_concurrent_interleaving: total_reads=%d distinct_epochs=%d intermediate_epochs=%d epochs=%v",
+		totalSnapshotReads, len(observedEpochs), len(intermediateEpochs), observedEpochs)
+	if len(intermediateEpochs) < 3 {
+		t.Fatalf("expected >= 3 distinct intermediate epochs (1..19) observed concurrently, got %d (%v)", len(intermediateEpochs), observedEpochs)
+	}
+	if totalSnapshotReads < 10 {
+		t.Fatalf("expected >= 10 concurrent snapshot reads, got %d", totalSnapshotReads)
 	}
 
 	// 3. Verify all-time TimelineStats (600 events, not truncated at 500!) and final GetReportWorkbenchSnapshot.

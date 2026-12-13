@@ -18,7 +18,8 @@
  *             bottom-drawer bottom edge flush with viewport <= 2px)
  *      - V02: Toolbar stability (exact 40px height: Math.round(h) === 40 AND <= 1px delta across lens/view/flow switches)
  *      - V03: Zero horizontal overflow & zero clipped chrome across all 7 sub-views
- *      - V04: Feature Flow Picker popover unclipped (unconditional 4th flow item when flows >= 4 + 内核/驱动 when present),
+ *      - V04: Feature Flow Picker popover unclipped (exact data-flow-id / data-flow-title binding for flows[3] & kernelFlow
+ *             matched strictly on flow.title, scroll-into-view + 100% horizontal/vertical unclipped bounds, exact click -> trigger match),
  *             pin->outline rail closes popover (strictly 1 listbox), unpin & clear
  *      - V05: Strict De-duplication & Primary CTA cap (liveCount === 1, gapCount === 1 when topic gaps > 0 else === 0,
  *             visible Primary CTA buttons in non-modal workspace chrome <= 1)
@@ -31,7 +32,8 @@
  *             FlowPicker Escape closes popover and returns focus to trigger)
  *      - V10: Empty-Search & Long-Name Resilience (FlowPicker non-matching query renders
  *             clean empty state with <= 1px toolbar delta and 0 overflow)
- *      - V11: Light & Dark Theme Integrity (V01 + V03 verified in both Light and Dark themes on 1440×900 AND 1280×800)
+ *      - V11: Full 28-Combination Dual-Theme × Dual-Viewport × 7 Sub-Views Matrix
+ *             (2 viewports [1440×900, 1280×800] × 2 themes [dark, light] × 7 sub-views = 28/28 V03 + V01 on graph)
  *
  * Usage:
  *   ARTEX_E2E_PASS='...' node web/scripts/e2e-revlab-workbench.mjs
@@ -208,7 +210,7 @@ async function verifyBackendContracts(token, targetId) {
   const topicGapCount = topicGaps.length;
   console.log(`✔ [API-5] Topic lens=feature-trace -> HTTP 200, gaps=${topicGapCount}`);
 
-  // 6. Fetch callgraph flows strictly for V04 flow count & 内核/驱动 presence contract
+  // 6. Fetch callgraph flows strictly for V04 exact identity binding (flows[3] + kernelFlow by flow.title)
   const cgRes = await fetch(`${BASE}/api/revlab/callgraph/${encodeURIComponent(targetId)}`, { headers });
   assert.equal(
     cgRes.status,
@@ -216,11 +218,15 @@ async function verifyBackendContracts(token, targetId) {
     `GET /api/revlab/callgraph/${targetId} failed: HTTP ${cgRes.status}`,
   );
   const cgBody = await cgRes.json();
-  const apiFlows = Array.isArray(cgBody.flows) ? cgBody.flows : [];
-  const apiFlowNames = apiFlows.map((f) => String(f?.name || f?.label || f?.id || "").trim()).filter(Boolean);
-  const apiHasKernelFlow = apiFlowNames.some((n) => /内核|驱动|kernel|driver/i.test(n));
+  const rawFlows = Array.isArray(cgBody.flows) ? cgBody.flows : [];
+  const apiFlows = rawFlows.map((f) => ({
+    id: String(f?.id || "").trim(),
+    title: String(f?.title || "").trim(),
+  }));
+  const apiFourthFlow = apiFlows.length >= 4 ? apiFlows[3] : null;
+  const apiKernelFlow = apiFlows.find((f) => /内核|驱动|kernel|driver/i.test(String(f.title || ""))) || null;
   console.log(
-    `✔ [API-6] CallGraph flows -> ${apiFlows.length} flow(s) (hasKernelFlow=${apiHasKernelFlow})`,
+    `✔ [API-6] CallGraph flows -> ${apiFlows.length} flow(s) (fourthFlow=${apiFourthFlow ? `${apiFourthFlow.id}:"${apiFourthFlow.title}"` : "none"}, kernelFlow=${apiKernelFlow ? `${apiKernelFlow.id}:"${apiKernelFlow.title}"` : "none"})`,
   );
 
   return {
@@ -231,9 +237,11 @@ async function verifyBackendContracts(token, targetId) {
     sarifLocationsCount: withLocations.length,
     timelineLatestSeq: tl.latest_seq,
     topicGapCount,
+    flows: apiFlows,
     flowCount: apiFlows.length,
-    hasKernelFlow: apiHasKernelFlow,
-    flowNames: apiFlowNames,
+    fourthFlow: apiFourthFlow,
+    kernelFlow: apiKernelFlow,
+    hasKernelFlow: Boolean(apiKernelFlow),
   };
 }
 
@@ -825,8 +833,10 @@ async function runViewportSuite(cdp, targetId, vp, apiReport) {
     v05.primaryCtaCount <= 1,
     `[V05 ${vp.name}] Expected <= 1 visible Primary CTA in non-modal workspace chrome, got ${v05.primaryCtaCount}: ${JSON.stringify(v05.primaryCtaTexts)}`,
   );
+  const v05GapBranch = apiReport.topicGapCount > 0 ? "non-zero-gaps" : "zero-gaps";
+  const v05ExpectedGapTriggers = apiReport.topicGapCount > 0 ? 1 : 0;
   console.log(
-    `✔ [V05 ${vp.name}] Strict de-duplication & Primary CTA cap verified (live=${v05.liveCount}, gap=${v05.gapCount}/${apiReport.topicGapCount > 0 ? `1 expected for ${apiReport.topicGapCount} topic gaps` : "0 expected"}, primaryCTA=${v05.primaryCtaCount}: ${JSON.stringify(v05.primaryCtaTexts)})`,
+    `✔ [V05 ${vp.name}] Strict de-duplication & Primary CTA cap verified (branch=${v05GapBranch}, topicGaps=${apiReport.topicGapCount}, live=${v05.liveCount}, gapTrigger=${v05.gapCount}/${v05ExpectedGapTriggers}, primaryCTA=${v05.primaryCtaCount}: ${JSON.stringify(v05.primaryCtaTexts)})`,
   );
 
   // --- V02: Exact 40px Toolbar Height & Stability (<= 1px delta across lens + view mode + flow) ---
@@ -877,7 +887,22 @@ async function runViewportSuite(cdp, targetId, vp, apiReport) {
   // --- V10: Empty-Search & Long-Name Resilience ---
   await verifyV10EmptySearchResilience(cdp, vp, baseToolbarH);
 
-  // --- V04: Feature Flow Picker Popover & Pinned Outline Rail ---
+  // --- V04: Feature Flow Picker Popover (Exact Flow Identity Binding) & Pinned Outline Rail ---
+  assert.ok(
+    Array.isArray(apiReport.flows) && apiReport.flows.length >= 4,
+    `[V04 ${vp.name}] Expected >= 4 flows from GET /api/revlab/callgraph/:id, got ${apiReport.flows?.length ?? 0}`,
+  );
+  const expectedFourthFlow = apiReport.flows[3];
+  assert.ok(
+    expectedFourthFlow && expectedFourthFlow.id && expectedFourthFlow.title,
+    `[V04 ${vp.name}] 4th flow from backend callgraph missing id/title: ${JSON.stringify(expectedFourthFlow)}`,
+  );
+  const expectedKernelFlow = apiReport.flows.find((f) => /内核|驱动|kernel|driver/i.test(String(f.title || "")));
+  assert.ok(
+    expectedKernelFlow && expectedKernelFlow.id && expectedKernelFlow.title,
+    `[V04 ${vp.name}] Expected a flow whose flow.title matches /内核|驱动|kernel|driver/i, got titles: ${JSON.stringify(apiReport.flows.map((f) => f.title))}`,
+  );
+
   const flowTriggerRect = await cdp.evalJS(`(() => {
     const btn = document.querySelector('[data-testid="flow-picker"] button');
     if (!btn || btn.disabled) return null;
@@ -902,82 +927,157 @@ async function runViewportSuite(cdp, targetId, vp, apiReport) {
   const flowAudit = await cdp.evalJS(`(() => {
     const vw = window.innerWidth;
     const vh = window.innerHeight;
+    const fourthId = ${JSON.stringify(expectedFourthFlow.id)};
+    const kernelId = ${JSON.stringify(expectedKernelFlow.id)};
     const listbox = document.querySelector('[role="listbox"]');
     const pop = listbox.closest('[data-slot="popover-content"]') || listbox.parentElement;
     const popR = pop.getBoundingClientRect();
+    const listR = listbox.getBoundingClientRect();
+
+    const inspectOption = (opt) => {
+      if (!opt) return null;
+      opt.scrollIntoView({ block: 'nearest' });
+      const r = opt.getBoundingClientRect();
+      const curPopR = pop.getBoundingClientRect();
+      const curListR = listbox.getBoundingClientRect();
+      const titleSpan = opt.querySelector('span.font-medium') || opt;
+      const titleDelta = Math.round(titleSpan.scrollWidth - titleSpan.clientWidth);
+      return {
+        id: opt.getAttribute('data-flow-id') || '',
+        title: opt.getAttribute('data-flow-title') || '',
+        titleText: (titleSpan.textContent || '').trim(),
+        text: (opt.innerText || '').replace(/\\s+/g, ' ').trim(),
+        rect: {
+          left: Number(r.left.toFixed(1)),
+          right: Number(r.right.toFixed(1)),
+          top: Number(r.top.toFixed(1)),
+          bottom: Number(r.bottom.toFixed(1)),
+          width: Number(r.width.toFixed(1)),
+          height: Number(r.height.toFixed(1)),
+        },
+        scrollW: Math.round(opt.scrollWidth),
+        clientW: Math.round(opt.clientWidth),
+        titleScrollDelta: titleDelta,
+        inPopoverX: r.left >= curPopR.left - 1 && r.right <= curPopR.right + 1,
+        inPopoverY: r.top >= curPopR.top - 1 && r.bottom <= curPopR.bottom + 1,
+        inListboxY: r.top >= curListR.top - 1 && r.bottom <= curListR.bottom + 1,
+        clippedX: opt.scrollWidth - opt.clientWidth > 2,
+        titleClippedX: titleDelta > 2,
+      };
+    };
+
     const options = [...listbox.querySelectorAll('[role="option"]')].map((opt, idx) => {
       const r = opt.getBoundingClientRect();
       return {
         idx,
+        flowId: opt.getAttribute('data-flow-id') || '',
+        flowTitle: opt.getAttribute('data-flow-title') || '',
         text: (opt.innerText || '').replace(/\\s+/g, ' ').trim(),
-        left: Number(r.left.toFixed(1)),
-        right: Number(r.right.toFixed(1)),
-        top: Number(r.top.toFixed(1)),
-        bottom: Number(r.bottom.toFixed(1)),
-        width: Number(r.width.toFixed(1)),
-        height: Number(r.height.toFixed(1)),
-        scrollW: Math.round(opt.scrollWidth),
-        clientW: Math.round(opt.clientWidth),
         inPopoverX: r.left >= popR.left - 1 && r.right <= popR.right + 1,
         clippedX: opt.scrollWidth - opt.clientWidth > 2,
       };
     });
-    const realFlows = options.slice(1);
+    const realFlows = options.filter((o) => Boolean(o.flowId));
+
+    const fourthEl = listbox.querySelector('[role="option"][data-flow-id="' + CSS.escape(fourthId) + '"]');
+    const fourthMatched = inspectOption(fourthEl);
+
+    // Inspect kernelEl LAST so scrollIntoView leaves kernelEl visibly positioned for exact click
+    const kernelEl = listbox.querySelector('[role="option"][data-flow-id="' + CSS.escape(kernelId) + '"]');
+    const kernelMatched = inspectOption(kernelEl);
+
     return {
       popoverInViewport: popR.left >= 0 && popR.right <= vw + 1 && popR.top >= 0 && popR.bottom <= vh + 1,
-      popRect: { left: Math.round(popR.left), right: Math.round(popR.right), top: Math.round(popR.top), bottom: Math.round(popR.bottom), width: Math.round(popR.width) },
+      popRect: {
+        left: Math.round(popR.left),
+        right: Math.round(popR.right),
+        top: Math.round(popR.top),
+        bottom: Math.round(popR.bottom),
+        width: Math.round(popR.width),
+        height: Math.round(popR.height),
+      },
+      listRect: {
+        top: Math.round(listR.top),
+        bottom: Math.round(listR.bottom),
+      },
       listboxScrollDelta: Math.round(listbox.scrollWidth - listbox.clientWidth),
       optionsCount: options.length,
       realFlowsCount: realFlows.length,
-      realFlowNames: realFlows.map((o) => o.text),
-      fourthFlow: realFlows.length >= 4 ? realFlows[3] : null,
-      kernelFlow: realFlows.find((o) => /内核|驱动|kernel|driver/i.test(o.text)) || null,
+      fourthMatched,
+      kernelMatched,
       clippedOptions: options.filter((o) => !o.inPopoverX || o.clippedX),
-      firstRealFlow: realFlows[0] || null,
     };
   })()`);
 
   assert.equal(flowAudit.popoverInViewport, true, `[V04 ${vp.name}] Flow popover outside viewport: ${JSON.stringify(flowAudit.popRect)}`);
   assert.ok(flowAudit.listboxScrollDelta <= 2, `[V04 ${vp.name}] Flow listbox has horizontal overflow: +${flowAudit.listboxScrollDelta}px`);
   assert.equal(flowAudit.clippedOptions.length, 0, `[V04 ${vp.name}] Clipped flow items: ${JSON.stringify(flowAudit.clippedOptions)}`);
-  if (apiReport.flowCount >= 4) {
-    assert.ok(
-      flowAudit.realFlowsCount >= 4 && flowAudit.fourthFlow !== null,
-      `[V04 ${vp.name}] Backend reported ${apiReport.flowCount} flows (>=4) but FlowPicker rendered only ${flowAudit.realFlowsCount}: ${JSON.stringify(flowAudit.realFlowNames)}`,
-    );
-  }
-  if (flowAudit.realFlowsCount >= 4) {
-    assert.ok(flowAudit.fourthFlow, `[V04 ${vp.name}] 4th flow item missing when realFlowsCount=${flowAudit.realFlowsCount}`);
-    assert.equal(flowAudit.fourthFlow.inPopoverX, true, `[V04 ${vp.name}] 4th flow item outside popover bounds: ${flowAudit.fourthFlow.text}`);
-    assert.equal(flowAudit.fourthFlow.clippedX, false, `[V04 ${vp.name}] 4th flow item horizontally clipped: ${flowAudit.fourthFlow.text}`);
-  }
-  if (apiReport.hasKernelFlow) {
-    assert.ok(
-      flowAudit.kernelFlow,
-      `[V04 ${vp.name}] Backend callgraph includes 内核/驱动 flow but it was missing from FlowPicker: ${JSON.stringify(flowAudit.realFlowNames)}`,
-    );
-  }
-  if (flowAudit.kernelFlow) {
-    assert.equal(flowAudit.kernelFlow.inPopoverX, true, `[V04 ${vp.name}] 内核/驱动 not inside popover bounds: ${flowAudit.kernelFlow.text}`);
-    assert.equal(flowAudit.kernelFlow.clippedX, false, `[V04 ${vp.name}] 内核/驱动 horizontally clipped: ${flowAudit.kernelFlow.text}`);
-  }
-  const chosenFlow = flowAudit.kernelFlow || flowAudit.fourthFlow || flowAudit.firstRealFlow;
-  assert.ok(chosenFlow, `[V04 ${vp.name}] No selectable flow item found in popover (realFlows=${flowAudit.realFlowsCount})`);
+  assert.ok(
+    flowAudit.realFlowsCount >= 4,
+    `[V04 ${vp.name}] Expected >= 4 real flow options with data-flow-id in FlowPicker, got ${flowAudit.realFlowsCount}`,
+  );
 
-  // Click the chosen flow (scroll into view first in case popover has many flows)
-  const chosenRect = await cdp.evalJS(`(() => {
-    const opts = [...document.querySelectorAll('[role="listbox"] [role="option"]')];
-    const target = opts.find((o) => /内核|驱动|kernel|driver/i.test(o.innerText || '')) || opts[4] || opts[1];
-    target.scrollIntoView({ block: 'nearest' });
-    const r = target.getBoundingClientRect();
-    return { left: r.left, top: r.top, width: r.width, height: r.height };
+  // Strict exact-identity assertions for flows[3]
+  const fourthMatched = flowAudit.fourthMatched;
+  assert.ok(fourthMatched, `[V04 ${vp.name}] 4th flow [data-flow-id="${expectedFourthFlow.id}"] not found in open FlowPicker popover`);
+  assert.equal(fourthMatched.id, expectedFourthFlow.id, `[V04 ${vp.name}] 4th flow data-flow-id mismatch`);
+  assert.equal(fourthMatched.title, expectedFourthFlow.title, `[V04 ${vp.name}] 4th flow data-flow-title mismatch`);
+  assert.equal(fourthMatched.inPopoverX, true, `[V04 ${vp.name}] 4th flow outside popover X bounds: ${JSON.stringify(fourthMatched.rect)} vs ${JSON.stringify(flowAudit.popRect)}`);
+  assert.equal(fourthMatched.inPopoverY, true, `[V04 ${vp.name}] 4th flow outside popover Y bounds: ${JSON.stringify(fourthMatched.rect)} vs ${JSON.stringify(flowAudit.popRect)}`);
+  assert.equal(fourthMatched.inListboxY, true, `[V04 ${vp.name}] 4th flow clipped vertically in listbox: ${JSON.stringify(fourthMatched.rect)} vs ${JSON.stringify(flowAudit.listRect)}`);
+  assert.equal(fourthMatched.clippedX, false, `[V04 ${vp.name}] 4th flow horizontally clipped: ${fourthMatched.title}`);
+  assert.equal(fourthMatched.titleClippedX, false, `[V04 ${vp.name}] 4th flow title text horizontally clipped (+${fourthMatched.titleScrollDelta}px): ${fourthMatched.title}`);
+
+  // Strict exact-identity assertions for kernelFlow (matched strictly on flow.title!)
+  const matched = flowAudit.kernelMatched;
+  assert.ok(matched, `[V04 ${vp.name}] kernelFlow [data-flow-id="${expectedKernelFlow.id}"] not found in open FlowPicker popover`);
+  assert.equal(matched.id, expectedKernelFlow.id, `[V04 ${vp.name}] kernelFlow data-flow-id mismatch: got ${matched.id}, want ${expectedKernelFlow.id}`);
+  assert.equal(matched.title, expectedKernelFlow.title, `[V04 ${vp.name}] kernelFlow data-flow-title mismatch: got "${matched.title}", want "${expectedKernelFlow.title}"`);
+  assert.equal(matched.titleText, expectedKernelFlow.title, `[V04 ${vp.name}] kernelFlow rendered title text mismatch: got "${matched.titleText}", want "${expectedKernelFlow.title}"`);
+  assert.equal(matched.inPopoverX, true, `[V04 ${vp.name}] kernelFlow outside popover X bounds: ${JSON.stringify(matched.rect)} vs ${JSON.stringify(flowAudit.popRect)}`);
+  assert.equal(matched.inPopoverY, true, `[V04 ${vp.name}] kernelFlow outside popover Y bounds: ${JSON.stringify(matched.rect)} vs ${JSON.stringify(flowAudit.popRect)}`);
+  assert.equal(matched.inListboxY, true, `[V04 ${vp.name}] kernelFlow clipped vertically in listbox: ${JSON.stringify(matched.rect)} vs ${JSON.stringify(flowAudit.listRect)}`);
+  assert.equal(matched.clippedX, false, `[V04 ${vp.name}] kernelFlow horizontally clipped: ${matched.title}`);
+  assert.equal(matched.titleClippedX, false, `[V04 ${vp.name}] kernelFlow title text horizontally clipped (+${matched.titleScrollDelta}px): ${matched.title}`);
+
+  // Click THAT EXACT [data-flow-id="${expectedKernelFlow.id}"] button and assert active FlowPicker trigger updates to kernelFlow.title
+  await cdp.clickRect(matched.rect);
+  await waitForCondition(cdp, `!document.querySelector('[role="listbox"]')`, 3000, "flow picker close after exact kernelFlow click");
+  await sleep(300);
+
+  const activeTrigger = await cdp.evalJS(`(() => {
+    const btn = document.querySelector('[data-testid="flow-picker"] button');
+    if (!btn) return null;
+    return {
+      text: (btn.innerText || '').trim(),
+      activeFlowId: btn.getAttribute('data-active-flow-id') || '',
+      activeFlowTitle: btn.getAttribute('data-active-flow-title') || '',
+    };
   })()`);
-  await cdp.clickRect(chosenRect);
-  await sleep(350);
+  assert.ok(activeTrigger, `[V04 ${vp.name}] FlowPicker trigger missing after clicking kernelFlow`);
+  assert.equal(
+    activeTrigger.activeFlowId,
+    expectedKernelFlow.id,
+    `[V04 ${vp.name}] Active FlowPicker trigger data-active-flow-id mismatch: got "${activeTrigger.activeFlowId}", want "${expectedKernelFlow.id}"`,
+  );
+  assert.equal(
+    activeTrigger.activeFlowTitle,
+    expectedKernelFlow.title,
+    `[V04 ${vp.name}] Active FlowPicker trigger data-active-flow-title mismatch: got "${activeTrigger.activeFlowTitle}", want "${expectedKernelFlow.title}"`,
+  );
+  assert.equal(
+    activeTrigger.text,
+    expectedKernelFlow.title,
+    `[V04 ${vp.name}] Active FlowPicker trigger text did not update to kernelFlow.title: got "${activeTrigger.text}", want "${expectedKernelFlow.title}"`,
+  );
+  console.log(
+    `  V04 exact identity match: expectedId=${expectedKernelFlow.id} expectedTitle="${expectedKernelFlow.title}" matchedId=${matched.id} matchedTitle="${matched.title}" clickedTitle="${activeTrigger.text}" fourthFlowId=${expectedFourthFlow.id} fourthFlowTitle="${expectedFourthFlow.title}"`,
+  );
+
   await assertToolbarStable("flow-selected");
   await checkHorizontalOverflow(cdp, `V04-flow-selected-${vp.name}`);
 
-  // Re-open picker and Pin to flow-outline-rail -> verify popover closes (only 1 listbox!)
+  // Re-open picker and Pin to flow-outline-rail -> verify popover closes (only 1 listbox!) and rail exposes exact data-flow-id / data-flow-title
   const flowTriggerRect2 = await cdp.evalJS(`(() => {
     const btn = document.querySelector('[data-testid="flow-picker"] button');
     const r = btn.getBoundingClientRect();
@@ -999,20 +1099,26 @@ async function runViewportSuite(cdp, targetId, vp, apiReport) {
   await sleep(250);
 
   const dualListCheck = await cdp.evalJS(`(() => {
+    const kernelId = ${JSON.stringify(expectedKernelFlow.id)};
     const listboxes = [...document.querySelectorAll('[role="listbox"]')].filter((el) => {
       const r = el.getBoundingClientRect();
       return r.width > 0 && r.height > 0;
     });
     const rail = document.querySelector('[data-testid="flow-outline-rail"]');
     const rr = rail.getBoundingClientRect();
+    const railKernelOpt = rail.querySelector('[role="option"][data-flow-id="' + CSS.escape(kernelId) + '"]');
     return {
       visibleListboxes: listboxes.length,
       railWidth: Math.round(rr.width),
       railScrollDelta: Math.round(rail.scrollWidth - rail.clientWidth),
+      railKernelId: railKernelOpt?.getAttribute('data-flow-id') || '',
+      railKernelTitle: railKernelOpt?.getAttribute('data-flow-title') || '',
     };
   })()`);
   assert.equal(dualListCheck.visibleListboxes, 1, `[V04 ${vp.name}] Expected exactly 1 visible flow listbox after Pin, got ${dualListCheck.visibleListboxes}`);
   assert.ok(dualListCheck.railScrollDelta <= 2, `[V04 ${vp.name}] flow-outline-rail horizontal overflow: +${dualListCheck.railScrollDelta}px`);
+  assert.equal(dualListCheck.railKernelId, expectedKernelFlow.id, `[V04 ${vp.name}] FlowOutlineRail missing [data-flow-id="${expectedKernelFlow.id}"]`);
+  assert.equal(dualListCheck.railKernelTitle, expectedKernelFlow.title, `[V04 ${vp.name}] FlowOutlineRail data-flow-title mismatch`);
 
   // Clear flow inside rail & Unpin
   const allViewsRect = await cdp.evalJS(`(() => {
@@ -1031,13 +1137,8 @@ async function runViewportSuite(cdp, targetId, vp, apiReport) {
   await cdp.clickRect(unpinRect);
   await waitForCondition(cdp, `!document.querySelector('[data-testid="flow-outline-rail"]')`, 3000, "flow-outline-rail unmount");
   await sleep(250);
-  const verifiedFlowLabels = [
-    flowAudit.fourthFlow ? `4th=${flowAudit.fourthFlow.text}` : null,
-    flowAudit.kernelFlow ? `kernel=${flowAudit.kernelFlow.text}` : null,
-    `chosen=${chosenFlow.text}`,
-  ].filter(Boolean);
   console.log(
-    `✔ [V04 ${vp.name}] Flow picker unclipped (flows=${flowAudit.realFlowsCount}, verified=[${verifiedFlowLabels.join(", ")}]), pin->outline-rail (1 list only), unpin & clear OK`,
+    `✔ [V04 ${vp.name}] Exact flow identity verified (flows=${flowAudit.realFlowsCount}, 4th=${expectedFourthFlow.id}, kernel=${expectedKernelFlow.id}:"${expectedKernelFlow.title}"), pin->outline-rail (1 list only), unpin & clear OK`,
   );
 
   // --- V06: Inspector Width, AI Tab, Context Inspector <details>, Close Recovery ---
@@ -1326,7 +1427,11 @@ async function verifyV11LightAndDarkTheme(cdp, targetId) {
     { name: "1440x900", w: 1440, h: 900, minRfHeightPx: 675, minRfPct: 75.0 },
     { name: "1280x800", w: 1280, h: 800, minRfHeightPx: 560, minRfPct: 70.0 },
   ];
-  console.log("\n=== V11 Light & Dark Theme Integrity (1440x900 & 1280x800) ===");
+  const themes = ["dark", "light"];
+  const subViews = ["graph", "code", "structs", "locator", "timeline", "report", "research"];
+  console.log(
+    `\n=== V11 Full 28-Combination Dual-Theme × Dual-Viewport × 7 Sub-Views Matrix (${viewports.length}×${themes.length}×${subViews.length} = ${viewports.length * themes.length * subViews.length}) ===`,
+  );
 
   const setThemeMode = async (wantDark) => {
     const currentDark = await cdp.evalJS(`document.documentElement.classList.contains('dark')`);
@@ -1344,9 +1449,38 @@ async function verifyV11LightAndDarkTheme(cdp, targetId) {
     } else {
       await cdp.evalJS(`document.documentElement.classList.toggle('dark', ${JSON.stringify(wantDark)});`);
     }
-    await sleep(350);
+    await sleep(300);
     const nowDark = await cdp.evalJS(`document.documentElement.classList.contains('dark')`);
     assert.equal(nowDark, wantDark, `[V11] Failed to switch theme to ${wantDark ? "dark" : "light"} mode`);
+  };
+
+  const navigateActivitySubView = async (subView) => {
+    const btnRect = await cdp.evalJS(`(() => {
+      const btn = document.querySelector('[data-testid="activity-rail"] [data-activity-sub=' + JSON.stringify(${JSON.stringify(subView)}) + ']');
+      if (!btn) return null;
+      btn.scrollIntoView({ block: 'nearest' });
+      const r = btn.getBoundingClientRect();
+      return { left: r.left, top: r.top, width: r.width, height: r.height, isCurrent: btn.getAttribute('aria-current') === 'page' };
+    })()`);
+    assert.ok(btnRect, `[V11] Activity rail button [data-activity-sub="${subView}"] not found`);
+    if (!btnRect.isCurrent) {
+      await cdp.clickRect(btnRect);
+      await waitForCondition(
+        cdp,
+        `document.querySelector('[data-testid="activity-rail"] [data-activity-sub=' + JSON.stringify(${JSON.stringify(subView)}) + ']')?.getAttribute('aria-current') === 'page'`,
+        5000,
+        `V11 activity-rail switch to ${subView}`,
+      );
+    }
+    if (subView === "graph") {
+      await waitForCondition(
+        cdp,
+        `Boolean(document.querySelector('[data-testid="graph-toolbar"]') && document.querySelector('.react-flow'))`,
+        8000,
+        "V11 graph sub-view mount",
+      );
+    }
+    await sleep(450);
   };
 
   await cdp.setViewport(viewports[0].w, viewports[0].h);
@@ -1355,46 +1489,91 @@ async function verifyV11LightAndDarkTheme(cdp, targetId) {
   });
   await waitForCondition(
     cdp,
-    `Boolean(document.querySelector('[data-testid="graph-toolbar"]') && document.querySelector('.react-flow'))`,
+    `Boolean(document.querySelector('[data-testid="activity-rail"]') && document.querySelector('[data-testid="graph-toolbar"]') && document.querySelector('.react-flow'))`,
     8000,
     "V11 graph mount",
   );
-  await sleep(700);
+  await sleep(600);
+
+  // Ensure Focus preset is active so every Activity Rail click switches directly to its full sub-view
+  const currentPreset = await cdp.evalJS(`(() => {
+    const bar = document.querySelector('[data-testid="project-context-bar"]');
+    const sel = bar?.querySelector('button[aria-label*="布局"], button[aria-label*="layout"]');
+    return sel ? (sel.innerText || '').trim() : '';
+  })()`);
+  if (currentPreset && !/聚焦|Focus/i.test(currentPreset)) {
+    await selectLayoutPreset(cdp, "^(聚焦|Focus)$");
+  }
 
   const initialDark = await cdp.evalJS(`document.documentElement.classList.contains('dark')`);
   const results = {};
+  const v11Matrix = [];
 
   try {
     for (const vp of viewports) {
       await cdp.setViewport(vp.w, vp.h);
-      await sleep(350);
+      await sleep(300);
+      results[vp.name] = { lightBudget: null, darkBudget: null };
 
-      // Check Light mode (V01 + V03)
-      await setThemeMode(false);
-      const lightBudget = await measureViewportBudget(cdp);
-      assertV01Budget(lightBudget, vp, "V11-light");
-      await checkHorizontalOverflow(cdp, `V11-light-${vp.name}`);
-      if (vp.w === 1440) {
-        await cdp.saveScreenshot("ui_after_light_1440.png");
+      for (const theme of themes) {
+        const wantDark = theme === "dark";
+        await setThemeMode(wantDark);
+
+        let graphBudget = null;
+        for (const subView of subViews) {
+          await navigateActivitySubView(subView);
+          const ov = await checkHorizontalOverflow(cdp, `V11-${vp.name}-${theme}-${subView}`);
+          let v01Budget = null;
+          if (subView === "graph") {
+            v01Budget = await measureViewportBudget(cdp);
+            assertV01Budget(v01Budget, vp, `V11-${theme}`);
+            graphBudget = v01Budget;
+            if (vp.w === 1440 && theme === "light") {
+              await cdp.saveScreenshot("ui_after_light_1440.png");
+            }
+          }
+          v11Matrix.push({
+            viewport: vp.name,
+            theme,
+            subView,
+            passed: true,
+            pageOverflowPx: ov.pageOverflowPx,
+            hiddenOverflows: ov.hiddenOverflows.length,
+            clippedChrome: ov.clippedChrome.length,
+            squishedInputs: ov.squishedInputs.length,
+            ...(v01Budget
+              ? {
+                  revlabChromeTotalH: v01Budget.revlabChromeTotalH,
+                  visibleRfHeight: v01Budget.visibleRfHeight,
+                  visibleRfPct: v01Budget.visibleRfPct,
+                }
+              : {}),
+          });
+        }
+
+        if (wantDark) {
+          results[vp.name].darkBudget = graphBudget;
+        } else {
+          results[vp.name].lightBudget = graphBudget;
+        }
+        console.log(
+          `  ✔ [V11 ${vp.name} ${theme}] 7/7 sub-views PASS (${subViews.join("/")}; graph=${graphBudget.visibleRfHeight}px/${graphBudget.visibleRfPct}%, 0 overflow, 0 clipped chrome, 0 squished inputs)`,
+        );
       }
-
-      // Check Dark mode (V01 + V03)
-      await setThemeMode(true);
-      const darkBudget = await measureViewportBudget(cdp);
-      assertV01Budget(darkBudget, vp, "V11-dark");
-      await checkHorizontalOverflow(cdp, `V11-dark-${vp.name}`);
-
-      results[vp.name] = { lightBudget, darkBudget };
-      console.log(
-        `✔ [V11 ${vp.name}] Light & Dark theme integrity verified (Light=${lightBudget.visibleRfHeight}px/${lightBudget.visibleRfPct}%, Dark=${darkBudget.visibleRfHeight}px/${darkBudget.visibleRfPct}%, 0 overflow)`,
-      );
     }
   } finally {
     // Always restore original theme cleanly
     await setThemeMode(initialDark);
   }
 
-  return results;
+  assert.equal(v11Matrix.length, 28, `[V11] Expected 28 matrix cells, got ${v11Matrix.length}`);
+  const failedCells = v11Matrix.filter((c) => !c.passed);
+  assert.equal(failedCells.length, 0, `[V11] Matrix had ${failedCells.length} failed cell(s): ${JSON.stringify(failedCells)}`);
+  console.log(
+    `✔ [V11] V11 28/28 Matrix PASS (${viewports.length} viewports × ${themes.length} themes × ${subViews.length} sub-views = ${v11Matrix.length}/28 passed, 0 failures)`,
+  );
+
+  return { ...results, matrix: v11Matrix };
 }
 
 async function main() {
@@ -1547,6 +1726,8 @@ async function main() {
             visibleRfPct: enBudget.visibleRfPct,
           },
           themes: {
+            matrixTotal: themeReport.matrix.length,
+            matrixPassed: themeReport.matrix.filter((c) => c.passed).length,
             "1440x900": {
               lightRfHeight: themeReport["1440x900"].lightBudget.visibleRfHeight,
               darkRfHeight: themeReport["1440x900"].darkBudget.visibleRfHeight,

@@ -113,6 +113,7 @@ import {
 import { targetLabel } from "./device-meta";
 import { FlowOutlineRail, FlowPicker } from "./flow-picker";
 import { LaunchTaskDialog, type LaunchTaskRequest, requestLaunchTask } from "./launch-task-dialog";
+import { shouldShowGapTrigger } from "./layout-utils";
 import { NodeAIWorkbench } from "./node-ai-workbench";
 import type {
   CallGraphBehavior,
@@ -4426,7 +4427,7 @@ export function CallGraph({
           </Popover>
 
           {/* 7. Single Compact Gap Popover (lists ALL gaps) */}
-          {gaps.length > 0 && (
+          {shouldShowGapTrigger(gaps.length) && (
             <Popover>
               <PopoverTrigger asChild>
                 <Button

@@ -168,6 +168,8 @@ export function FlowPicker({
             disabled={!hasFlows}
             aria-label={t("Feature flows")}
             aria-expanded={!pinnedOutline && open}
+            data-active-flow-id={activeFlow?.id ?? ""}
+            data-active-flow-title={activeFlow?.title ?? ""}
             title={activeFlow ? activeFlow.summary || activeFlow.title : t("Feature flows")}
             className={cn(
               "inline-flex h-7 max-w-[220px] items-center gap-1.5 rounded-md border bg-background px-2 text-xs transition-colors hover:bg-accent hover:text-accent-foreground disabled:cursor-not-allowed disabled:opacity-50",
@@ -264,6 +266,8 @@ export function FlowPicker({
                     role="option"
                     aria-selected={active}
                     data-flow-option-idx={optionIdx}
+                    data-flow-id={flow.id}
+                    data-flow-title={flow.title}
                     onClick={() => {
                       onSelectFlow(active ? null : flow.id);
                       closeAndReturnFocus();
@@ -485,6 +489,8 @@ export function FlowOutlineRail({
                 type="button"
                 role="option"
                 aria-selected={active}
+                data-flow-id={flow.id}
+                data-flow-title={flow.title}
                 onClick={() => onSelectFlow(active ? null : flow.id)}
                 className={cn(
                   "flex w-full items-start gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors hover:bg-accent",
