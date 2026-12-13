@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/revlab/callgraph"
 	revlabstore "github.com/Autumn-27/artex/revlab/store"
 )
 
@@ -421,11 +423,18 @@ func (s *Server) revlabCreateResearchEntry(w http.ResponseWriter, r *http.Reques
 	}
 
 	var req struct {
-		Kind   string `json:"kind"`
-		Title  string `json:"title"`
-		Body   string `json:"body"`
-		Source string `json:"source"`
-		TaskID int64  `json:"task_id"`
+		Kind               string         `json:"kind"`
+		Title              string         `json:"title"`
+		Body               string         `json:"body"`
+		Source             string         `json:"source"`
+		TaskID             int64          `json:"task_id"`
+		LedgerStatus       string         `json:"ledger_status"`
+		SupportingRefs     []string       `json:"supporting_refs"`
+		ContradictingRefs  []string       `json:"contradicting_refs"`
+		ApplicableTargetID string         `json:"applicable_target_id"`
+		NodeID             string         `json:"node_id"`
+		EvidenceRefs       []string       `json:"evidence_refs"`
+		Meta               map[string]any `json:"meta"`
 	}
 	dec := json.NewDecoder(io.LimitReader(r.Body, revlabMaxResearchBodyBytes))
 	dec.DisallowUnknownFields()
@@ -452,17 +461,51 @@ func (s *Server) revlabCreateResearchEntry(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusBadRequest, "task_id must be non-negative")
 		return
 	}
+	ledgerStatus := strings.ToLower(strings.TrimSpace(req.LedgerStatus))
+	if ledgerStatus != "" && !revlabstore.ValidLedgerStatus(ledgerStatus) {
+		writeErr(w, http.StatusBadRequest, "invalid ledger_status (allowed: draft, evidenced, reviewed, conflicted, stale)")
+		return
+	}
+	applicableTarget := strings.TrimSpace(req.ApplicableTargetID)
+	if applicableTarget != "" {
+		if err := revlabValidateTargetID(applicableTarget); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid applicable_target_id: "+err.Error())
+			return
+		}
+	} else {
+		applicableTarget = t.ID
+	}
 
-	rec, err := s.revlabSvc().store.UpsertResearchEntryByScope(r.Context(), line.ProjectID, revlabstore.ResearchEntryRecord{
-		ID:       revlabNewResearchID("rent"),
-		TargetID: t.ID,
-		LineID:   lineID,
-		Kind:     kind,
-		Title:    title,
-		Body:     body,
-		Source:   source,
-		TaskID:   req.TaskID,
+	actor := strings.TrimSpace(s.approver(r))
+	if actor == "" {
+		actor = "operator"
+	}
+	entryRec := revlabstore.ResearchEntryRecord{
+		ID:                 revlabNewResearchID("rent"),
+		TargetID:           t.ID,
+		LineID:             lineID,
+		Kind:               kind,
+		Title:              title,
+		Body:               body,
+		Source:             source,
+		TaskID:             req.TaskID,
+		LedgerStatus:       ledgerStatus,
+		SupportingRefs:     revlabCleanStringSlice(req.SupportingRefs, 128, 512),
+		ContradictingRefs:  revlabCleanStringSlice(req.ContradictingRefs, 128, 512),
+		ApplicableTargetID: applicableTarget,
+		NodeID:             revlabCleanText(strings.TrimSpace(req.NodeID), revlabMaxNodeIDLen),
+		EvidenceRefs:       revlabCleanStringSlice(req.EvidenceRefs, 128, 512),
+		Meta:               revlabCleanMetaMap(req.Meta),
+	}
+	entryRec.LedgerStatus = revlabstore.DeriveLedgerStatus(entryRec)
+	revlabstore.AppendEntryRevision(&entryRec, revlabstore.ResearchEntryRevision{
+		Action:    "created",
+		Actor:     actor,
+		ToState:   entryRec.LedgerStatus,
+		Timestamp: time.Now().UTC(),
 	})
+
+	rec, err := s.revlabSvc().store.UpsertResearchEntryByScope(r.Context(), line.ProjectID, entryRec)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -482,12 +525,19 @@ func (s *Server) revlabUpdateResearchEntry(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	var req struct {
-		LineID *string `json:"line_id"`
-		Kind   *string `json:"kind"`
-		Title  *string `json:"title"`
-		Body   *string `json:"body"`
-		Source *string `json:"source"`
-		TaskID *int64  `json:"task_id"`
+		LineID             *string        `json:"line_id"`
+		Kind               *string        `json:"kind"`
+		Title              *string        `json:"title"`
+		Body               *string        `json:"body"`
+		Source             *string        `json:"source"`
+		TaskID             *int64         `json:"task_id"`
+		LedgerStatus       *string        `json:"ledger_status"`
+		SupportingRefs     *[]string      `json:"supporting_refs"`
+		ContradictingRefs  *[]string      `json:"contradicting_refs"`
+		ApplicableTargetID *string        `json:"applicable_target_id"`
+		NodeID             *string        `json:"node_id"`
+		EvidenceRefs       *[]string      `json:"evidence_refs"`
+		Meta               map[string]any `json:"meta"`
 	}
 	dec := json.NewDecoder(io.LimitReader(r.Body, revlabMaxResearchBodyBytes))
 	dec.DisallowUnknownFields()
@@ -509,6 +559,7 @@ func (s *Server) revlabUpdateResearchEntry(w http.ResponseWriter, r *http.Reques
 	if !found {
 		return
 	}
+	prevStatus := revlabstore.DeriveLedgerStatus(existing)
 	if req.LineID != nil {
 		targetLine := strings.TrimSpace(*req.LineID)
 		if dest, lineFound, err := s.revlabSvc().store.GetResearchLine(r.Context(), t.ID, targetLine); err != nil {
@@ -544,10 +595,74 @@ func (s *Server) revlabUpdateResearchEntry(w http.ResponseWriter, r *http.Reques
 		}
 		existing.TaskID = *req.TaskID
 	}
+	if req.LedgerStatus != nil {
+		st := strings.ToLower(strings.TrimSpace(*req.LedgerStatus))
+		if !revlabstore.ValidLedgerStatus(st) {
+			writeErr(w, http.StatusBadRequest, "invalid ledger_status (allowed: draft, evidenced, reviewed, conflicted, stale)")
+			return
+		}
+		existing.LedgerStatus = st
+		if st == revlabstore.LedgerStatusReviewed {
+			actor := strings.TrimSpace(s.approver(r))
+			if actor == "" {
+				actor = "operator"
+			}
+			now := time.Now().UTC()
+			existing.ReviewedBy = revlabCleanText(actor, 128)
+			existing.ReviewedAt = &now
+		}
+	}
+	if req.SupportingRefs != nil {
+		existing.SupportingRefs = revlabCleanStringSlice(*req.SupportingRefs, 128, 512)
+	}
+	if req.ContradictingRefs != nil {
+		existing.ContradictingRefs = revlabCleanStringSlice(*req.ContradictingRefs, 128, 512)
+	}
+	if req.ApplicableTargetID != nil {
+		at := strings.TrimSpace(*req.ApplicableTargetID)
+		if at != "" {
+			if err := revlabValidateTargetID(at); err != nil {
+				writeErr(w, http.StatusBadRequest, "invalid applicable_target_id: "+err.Error())
+				return
+			}
+		}
+		existing.ApplicableTargetID = at
+	}
+	if req.NodeID != nil {
+		existing.NodeID = revlabCleanText(strings.TrimSpace(*req.NodeID), revlabMaxNodeIDLen)
+	}
+	if req.EvidenceRefs != nil {
+		existing.EvidenceRefs = revlabCleanStringSlice(*req.EvidenceRefs, 128, 512)
+	}
+	if req.Meta != nil {
+		if existing.Meta == nil {
+			existing.Meta = make(map[string]any)
+		}
+		for k, v := range revlabCleanMetaMap(req.Meta) {
+			if k == "revisions" {
+				continue
+			}
+			existing.Meta[k] = v
+		}
+	}
 	if existing.Title == "" && existing.Body == "" {
 		writeErr(w, http.StatusBadRequest, "entry title or body is required")
 		return
 	}
+
+	actor := strings.TrimSpace(s.approver(r))
+	if actor == "" {
+		actor = "operator"
+	}
+	newStatus := revlabstore.DeriveLedgerStatus(existing)
+	existing.LedgerStatus = newStatus
+	revlabstore.AppendEntryRevision(&existing, revlabstore.ResearchEntryRevision{
+		Action:    "updated",
+		Actor:     actor,
+		FromState: prevStatus,
+		ToState:   newStatus,
+		Timestamp: time.Now().UTC(),
+	})
 
 	updated, err := s.revlabSvc().store.UpsertResearchEntryByScope(r.Context(), source.ProjectID, existing)
 	if err != nil {
@@ -555,6 +670,377 @@ func (s *Server) revlabUpdateResearchEntry(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	writeJSON(w, http.StatusOK, updated)
+}
+
+// PATCH /api/revlab/targets/{id}/research/entries/{entryId}/review
+// Explicitly transitions an Evidence Ledger entry status (reviewed | conflicted |
+// stale | evidenced | draft) with server-derived reviewer identity, timestamp,
+// audit revision, and strict project_id isolation.
+func (s *Server) revlabReviewResearchEntry(w http.ResponseWriter, r *http.Request) {
+	t, ok := s.revlabLoadTargetOr404(w, r)
+	if !ok {
+		return
+	}
+	entryID := strings.TrimSpace(r.PathValue("entryId"))
+	if entryID == "" {
+		writeErr(w, http.StatusBadRequest, "missing entryId")
+		return
+	}
+	projectID := revlabResearchProjectID(r)
+	if !s.revlabRequireProjectTargetBinding(w, r, projectID, t.ID) {
+		return
+	}
+
+	var req struct {
+		LedgerStatus       string   `json:"ledger_status"`
+		Status             string   `json:"status"`
+		Note               string   `json:"note"`
+		ReviewNote         string   `json:"review_note"`
+		Reason             string   `json:"reason"`
+		SupportingRefs     []string `json:"supporting_refs"`
+		ContradictingRefs  []string `json:"contradicting_refs"`
+		ApplicableTargetID *string  `json:"applicable_target_id"`
+	}
+	dec := json.NewDecoder(io.LimitReader(r.Body, revlabMaxResearchBodyBytes))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid review JSON: "+err.Error())
+		return
+	}
+	nextStatus := strings.ToLower(strings.TrimSpace(firstNonEmpty(req.LedgerStatus, req.Status)))
+	if !revlabstore.ValidLedgerStatus(nextStatus) {
+		writeErr(w, http.StatusBadRequest, "invalid ledger_status (allowed: draft, evidenced, reviewed, conflicted, stale)")
+		return
+	}
+
+	ctx := r.Context()
+	svc := s.revlabSvc()
+	existing, found, err := svc.store.GetResearchEntryByScope(ctx, t.ID, projectID, entryID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !found {
+		writeErr(w, http.StatusNotFound, "research entry not found")
+		return
+	}
+
+	prevStatus := revlabstore.DeriveLedgerStatus(existing)
+	actor := strings.TrimSpace(s.approver(r))
+	if actor == "" {
+		actor = "operator"
+	}
+	now := time.Now().UTC()
+
+	existing.LedgerStatus = nextStatus
+	existing.ReviewedBy = revlabCleanText(actor, 128)
+	existing.ReviewedAt = &now
+	if len(req.SupportingRefs) > 0 {
+		existing.SupportingRefs = revlabCleanStringSlice(req.SupportingRefs, 128, 512)
+	}
+	if len(req.ContradictingRefs) > 0 {
+		existing.ContradictingRefs = revlabCleanStringSlice(req.ContradictingRefs, 128, 512)
+	}
+	if req.ApplicableTargetID != nil {
+		at := strings.TrimSpace(*req.ApplicableTargetID)
+		if at != "" {
+			if err := revlabValidateTargetID(at); err != nil {
+				writeErr(w, http.StatusBadRequest, "invalid applicable_target_id: "+err.Error())
+				return
+			}
+		}
+		existing.ApplicableTargetID = at
+	}
+
+	note := revlabCleanText(strings.TrimSpace(firstNonEmpty(req.Note, req.ReviewNote, req.Reason)), 2048)
+	revlabstore.AppendEntryRevision(&existing, revlabstore.ResearchEntryRevision{
+		Action:    "reviewed",
+		Actor:     existing.ReviewedBy,
+		FromState: prevStatus,
+		ToState:   nextStatus,
+		Note:      note,
+		Timestamp: now,
+	})
+
+	updated, err := svc.store.UpsertResearchEntryByScope(ctx, projectID, existing)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	s.revlabEmitEvent(ctx, revlabstore.TimelineEvent{
+		TargetID: t.ID,
+		LineID:   updated.LineID,
+		Kind:     "research_entry_reviewed",
+		Title:    fmt.Sprintf("Ledger entry %q marked %s by %s", firstNonEmpty(updated.Title, updated.ID), nextStatus, updated.ReviewedBy),
+		Summary:  firstNonEmpty(note, fmt.Sprintf("%s -> %s", prevStatus, nextStatus)),
+		NodeID:   updated.NodeID,
+		Payload: map[string]any{
+			"entry_id":    updated.ID,
+			"line_id":     updated.LineID,
+			"project_id":  projectID,
+			"from_status": prevStatus,
+			"to_status":   nextStatus,
+			"reviewed_by": updated.ReviewedBy,
+			"note":        note,
+		},
+	})
+
+	writeJSON(w, http.StatusOK, updated)
+}
+
+// ResearchReplayTargetIdentity describes the analyzed binary target in a
+// verifiable research replay response.
+type ResearchReplayTargetIdentity struct {
+	ID                 string   `json:"id"`
+	Name               string   `json:"name"`
+	SHA256             string   `json:"sha256,omitempty"`
+	Kind               string   `json:"kind,omitempty"`
+	Platform           string   `json:"platform,omitempty"`
+	Arch               string   `json:"arch,omitempty"`
+	DetectedTechniques []string `json:"detected_techniques"`
+}
+
+// ResearchReplayResponse is a read-only chronological evidence replay package
+// for auditing how a research conclusion was reached and reviewed.
+type ResearchReplayResponse struct {
+	Entry          revlabstore.ResearchEntryRecord     `json:"entry"`
+	TargetIdentity ResearchReplayTargetIdentity        `json:"target_identity"`
+	LinkedNodes    []callgraph.Node                    `json:"linked_nodes"`
+	TimelineEvents []revlabstore.TimelineEvent         `json:"timeline_events"`
+	Revisions      []revlabstore.ResearchEntryRevision `json:"revisions"`
+}
+
+// GET /api/revlab/targets/{id}/research/entries/{entryId}/replay
+func (s *Server) revlabReplayResearchEntry(w http.ResponseWriter, r *http.Request) {
+	t, ok := s.revlabLoadTargetOr404(w, r)
+	if !ok {
+		return
+	}
+	entryID := strings.TrimSpace(r.PathValue("entryId"))
+	if entryID == "" {
+		writeErr(w, http.StatusBadRequest, "missing entryId")
+		return
+	}
+	projectID := revlabResearchProjectID(r)
+	if !s.revlabRequireProjectTargetBinding(w, r, projectID, t.ID) {
+		return
+	}
+
+	ctx := r.Context()
+	svc := s.revlabSvc()
+	entry, found, err := svc.store.GetResearchEntryByScope(ctx, t.ID, projectID, entryID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !found {
+		writeErr(w, http.StatusNotFound, "research entry not found")
+		return
+	}
+
+	g, err := s.revlabLoadCallGraph(ctx, t.ID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "load call graph: "+err.Error())
+		return
+	}
+
+	// Build target identity with arch & detected protection techniques.
+	arch := strings.TrimSpace(firstNonEmpty(revlabMetaString(t.Meta, "arch"), revlabMetaString(t.Meta, "abi")))
+	techSet := make(map[string]struct{})
+	addTech := func(s string) {
+		if v := strings.TrimSpace(s); v != "" {
+			techSet[v] = struct{}{}
+		}
+	}
+	for _, tag := range t.ObfuscationTags {
+		addTech(tag)
+	}
+	for _, k := range []string{"protection_techniques", "static_indicators", "packer", "obfuscator"} {
+		for _, v := range revlabNormalizeStringList(t.Meta[k]) {
+			addTech(v)
+		}
+	}
+
+	allNodes := g.Nodes()
+	nodeByID := make(map[string]callgraph.Node, len(allNodes))
+	for _, n := range allNodes {
+		nodeByID[n.ID] = n
+		if arch == "" {
+			if a := revlabMetaString(n.Meta, "arch"); a != "" {
+				arch = a
+			}
+		}
+	}
+	detectedTech := make([]string, 0, len(techSet))
+	for k := range techSet {
+		detectedTech = append(detectedTech, k)
+	}
+	sort.Strings(detectedTech)
+
+	// Resolve linked callgraph nodes referenced by entry fields, refs, or body.
+	linkedSet := make(map[string]struct{})
+	tryLink := func(cand string) {
+		cand = strings.TrimSpace(cand)
+		if cand == "" {
+			return
+		}
+		if _, ok := nodeByID[cand]; ok {
+			linkedSet[cand] = struct{}{}
+			return
+		}
+		if norm := callgraph.NormalizeNodeID(cand); norm != "" {
+			if _, ok := nodeByID[norm]; ok {
+				linkedSet[norm] = struct{}{}
+			}
+		}
+	}
+	tryLink(entry.NodeID)
+	if entry.Meta != nil {
+		tryLink(revlabMetaString(entry.Meta, "target_node_id"))
+		tryLink(revlabMetaString(entry.Meta, "node_id"))
+	}
+	for _, ref := range entry.EvidenceRefs {
+		tryLink(ref)
+	}
+	for _, ref := range entry.SupportingRefs {
+		tryLink(ref)
+	}
+	for _, ref := range entry.ContradictingRefs {
+		tryLink(ref)
+	}
+	haystack := strings.Join([]string{entry.Source, entry.Title, entry.Body}, " ")
+	for _, n := range allNodes {
+		if n.ID != "" && strings.Contains(haystack, n.ID) {
+			linkedSet[n.ID] = struct{}{}
+		}
+	}
+
+	linkedNodes := make([]callgraph.Node, 0, len(linkedSet))
+	for nid := range linkedSet {
+		linkedNodes = append(linkedNodes, nodeByID[nid])
+	}
+	sort.Slice(linkedNodes, func(i, j int) bool {
+		return linkedNodes[i].ID < linkedNodes[j].ID
+	})
+
+	// Collect chronological timeline events matching entry, line, or linked nodes
+	// while strictly preventing cross-project timeline leakage.
+	allEvents, err := svc.store.ListTimelineEvents(ctx, t.ID, 0, "", 1000)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "load timeline events: "+err.Error())
+		return
+	}
+	var lineProjectByID map[string]string
+	if allLines, lErr := svc.store.ListResearchLines(ctx, t.ID); lErr == nil && len(allLines) > 0 {
+		lineProjectByID = make(map[string]string, len(allLines))
+		for _, l := range allLines {
+			lineProjectByID[l.ID] = strings.TrimSpace(l.ProjectID)
+		}
+	}
+
+	matchedEvents := make([]revlabstore.TimelineEvent, 0)
+	for _, ev := range allEvents {
+		evProj := strings.TrimSpace(revlabMetaString(ev.Payload, "project_id"))
+		if evProj != "" && evProj != projectID {
+			continue
+		}
+		evLine := firstNonEmpty(strings.TrimSpace(ev.LineID), strings.TrimSpace(revlabMetaString(ev.Payload, "line_id")))
+		if evLine != "" && lineProjectByID != nil {
+			if ownerProj, known := lineProjectByID[evLine]; known && ownerProj != projectID {
+				continue
+			}
+		}
+		matchesEntry := strings.TrimSpace(revlabMetaString(ev.Payload, "entry_id")) == entry.ID
+		matchesLine := evLine != "" && evLine == entry.LineID
+		_, matchesNode := linkedSet[strings.TrimSpace(ev.NodeID)]
+		if matchesEntry || matchesLine || matchesNode {
+			matchedEvents = append(matchedEvents, ev)
+		}
+	}
+	sort.SliceStable(matchedEvents, func(i, j int) bool {
+		if !matchedEvents[i].CreatedAt.Equal(matchedEvents[j].CreatedAt) {
+			return matchedEvents[i].CreatedAt.Before(matchedEvents[j].CreatedAt)
+		}
+		return matchedEvents[i].Seq < matchedEvents[j].Seq
+	})
+
+	// Build chronological revision audit trail (always includes initial creation).
+	revisions := revlabstore.ReadEntryRevisions(entry)
+	hasInitial := false
+	for _, rv := range revisions {
+		if rv.Action == "created" || rv.Action == "inherited" {
+			hasInitial = true
+			break
+		}
+	}
+	if !hasInitial {
+		revisions = append([]revlabstore.ResearchEntryRevision{{
+			Action:    "created",
+			ToState:   revlabstore.DeriveLedgerStatus(entry),
+			Timestamp: entry.CreatedAt.UTC(),
+		}}, revisions...)
+	}
+	sort.SliceStable(revisions, func(i, j int) bool {
+		return revisions[i].Timestamp.Before(revisions[j].Timestamp)
+	})
+
+	writeJSON(w, http.StatusOK, ResearchReplayResponse{
+		Entry: entry,
+		TargetIdentity: ResearchReplayTargetIdentity{
+			ID:                 t.ID,
+			Name:               firstNonEmpty(t.Label, t.ID),
+			SHA256:             t.SHA256,
+			Kind:               string(t.Kind),
+			Platform:           string(t.Platform),
+			Arch:               arch,
+			DetectedTechniques: detectedTech,
+		},
+		LinkedNodes:    linkedNodes,
+		TimelineEvents: matchedEvents,
+		Revisions:      revisions,
+	})
+}
+
+func revlabCleanStringSlice(in []string, maxItems, maxItemLen int) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, min(len(in), maxItems))
+	for _, raw := range in {
+		s := revlabCleanText(strings.TrimSpace(raw), maxItemLen)
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+		if len(out) >= maxItems {
+			break
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func revlabCleanMetaMap(in map[string]any) map[string]any {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]any, len(in))
+	for k, v := range in {
+		cleanKey := revlabCleanText(strings.TrimSpace(k), 128)
+		if cleanKey == "" {
+			continue
+		}
+		out[cleanKey] = revlabCleanAny(v, 0)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // DELETE /api/revlab/targets/{id}/research/entries/{entryId}

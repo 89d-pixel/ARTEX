@@ -10,6 +10,7 @@ package server
 //   - Target authorization/egress policy & node-scoped AI context inspector with prompt-injection isolation
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -17,6 +18,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"regexp"
 	"sort"
 	"strings"
@@ -748,8 +750,13 @@ func (s *Server) revlabImportAdapter(w http.ResponseWriter, r *http.Request) {
 		res, err = callgraph.ImportUnrealSDK(g, payloadBytes)
 	case "lua", "quickjs", "v8":
 		res, err = callgraph.ImportScriptVM(g, adapter, payloadBytes)
+	case "blutter", "flutter":
+		res, err = callgraph.ImportFlutterBlutter(g, payloadBytes, callgraph.BlutterOptions{
+			Platform:   string(t.Platform),
+			TargetKind: string(t.Kind),
+		})
 	default:
-		writeErr(w, http.StatusBadRequest, fmt.Sprintf("unsupported adapter %q (want unity_il2cpp, unreal_sdk, lua, quickjs, or v8)", req.Adapter))
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("unsupported adapter %q (want unity_il2cpp, unreal_sdk, lua, quickjs, v8, blutter, or flutter)", req.Adapter))
 		return
 	}
 	if err != nil {
@@ -2153,4 +2160,435 @@ func (s *Server) revlabBuildAIContext(w http.ResponseWriter, r *http.Request) {
 		"injection_warnings":     injectionWarnings,
 		"safe_prompt_envelope":   env.String(),
 	})
+}
+
+// ---------- V2.2 Live Memory Read Proxy + Struct Auto-Decode ----------
+
+const (
+	revlabMaxMemoryReadBytes = 64 << 10 // 64 KiB read-only live memory slice cap
+	revlabMemoryReadTimeout  = 20 * time.Second
+	revlabDebugProxyTimeout  = 30 * time.Second
+)
+
+var revlabDebugSessionIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
+
+func (s *Server) revlabResolveTargetHostAndDevice(ctx context.Context, t revlabstore.TargetRecord, reqHost, reqDevice string) (deviceID, hostID, endpoint string, err error) {
+	svc := s.revlabSvc()
+	meta, metaErr := s.revlabProjectMeta(ctx, t.ID)
+	if metaErr != nil {
+		return "", "", "", fmt.Errorf("load target metadata: %w", metaErr)
+	}
+	boundDevice := firstNonEmpty(revlabMetaString(meta, "device_id"), revlabMetaString(t.Meta, "source_device_id"))
+	boundHost := firstNonEmpty(revlabMetaString(meta, "host_id"), revlabMetaString(t.Meta, "source_host_id"))
+	return svc.resolveDynamicTraceDevice(ctx, strings.TrimSpace(reqDevice), strings.TrimSpace(reqHost), boundDevice, boundHost)
+}
+
+func (s *Server) revlabResolveTargetHostOnly(ctx context.Context, t revlabstore.TargetRecord, reqHost string) (hostID, endpoint string, err error) {
+	svc := s.revlabSvc()
+	reqHost = strings.TrimSpace(reqHost)
+	if reqHost != "" {
+		if err := revlabValidateHostID(reqHost); err != nil {
+			return "", "", revlabErrf(http.StatusBadRequest, "%s", err.Error())
+		}
+		ep, err := svc.resolveHostEndpoint(ctx, reqHost)
+		if err != nil {
+			return "", "", revlabErrf(revlabHostErrStatus(err), "%s", err.Error())
+		}
+		return reqHost, ep, nil
+	}
+	meta, metaErr := s.revlabProjectMeta(ctx, t.ID)
+	if metaErr != nil {
+		return "", "", fmt.Errorf("load target metadata: %w", metaErr)
+	}
+	boundHost := firstNonEmpty(revlabMetaString(meta, "host_id"), revlabMetaString(t.Meta, "source_host_id"))
+	if resolvedID, ep, ok := svc.resolveOnlineHostd(ctx, boundHost); ok {
+		return resolvedID, ep, nil
+	}
+	return "", "", revlabErrf(http.StatusNotFound, "no online revlab-hostd node available")
+}
+
+// POST /api/revlab/targets/{id}/memory/read
+// Proxies a read-only live memory inspection request to the target's bound
+// hostd (/v1/devices/{deviceId}/memory/read) under existing SSRF/allowlist and
+// hostd-auth guards. When struct_id or struct_def is provided, decodes the
+// returned hex bytes automatically through callgraph.DecodeStructHex.
+func (s *Server) revlabTargetMemoryRead(w http.ResponseWriter, r *http.Request) {
+	t, ok := s.revlabLoadTargetOr404(w, r)
+	if !ok {
+		return
+	}
+
+	var req struct {
+		HostID       string               `json:"host_id"`
+		DeviceID     string               `json:"device_id"`
+		Package      string               `json:"package"`
+		PackageName  string               `json:"package_name"`
+		ProcessName  string               `json:"process_name"`
+		PID          int                  `json:"pid"`
+		Module       string               `json:"module"`
+		Address      string               `json:"address"`
+		Size         int                  `json:"size"`
+		DerefOffsets []int                `json:"deref_offsets"`
+		StructID     string               `json:"struct_id"`
+		StructDef    *callgraph.StructDef `json:"struct_def"`
+		Endianness   string               `json:"endianness"`
+		Endian       string               `json:"endian"`
+		PtrSize      int                  `json:"ptr_size"`
+		PointerSize  int                  `json:"pointer_size"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, revlabMaxStructBodyBytes)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid memory read JSON: "+err.Error())
+		return
+	}
+	addr := strings.TrimSpace(req.Address)
+	if addr == "" {
+		writeErr(w, http.StatusBadRequest, "address is required")
+		return
+	}
+	size := req.Size
+	if size == 0 {
+		size = 64
+	}
+	if size < 1 || size > revlabMaxMemoryReadBytes {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("size must be between 1 and %d bytes", revlabMaxMemoryReadBytes))
+		return
+	}
+	if req.PID < 0 {
+		writeErr(w, http.StatusBadRequest, "pid must be non-negative")
+		return
+	}
+	req.HostID = strings.TrimSpace(req.HostID)
+	req.DeviceID = strings.TrimSpace(req.DeviceID)
+	reqPkg := strings.TrimSpace(firstNonEmpty(req.PackageName, req.Package))
+	endianness := strings.TrimSpace(firstNonEmpty(req.Endianness, req.Endian))
+	ptrSize := req.PtrSize
+	if ptrSize == 0 {
+		ptrSize = req.PointerSize
+	}
+	if req.HostID != "" {
+		if err := revlabValidateHostID(req.HostID); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	if req.DeviceID != "" {
+		if err := revlabValidateDeviceID(req.DeviceID); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	if reqPkg != "" {
+		if err := revlabValidatePackage(reqPkg); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+
+	ctx := r.Context()
+	svc := s.revlabSvc()
+
+	// Pre-resolve requested struct_id before calling hostd so missing struct_id fails fast.
+	var (
+		hasStruct bool
+		structDef callgraph.StructDef
+	)
+	if req.StructDef != nil {
+		structDef = *req.StructDef
+		if strings.TrimSpace(structDef.Name) == "" {
+			structDef.Name = "InlineStruct"
+		}
+		structDef.TargetID = t.ID
+		hasStruct = true
+	} else if sid := strings.TrimSpace(req.StructID); sid != "" {
+		rec, found, err := svc.store.GetStruct(ctx, t.ID, sid)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "load struct: "+err.Error())
+			return
+		}
+		if !found {
+			writeErr(w, http.StatusNotFound, fmt.Sprintf("struct %q not found", sid))
+			return
+		}
+		structDef = rec.ToStructDef()
+		hasStruct = true
+	}
+
+	deviceID, hostID, endpoint, err := s.revlabResolveTargetHostAndDevice(ctx, t, req.HostID, req.DeviceID)
+	if err != nil {
+		writeRevlabAPIErr(w, err)
+		return
+	}
+
+	pkg := reqPkg
+	if pkg == "" {
+		if meta, mErr := s.revlabProjectMeta(ctx, t.ID); mErr == nil {
+			pkg = strings.TrimSpace(firstNonEmpty(revlabMetaString(meta, "package_name"), revlabMetaString(t.Meta, "package")))
+		}
+	}
+
+	hostdAddr := addr
+	if mod := strings.TrimSpace(req.Module); mod != "" && !strings.Contains(hostdAddr, "+") {
+		hostdAddr = mod + "+" + hostdAddr
+	}
+	hostdPayload := map[string]any{
+		"address": hostdAddr,
+		"size":    size,
+	}
+	if pkg != "" {
+		hostdPayload["package_name"] = pkg
+	}
+	if proc := strings.TrimSpace(req.ProcessName); proc != "" {
+		hostdPayload["process_name"] = proc
+	}
+	if req.PID > 0 {
+		hostdPayload["pid"] = req.PID
+	}
+	if len(req.DerefOffsets) > 0 {
+		hostdPayload["deref_offsets"] = req.DerefOffsets
+	}
+	if ptrSize == 4 || ptrSize == 8 {
+		hostdPayload["ptr_size"] = ptrSize
+	}
+	rawReq, err := json.Marshal(hostdPayload)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "encode memory read request: "+err.Error())
+		return
+	}
+
+	readCtx, cancel := context.WithTimeout(ctx, revlabMemoryReadTimeout)
+	defer cancel()
+	status, body, err := svc.callHostd(
+		readCtx, svc.httpClient, http.MethodPost, endpoint,
+		"/v1/devices/"+url.PathEscape(deviceID)+"/memory/read",
+		bytes.NewReader(rawReq), "application/json", int64(len(rawReq)),
+	)
+	hostLabel := firstNonEmpty(hostID, endpoint)
+	if err == nil && status == http.StatusNotFound && !revlabIsStructuredJSONError(body) {
+		writeErr(w, http.StatusNotImplemented, fmt.Sprintf("host %s does not support POST /v1/devices/%s/memory/read (HTTP 404): upgrade revlab-hostd", hostLabel, deviceID))
+		return
+	}
+	if err != nil || status < http.StatusOK || status >= http.StatusMultipleChoices {
+		revlabRelay(w, hostLabel, status, body, err)
+		return
+	}
+
+	var memResp map[string]any
+	if err := json.Unmarshal(body, &memResp); err != nil {
+		writeErr(w, http.StatusBadGateway, fmt.Sprintf("decode hostd memory response from %s: %v", hostLabel, err))
+		return
+	}
+	memResp["target_id"] = t.ID
+	memResp["device_id"] = deviceID
+	if hostID != "" {
+		memResp["host_id"] = hostID
+	}
+
+	hexStr := firstNonEmpty(
+		revlabMetaString(memResp, "hex"),
+		revlabMetaString(memResp, "bytes_hex"),
+		revlabMetaString(memResp, "data_hex"),
+	)
+	if hasStruct && hexStr != "" {
+		decoded, decErr := callgraph.DecodeStructHex(structDef, hexStr, endianness, ptrSize)
+		if decErr != nil {
+			memResp["decode_error"] = decErr.Error()
+		} else {
+			if decoded == nil {
+				decoded = []callgraph.DecodedField{}
+			}
+			memResp["struct_id"] = structDef.ID
+			memResp["struct_def"] = structDef
+			memResp["decoded_fields"] = decoded
+		}
+	}
+
+	writeJSON(w, http.StatusOK, memResp)
+}
+
+// ---------- V2.2 Stateful Debug Session Proxy (LLDB/GDB/Frida via Hostd) ----------
+
+// GET /api/revlab/targets/{id}/debug/sessions
+func (s *Server) revlabTargetDebugListSessions(w http.ResponseWriter, r *http.Request) {
+	t, ok := s.revlabLoadTargetOr404(w, r)
+	if !ok {
+		return
+	}
+	reqHost := strings.TrimSpace(r.URL.Query().Get("host_id"))
+	ctx := r.Context()
+	hostID, endpoint, err := s.revlabResolveTargetHostOnly(ctx, t, reqHost)
+	if err != nil {
+		writeRevlabAPIErr(w, err)
+		return
+	}
+	proxyCtx, cancel := context.WithTimeout(ctx, revlabDebugProxyTimeout)
+	defer cancel()
+	svc := s.revlabSvc()
+	status, body, err := svc.callHostd(
+		proxyCtx, svc.httpClient, http.MethodGet, endpoint,
+		"/v1/debug/sessions", nil, "", 0,
+	)
+	hostLabel := firstNonEmpty(hostID, endpoint)
+	if err == nil && status == http.StatusNotFound && !revlabIsStructuredJSONError(body) {
+		writeErr(w, http.StatusNotImplemented, fmt.Sprintf("host %s does not support GET /v1/debug/sessions (HTTP 404): upgrade revlab-hostd", hostLabel))
+		return
+	}
+	if err == nil && status >= http.StatusOK && status < http.StatusMultipleChoices {
+		body = revlabAnnotate(body, map[string]any{"target_id": t.ID, "host_id": hostID})
+	}
+	revlabRelay(w, hostLabel, status, body, err)
+}
+
+// POST /api/revlab/targets/{id}/debug/sessions
+func (s *Server) revlabTargetDebugCreateSession(w http.ResponseWriter, r *http.Request) {
+	t, ok := s.revlabLoadTargetOr404(w, r)
+	if !ok {
+		return
+	}
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 64<<10))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "read debug session JSON: "+err.Error())
+		return
+	}
+	payload := map[string]any{}
+	if len(bytes.TrimSpace(rawBody)) > 0 {
+		if err := json.Unmarshal(rawBody, &payload); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid debug session JSON: "+err.Error())
+			return
+		}
+	}
+
+	reqHost := strings.TrimSpace(revlabMetaString(payload, "host_id"))
+	if reqHost == "" {
+		reqHost = strings.TrimSpace(r.URL.Query().Get("host_id"))
+	}
+	delete(payload, "host_id")
+	delete(payload, "target_id")
+
+	ctx := r.Context()
+	hostID, endpoint, err := s.revlabResolveTargetHostOnly(ctx, t, reqHost)
+	if err != nil {
+		writeRevlabAPIErr(w, err)
+		return
+	}
+
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "encode debug session payload: "+err.Error())
+		return
+	}
+	proxyCtx, cancel := context.WithTimeout(ctx, revlabDebugProxyTimeout)
+	defer cancel()
+	svc := s.revlabSvc()
+	status, body, err := svc.callHostd(
+		proxyCtx, svc.httpClient, http.MethodPost, endpoint,
+		"/v1/debug/sessions", bytes.NewReader(encoded), "application/json", int64(len(encoded)),
+	)
+	hostLabel := firstNonEmpty(hostID, endpoint)
+	if err == nil && status == http.StatusNotFound && !revlabIsStructuredJSONError(body) {
+		writeErr(w, http.StatusNotImplemented, fmt.Sprintf("host %s does not support POST /v1/debug/sessions (HTTP 404): upgrade revlab-hostd", hostLabel))
+		return
+	}
+	if err == nil && status >= http.StatusOK && status < http.StatusMultipleChoices {
+		body = revlabAnnotate(body, map[string]any{"target_id": t.ID, "host_id": hostID})
+	}
+	revlabRelay(w, hostLabel, status, body, err)
+}
+
+// POST /api/revlab/targets/{id}/debug/sessions/{sessionId}/exec
+func (s *Server) revlabTargetDebugExecSession(w http.ResponseWriter, r *http.Request) {
+	t, ok := s.revlabLoadTargetOr404(w, r)
+	if !ok {
+		return
+	}
+	sessionID := strings.TrimSpace(r.PathValue("sessionId"))
+	if !revlabDebugSessionIDPattern.MatchString(sessionID) {
+		writeErr(w, http.StatusBadRequest, "invalid sessionId")
+		return
+	}
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 64<<10))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "read debug exec JSON: "+err.Error())
+		return
+	}
+	payload := map[string]any{}
+	if len(bytes.TrimSpace(rawBody)) > 0 {
+		if err := json.Unmarshal(rawBody, &payload); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid debug exec JSON: "+err.Error())
+			return
+		}
+	}
+
+	reqHost := strings.TrimSpace(revlabMetaString(payload, "host_id"))
+	if reqHost == "" {
+		reqHost = strings.TrimSpace(r.URL.Query().Get("host_id"))
+	}
+	delete(payload, "host_id")
+
+	ctx := r.Context()
+	hostID, endpoint, err := s.revlabResolveTargetHostOnly(ctx, t, reqHost)
+	if err != nil {
+		writeRevlabAPIErr(w, err)
+		return
+	}
+
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "encode debug exec payload: "+err.Error())
+		return
+	}
+	proxyCtx, cancel := context.WithTimeout(ctx, revlabDebugProxyTimeout)
+	defer cancel()
+	svc := s.revlabSvc()
+	status, body, err := svc.callHostd(
+		proxyCtx, svc.httpClient, http.MethodPost, endpoint,
+		"/v1/debug/sessions/"+url.PathEscape(sessionID)+"/exec",
+		bytes.NewReader(encoded), "application/json", int64(len(encoded)),
+	)
+	hostLabel := firstNonEmpty(hostID, endpoint)
+	if err == nil && status == http.StatusNotFound && !revlabIsStructuredJSONError(body) {
+		writeErr(w, http.StatusNotImplemented, fmt.Sprintf("host %s does not support POST /v1/debug/sessions/%s/exec (HTTP 404): upgrade revlab-hostd", hostLabel, sessionID))
+		return
+	}
+	if err == nil && status >= http.StatusOK && status < http.StatusMultipleChoices {
+		body = revlabAnnotate(body, map[string]any{"target_id": t.ID, "host_id": hostID})
+	}
+	revlabRelay(w, hostLabel, status, body, err)
+}
+
+// DELETE /api/revlab/targets/{id}/debug/sessions/{sessionId}
+func (s *Server) revlabTargetDebugDeleteSession(w http.ResponseWriter, r *http.Request) {
+	t, ok := s.revlabLoadTargetOr404(w, r)
+	if !ok {
+		return
+	}
+	sessionID := strings.TrimSpace(r.PathValue("sessionId"))
+	if !revlabDebugSessionIDPattern.MatchString(sessionID) {
+		writeErr(w, http.StatusBadRequest, "invalid sessionId")
+		return
+	}
+	reqHost := strings.TrimSpace(r.URL.Query().Get("host_id"))
+
+	ctx := r.Context()
+	hostID, endpoint, err := s.revlabResolveTargetHostOnly(ctx, t, reqHost)
+	if err != nil {
+		writeRevlabAPIErr(w, err)
+		return
+	}
+
+	proxyCtx, cancel := context.WithTimeout(ctx, revlabDebugProxyTimeout)
+	defer cancel()
+	svc := s.revlabSvc()
+	status, body, err := svc.callHostd(
+		proxyCtx, svc.httpClient, http.MethodDelete, endpoint,
+		"/v1/debug/sessions/"+url.PathEscape(sessionID), nil, "", 0,
+	)
+	hostLabel := firstNonEmpty(hostID, endpoint)
+	if err == nil && status == http.StatusNotFound && !revlabIsStructuredJSONError(body) {
+		writeErr(w, http.StatusNotImplemented, fmt.Sprintf("host %s does not support DELETE /v1/debug/sessions/%s (HTTP 404): upgrade revlab-hostd", hostLabel, sessionID))
+		return
+	}
+	if err == nil && status >= http.StatusOK && status < http.StatusMultipleChoices {
+		body = revlabAnnotate(body, map[string]any{"target_id": t.ID, "host_id": hostID})
+	}
+	revlabRelay(w, hostLabel, status, body, err)
 }

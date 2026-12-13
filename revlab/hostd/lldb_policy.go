@@ -3,11 +3,22 @@ package hostd
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 )
 
-// LLDB command policy for revlab_dbg_exec.
+var (
+	reLLDBWriteForbidden = regexp.MustCompile(`(?i)\b(memory\s+write|register\s+write)\b`)
+	reCDBHexAddr         = regexp.MustCompile(`^(?:0[xX])?[0-9a-fA-F]{1,16}$`)
+	reCDBSafeSymbol      = regexp.MustCompile(`^[A-Za-z0-9_.*?!:@+$+-]{1,128}$`)
+	reCDBRegName         = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]{0,15}$`)
+	reCDBLengthSpec      = regexp.MustCompile(`^[Ll](?:0[xX])?[0-9a-fA-F]{1,4}$`)
+	reCDBWatchSize       = regexp.MustCompile(`^[rwRW][1248]$`)
+	reCDBDecSmall        = regexp.MustCompile(`^[0-9]{1,5}$`)
+)
+
+// LLDB command policy for revlab_dbg_exec and managed debug sessions.
 //
 // Strict allowlist for commands, subcommands, AND per-subcommand options:
 //   - Exact command and subcommand names defeat LLDB unique-prefix abbreviations
@@ -15,8 +26,9 @@ import (
 //   - Per-subcommand option allowlists defeat long-option prefix abbreviations
 //     ("--comm" -> "--command", "--sh" -> "--shell") and environment injection
 //     ("-v", "--environment" on `process launch`).
-//   - Backslashes and quotes inside option tokens (`"-C"`, `--c"omm"`, `\-C`)
-//     are refused outright so LLDB's argument dequoting cannot smuggle flags.
+//   - Backslashes, pipes, redirects, semicolons, backticks, command substitution,
+//     and quotes inside option tokens (`"-C"`, `--c"omm"`, `\-C`) are refused
+//     outright so LLDB's argument dequoting cannot smuggle flags.
 
 // lldbAllowedCommands maps an allowed first word to its allowed second words.
 // A nil slice means the command has no subcommand word.
@@ -32,10 +44,11 @@ var lldbAllowedCommands = map[string][]string{
 	"frame":      {"variable", "info", "select"},
 	"breakpoint": {"set", "list", "delete", "enable", "disable"},
 	"b":          nil, // _regexp-break, expands to `breakpoint set`
-	"process":    {"launch", "continue", "status", "kill", "interrupt", "detach"},
+	"watchpoint": {"set", "list", "delete"},
+	"process":    {"launch", "attach", "continue", "status", "kill", "interrupt", "detach"},
 	"run":        nil, "r": nil, // checked below: no arguments
 	"continue": nil, "c": nil,
-	"next": nil, "n": nil, "step": nil, "s": nil, "finish": nil, "ni": nil, "si": nil,
+	"next": nil, "n": nil, "step": nil, "s": nil, "finish": nil, "ni": nil, "si": nil, "stepi": nil, "nexti": nil,
 	// Expressions run inside the debuggee (the sample itself), not the host.
 	"expression": nil, "p": nil, "po": nil,
 }
@@ -95,10 +108,15 @@ var lldbAllowedOptions = map[string]lldbOptionPolicy{
 	"breakpoint disable": {},
 	"b":                  {short: "aBcfHilMnors", long: []string{"address", "basename", "condition", "file", "func-regex", "hardware", "ignore-count", "line", "method", "name", "one-shot", "selector", "shlib"}},
 
+	"watchpoint set":    {short: "sw", long: []string{"size", "watch"}},
+	"watchpoint list":   {short: "bfv", long: []string{"brief", "full", "verbose"}},
+	"watchpoint delete": {short: "f", long: []string{"force"}},
+
 	// Note: ONLY safe launch flags are allowed; -v/--environment, -c/--shell,
 	// -X/--shell-expand-args, -i/-o/-e/--stdin/--stdout/--stderr, -w/--working-dir,
 	// -p/--plugin, -C/-k/-v are all excluded!
 	"process launch":    {short: "As", long: []string{"disable-aslr", "stop-at-entry"}},
+	"process attach":    {short: "p", long: []string{"pid"}},
 	"process continue":  {short: "i", long: []string{"ignore-count"}},
 	"process status":    {short: "v", long: []string{"verbose"}},
 	"process kill":      {},
@@ -107,7 +125,7 @@ var lldbAllowedOptions = map[string]lldbOptionPolicy{
 
 	"run": {}, "r": {},
 	"continue": {}, "c": {},
-	"next": {}, "n": {}, "step": {}, "s": {}, "finish": {}, "ni": {}, "si": {},
+	"next": {}, "n": {}, "step": {}, "s": {}, "finish": {}, "ni": {}, "si": {}, "stepi": {}, "nexti": {},
 
 	"expression": {short: "fLOT", long: []string{"format", "object-description", "raw-output", "show-types", "unwind-on-error"}},
 	"p":          {short: "fLOT", long: []string{"format", "object-description", "raw-output", "show-types"}},
@@ -184,17 +202,23 @@ func splitLLDBTokens(raw string) ([]string, error) {
 	return tokens, nil
 }
 
-// validateLLDBCommand checks one `lldb -o` command against the strict
+// ValidateLLDBCommand checks one LLDB command against the strict read-only
 // command + subcommand + per-subcommand option allowlist.
+func ValidateLLDBCommand(raw string) error {
+	return validateLLDBCommand(raw)
+}
+
+// validateLLDBCommand checks one `lldb -o` or interactive LLDB command against
+// the strict command + subcommand + per-subcommand option allowlist.
 func validateLLDBCommand(raw string) error {
-	if strings.ContainsAny(raw, "\r\n\x00`") {
-		return fmt.Errorf("%w: %q contains forbidden control characters or backticks", errLLDBNotAllowed, raw)
+	if strings.ContainsAny(raw, "\r\n\x00`|><;") {
+		return fmt.Errorf("%w: %q contains forbidden control characters, pipes, redirects, semicolons, or backticks", errLLDBNotAllowed, raw)
 	}
 	if strings.Contains(raw, "$(") {
 		return fmt.Errorf("%w: command substitution is not allowed", errLLDBNotAllowed)
 	}
-	if reLLDBForbidden.MatchString(raw) {
-		return fmt.Errorf("%w: %q mentions script/shell commands", errLLDBNotAllowed, raw)
+	if reLLDBForbidden.MatchString(raw) || reLLDBWriteForbidden.MatchString(raw) {
+		return fmt.Errorf("%w: %q mentions forbidden script, shell, or write commands", errLLDBNotAllowed, raw)
 	}
 	tokens, err := splitLLDBTokens(raw)
 	if err != nil {
@@ -227,6 +251,19 @@ func validateLLDBCommand(raw string) error {
 	if (first == "run" || first == "r") && len(tokens) > 1 {
 		return fmt.Errorf("%w: `run` expands its arguments through a shell; use `process launch -- <args>`", errLLDBNotAllowed)
 	}
+	// Reject path traversal sequences in all debugger command tokens.
+	for _, tok := range tokens[argStart:] {
+		if strings.Contains(tok, "..") {
+			return fmt.Errorf("%w: path traversal token %q is not allowed", errLLDBNotAllowed, tok)
+		}
+	}
+
+	switch scope {
+	case "process attach":
+		return validateLLDBProcessAttach(tokens)
+	case "watchpoint set":
+		return validateLLDBWatchpointSet(tokens)
+	}
 
 	policy := lldbAllowedOptions[scope]
 	for i := argStart; i < len(tokens); i++ {
@@ -257,6 +294,199 @@ func validateLLDBCommand(raw string) error {
 		}
 	}
 	return nil
+}
+
+// validateLLDBProcessAttach permits ONLY `process attach --pid <digits>` (or
+// `--pid=<digits>` / `-p <digits>`) with a strictly positive integer PID.
+func validateLLDBProcessAttach(tokens []string) error {
+	var pidStr string
+	switch len(tokens) {
+	case 3:
+		if strings.HasPrefix(tokens[2], "--pid=") {
+			pidStr = strings.TrimPrefix(tokens[2], "--pid=")
+		} else {
+			return fmt.Errorf("%w: process attach only allows --pid <positive_integer>", errLLDBNotAllowed)
+		}
+	case 4:
+		if tokens[2] != "--pid" && tokens[2] != "-p" {
+			return fmt.Errorf("%w: process attach option %q is not allowed (only --pid)", errLLDBNotAllowed, tokens[2])
+		}
+		pidStr = tokens[3]
+	default:
+		return fmt.Errorf("%w: process attach only allows --pid <positive_integer>", errLLDBNotAllowed)
+	}
+	if !reDecimalPID.MatchString(pidStr) {
+		return fmt.Errorf("%w: invalid pid %q for process attach (strict positive integer required)", errLLDBNotAllowed, pidStr)
+	}
+	return nil
+}
+
+// validateLLDBWatchpointSet permits ONLY:
+//
+//	watchpoint set expression [-w read|write|read_write] [-s 1|2|4|8] -- <hex_addr>
+func validateLLDBWatchpointSet(tokens []string) error {
+	if len(tokens) < 5 || tokens[2] != "expression" {
+		return fmt.Errorf("%w: watchpoint set only allows `watchpoint set expression [-w write|read|read_write] [-s 1|2|4|8] -- <hex_addr>`", errLLDBNotAllowed)
+	}
+	i := 3
+	sawDashDash := false
+	for i < len(tokens) {
+		tok := tokens[i]
+		if tok == "--" {
+			sawDashDash = true
+			i++
+			break
+		}
+		switch {
+		case tok == "-w" || tok == "--watch":
+			if i+1 >= len(tokens) {
+				return fmt.Errorf("%w: missing value for %s", errLLDBNotAllowed, tok)
+			}
+			if err := validateWatchMode(tokens[i+1]); err != nil {
+				return err
+			}
+			i += 2
+		case strings.HasPrefix(tok, "--watch="):
+			if err := validateWatchMode(strings.TrimPrefix(tok, "--watch=")); err != nil {
+				return err
+			}
+			i++
+		case tok == "-s" || tok == "--size":
+			if i+1 >= len(tokens) {
+				return fmt.Errorf("%w: missing value for %s", errLLDBNotAllowed, tok)
+			}
+			if err := validateWatchSize(tokens[i+1]); err != nil {
+				return err
+			}
+			i += 2
+		case strings.HasPrefix(tok, "--size="):
+			if err := validateWatchSize(strings.TrimPrefix(tok, "--size=")); err != nil {
+				return err
+			}
+			i++
+		default:
+			return fmt.Errorf("%w: option or argument %q is not allowed in watchpoint set expression", errLLDBNotAllowed, tok)
+		}
+	}
+	if !sawDashDash || i != len(tokens)-1 {
+		return fmt.Errorf("%w: watchpoint set expression requires `-- <hex_addr>` as the sole target", errLLDBNotAllowed)
+	}
+	if !reHexAddr.MatchString(tokens[i]) {
+		return fmt.Errorf("%w: watchpoint address %q must be a strict hex address (0x...)", errLLDBNotAllowed, tokens[i])
+	}
+	return nil
+}
+
+func validateWatchMode(mode string) error {
+	switch mode {
+	case "read", "write", "read_write":
+		return nil
+	default:
+		return fmt.Errorf("%w: invalid watchpoint mode %q (want read, write, or read_write)", errLLDBNotAllowed, mode)
+	}
+}
+
+func validateWatchSize(sz string) error {
+	switch sz {
+	case "1", "2", "4", "8":
+		return nil
+	default:
+		return fmt.Errorf("%w: invalid watchpoint size %q (must be 1, 2, 4, or 8)", errLLDBNotAllowed, sz)
+	}
+}
+
+// ValidateCDBCommand checks one Windows CDB/WinDbg command against a strict
+// read-only inspection allowlist. It refuses shell escapes (.shell), extensions
+// (!), memory/register writes (e*, f, r reg=val, .writemem), scripts, pipes,
+// redirects, and command chaining.
+func ValidateCDBCommand(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return fmt.Errorf("%w: empty command", errLLDBNotAllowed)
+	}
+	if strings.ContainsAny(trimmed, "\r\n\x00`|><;&\\") || strings.Contains(trimmed, "$(") {
+		return fmt.Errorf("%w: %q contains forbidden characters or chaining", errLLDBNotAllowed, raw)
+	}
+	if strings.HasPrefix(trimmed, ".") || strings.HasPrefix(trimmed, "!") {
+		return fmt.Errorf("%w: CDB dot/extension commands (%q) are not allowed", errLLDBNotAllowed, trimmed)
+	}
+	tokens := strings.Fields(trimmed)
+	if len(tokens) == 0 {
+		return fmt.Errorf("%w: empty command", errLLDBNotAllowed)
+	}
+	for _, tok := range tokens {
+		if strings.Contains(tok, "..") || strings.Contains(tok, "=") {
+			return fmt.Errorf("%w: token %q is not allowed in read-only CDB inspection", errLLDBNotAllowed, tok)
+		}
+	}
+	cmd := strings.ToLower(tokens[0])
+	switch cmd {
+	case "k", "kb", "kp", "kv", "kn":
+		if len(tokens) > 2 {
+			return fmt.Errorf("%w: too many arguments for CDB backtrace %q", errLLDBNotAllowed, cmd)
+		}
+		if len(tokens) == 2 && !reCDBDecSmall.MatchString(tokens[1]) && !reCDBHexAddr.MatchString(tokens[1]) {
+			return fmt.Errorf("%w: invalid backtrace depth %q", errLLDBNotAllowed, tokens[1])
+		}
+		return nil
+	case "r":
+		if len(tokens) == 1 {
+			return nil
+		}
+		if len(tokens) == 2 && reCDBRegName.MatchString(tokens[1]) {
+			return nil
+		}
+		return fmt.Errorf("%w: CDB register command only permits read-only `r` or `r <reg>`", errLLDBNotAllowed)
+	case "db", "dw", "dd", "dq", "da", "du", "dps", "dqs":
+		if len(tokens) < 2 || len(tokens) > 3 {
+			return fmt.Errorf("%w: CDB memory read %q requires <hex_addr> [L<count>]", errLLDBNotAllowed, cmd)
+		}
+		if !reCDBHexAddr.MatchString(tokens[1]) {
+			return fmt.Errorf("%w: invalid CDB memory address %q", errLLDBNotAllowed, tokens[1])
+		}
+		if len(tokens) == 3 && !reCDBLengthSpec.MatchString(tokens[2]) {
+			return fmt.Errorf("%w: invalid CDB length spec %q", errLLDBNotAllowed, tokens[2])
+		}
+		return nil
+	case "u", "uf":
+		if len(tokens) < 2 || len(tokens) > 3 {
+			return fmt.Errorf("%w: CDB disassemble %q requires target address or symbol", errLLDBNotAllowed, cmd)
+		}
+		if !reCDBHexAddr.MatchString(tokens[1]) && !reCDBSafeSymbol.MatchString(tokens[1]) {
+			return fmt.Errorf("%w: invalid disassemble target %q", errLLDBNotAllowed, tokens[1])
+		}
+		if len(tokens) == 3 && !reCDBLengthSpec.MatchString(tokens[2]) {
+			return fmt.Errorf("%w: invalid disassemble length %q", errLLDBNotAllowed, tokens[2])
+		}
+		return nil
+	case "lm", "lmf", "lmv", "dv", "bl", "~", "g", "p", "t":
+		if len(tokens) > 1 {
+			return fmt.Errorf("%w: CDB command %q does not accept extra arguments", errLLDBNotAllowed, cmd)
+		}
+		return nil
+	case "x":
+		if len(tokens) != 2 || !reCDBSafeSymbol.MatchString(tokens[1]) {
+			return fmt.Errorf("%w: CDB `x` requires a single safe symbol pattern", errLLDBNotAllowed)
+		}
+		return nil
+	case "bp":
+		if len(tokens) != 2 || (!reCDBHexAddr.MatchString(tokens[1]) && !reCDBSafeSymbol.MatchString(tokens[1])) {
+			return fmt.Errorf("%w: CDB `bp` requires a single address or symbol without command string", errLLDBNotAllowed)
+		}
+		return nil
+	case "bc":
+		if len(tokens) != 2 || (tokens[1] != "*" && !reCDBDecSmall.MatchString(tokens[1])) {
+			return fmt.Errorf("%w: CDB `bc` requires a breakpoint ID or *", errLLDBNotAllowed)
+		}
+		return nil
+	case "ba":
+		if len(tokens) != 3 || !reCDBWatchSize.MatchString(tokens[1]) || !reCDBHexAddr.MatchString(tokens[2]) {
+			return fmt.Errorf("%w: CDB `ba` requires `ba <r|w><1|2|4|8> <hex_addr>`", errLLDBNotAllowed)
+		}
+		return nil
+	default:
+		return fmt.Errorf("%w: CDB command %q is not in the read-only allowlist", errLLDBNotAllowed, tokens[0])
+	}
 }
 
 func isSignedIntLiteral(s string) bool {

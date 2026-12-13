@@ -172,6 +172,26 @@ func byteOrder(endian string) binary.ByteOrder {
 	return binary.LittleEndian
 }
 
+// DecodeStructHex decodes hexStr according to def with optional default
+// endianness ("little"|"big") and pointer size (4 or 8 bytes) applied to fields
+// that do not explicitly specify them.
+func DecodeStructHex(def StructDef, hexStr, endianness string, ptrSize int) ([]DecodedField, error) {
+	cp := def
+	cp.Fields = make([]StructField, len(def.Fields))
+	copy(cp.Fields, def.Fields)
+	defEndian := strings.TrimSpace(endianness)
+	for i := range cp.Fields {
+		cp.Fields[i].Type = NormalizeStructFieldType(cp.Fields[i].Type)
+		if strings.TrimSpace(cp.Fields[i].Endian) == "" && defEndian != "" {
+			cp.Fields[i].Endian = defEndian
+		}
+		if cp.Fields[i].Type == "ptr" && cp.Fields[i].Size == 0 && (ptrSize == 4 || ptrSize == 8) {
+			cp.Fields[i].Size = ptrSize
+		}
+	}
+	return DecodeHexBytes(cp, hexStr)
+}
+
 // DecodeHexBytes decodes hexStr according to def's field layout, supporting
 // little/big endian integers, IEEE754 floats, pointers, booleans, C strings,
 // raw bytes, Protobuf wire inspection, and TLV framing previews.

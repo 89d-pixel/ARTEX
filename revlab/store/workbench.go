@@ -1436,7 +1436,7 @@ func (s *Store) GetReportWorkbenchSnapshot(ctx context.Context, targetID string)
 		})
 		for _, e := range s.mem.researchEntries {
 			if e.TargetID == targetID {
-				snap.ResearchEntries = append(snap.ResearchEntries, e)
+				snap.ResearchEntries = append(snap.ResearchEntries, cloneResearchEntry(e))
 			}
 		}
 		sort.Slice(snap.ResearchEntries, func(i, j int) bool {
@@ -1633,7 +1633,9 @@ ORDER BY created_at ASC, id ASC`, targetID)
 	// 7. Research entries.
 	if err := func() error {
 		rows, err := tx.QueryContext(ctx, `
-SELECT id, target_id, line_id, kind, title, body, source, task_id, created_at, updated_at
+SELECT id, target_id, line_id, kind, title, body, source, task_id,
+       ledger_status, reviewed_by, reviewed_at, applicable_target_id, meta_json,
+       created_at, updated_at
 FROM revlab_research_entries
 WHERE target_id = $1
 ORDER BY created_at ASC, id ASC`, targetID)
@@ -1642,8 +1644,8 @@ ORDER BY created_at ASC, id ASC`, targetID)
 		}
 		defer rows.Close()
 		for rows.Next() {
-			var e ResearchEntryRecord
-			if err := rows.Scan(&e.ID, &e.TargetID, &e.LineID, &e.Kind, &e.Title, &e.Body, &e.Source, &e.TaskID, &e.CreatedAt, &e.UpdatedAt); err != nil {
+			e, err := scanResearchEntryRow(rows)
+			if err != nil {
 				return err
 			}
 			snap.ResearchEntries = append(snap.ResearchEntries, e)

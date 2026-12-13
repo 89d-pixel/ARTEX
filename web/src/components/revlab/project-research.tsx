@@ -5,11 +5,14 @@ import * as React from "react";
 import {
   ArrowDownUpIcon,
   BadgeCheckIcon,
+  CheckCircle2Icon,
   CheckIcon,
+  ClockIcon,
   DownloadIcon,
   FileSearchIcon,
   FlagIcon,
   GitBranchIcon,
+  HistoryIcon,
   LightbulbIcon,
   ListTodoIcon,
   Loader2Icon,
@@ -20,10 +23,13 @@ import {
   QuoteIcon,
   SaveIcon,
   SearchIcon,
+  ShieldAlertIcon,
+  ShieldCheckIcon,
   SparklesIcon,
   Trash2Icon,
   TriangleAlertIcon,
   UploadIcon,
+  WaypointsIcon,
   XIcon,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -34,6 +40,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
+import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Textarea } from "@/components/ui/textarea";
 import { intlLocale, t } from "@/i18n";
 import { cn } from "@/lib/utils";
@@ -43,21 +50,107 @@ import {
   createResearchLine,
   deleteResearchEntry,
   deleteResearchLine,
+  getRevlabResearchEntryReplay,
   importResearchSnapshot,
   updateResearchEntry,
   updateResearchLine,
+  updateRevlabResearchEntryLedger,
 } from "./api";
 import { targetLabel } from "./device-meta";
 import type { LaunchTaskRequest } from "./launch-task-dialog";
 import type {
+  RevlabReplayCitedNode,
   RevlabResearchEntry,
+  RevlabResearchEntryReplay,
   RevlabResearchKind,
+  RevlabResearchLedgerStatus,
   RevlabResearchLine,
   RevlabResearchWorkspace,
   RevlabTarget,
 } from "./types";
 
 const KIND_ORDER: readonly RevlabResearchKind[] = ["fact", "hypothesis", "conflict", "todo", "checkpoint"];
+const LEDGER_STATUS_ORDER: readonly RevlabResearchLedgerStatus[] = [
+  "draft",
+  "evidenced",
+  "reviewed",
+  "conflicted",
+  "stale",
+];
+
+function resolveLedgerStatus(entry: RevlabResearchEntry): RevlabResearchLedgerStatus {
+  const raw = String(entry.ledger_status || entry.status || entry.review_status || "")
+    .trim()
+    .toLowerCase();
+  if (raw === "draft" || raw === "evidenced" || raw === "reviewed" || raw === "conflicted" || raw === "stale") {
+    return raw;
+  }
+  if (entry.kind === "conflict") return "conflicted";
+  if (entry.reviewed_at || entry.reviewed_by) return "reviewed";
+  if (
+    sourceList(entry.source).length > 0 ||
+    (entry.supporting_refs?.length ?? 0) > 0 ||
+    (entry.evidence_refs?.length ?? 0) > 0 ||
+    Boolean(entry.node_id) ||
+    (entry.node_ids?.length ?? 0) > 0 ||
+    (entry.cited_node_ids?.length ?? 0) > 0
+  ) {
+    return "evidenced";
+  }
+  return "draft";
+}
+
+function ledgerStatusMeta(status: RevlabResearchLedgerStatus): {
+  label: string;
+  tone: string;
+  dot: string;
+} {
+  switch (status) {
+    case "reviewed":
+      return {
+        label: t("Reviewed"),
+        tone: "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+        dot: "bg-emerald-500",
+      };
+    case "evidenced":
+      return {
+        label: t("Evidenced"),
+        tone: "border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300",
+        dot: "bg-sky-500",
+      };
+    case "conflicted":
+      return {
+        label: t("Conflicted"),
+        tone: "border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300",
+        dot: "bg-rose-500",
+      };
+    case "stale":
+      return {
+        label: t("Stale"),
+        tone: "border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300",
+        dot: "bg-amber-500",
+      };
+    default:
+      return {
+        label: t("Draft"),
+        tone: "border-border bg-muted/60 text-muted-foreground",
+        dot: "bg-slate-400",
+      };
+  }
+}
+
+function formatDateTimeShort(raw: string | undefined): string {
+  if (!raw) return "";
+  const ms = Date.parse(raw);
+  if (Number.isNaN(ms)) return raw;
+  return new Date(ms).toLocaleString(intlLocale, {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  });
+}
 
 const KIND_STYLE: Record<RevlabResearchKind, { icon: LucideIcon; tone: string; dot: string }> = {
   fact: {
@@ -172,6 +265,7 @@ export interface ProjectResearchProps {
   onWorkspaceChange: (ws: RevlabResearchWorkspace) => void;
   onReload: () => void;
   onLaunchTask: (req: LaunchTaskRequest) => void;
+  onJumpNode?: (nodeId: string) => void;
   focusRequest?: { lineId?: string; entryId?: string; seq: number } | null;
   refreshVersion?: number;
 }
@@ -188,6 +282,7 @@ export function ProjectResearch({
   onWorkspaceChange,
   onReload,
   onLaunchTask,
+  onJumpNode,
   focusRequest = null,
 }: ProjectResearchProps) {
   const lines = React.useMemo(() => workspace?.lines ?? [], [workspace]);
@@ -207,8 +302,18 @@ export function ProjectResearch({
   const [compactComposerOpen, setCompactComposerOpen] = React.useState(false);
   const [compactFilesOpen, setCompactFilesOpen] = React.useState(false);
   const [kindFilter, setKindFilter] = React.useState<string>("all");
+  const [ledgerFilter, setLedgerFilter] = React.useState<"all" | RevlabResearchLedgerStatus>("all");
   const [order, setOrder] = React.useState<"desc" | "asc">("desc");
   const [search, setSearch] = React.useState("");
+  const [reviewingEntryId, setReviewingEntryId] = React.useState<string | null>(null);
+
+  // V2.2 Provenance Replay Drawer state
+  const [replayOpen, setReplayOpen] = React.useState(false);
+  const [replayTargetEntry, setReplayTargetEntry] = React.useState<RevlabResearchEntry | null>(null);
+  const [replayData, setReplayData] = React.useState<RevlabResearchEntryReplay | null>(null);
+  const [replayLoading, setReplayLoading] = React.useState(false);
+  const [replayError, setReplayError] = React.useState<string | null>(null);
+  const replaySeqRef = React.useRef(0);
 
   // Line create / rename state
   const [addingLine, setAddingLine] = React.useState(false);
@@ -284,6 +389,7 @@ export function ProjectResearch({
     }
     setSearch("");
     setKindFilter("all");
+    setLedgerFilter("all");
     setCompactFilesOpen(false);
 
     if (matchedEntry) {
@@ -505,6 +611,71 @@ export function ProjectResearch({
     }
   };
 
+  const handleSetEntryLedgerStatus = async (entry: RevlabResearchEntry, nextStatus: RevlabResearchLedgerStatus) => {
+    setReviewingEntryId(entry.id);
+    try {
+      const updated = await updateRevlabResearchEntryLedger(
+        project.id,
+        entry.id,
+        { status: nextStatus, ledger_status: nextStatus },
+        businessProjectId,
+      );
+      const merged: RevlabResearchEntry = {
+        ...entry,
+        ...updated,
+        status: updated.status || nextStatus,
+        ledger_status: updated.ledger_status || nextStatus,
+      };
+      updateWS(
+        lines.map((l) =>
+          l.id === entry.line_id ? { ...l, entries: l.entries.map((e) => (e.id === entry.id ? merged : e)) } : l,
+        ),
+      );
+      if (replayTargetEntry?.id === entry.id) {
+        setReplayTargetEntry(merged);
+        setReplayData((prev) =>
+          prev
+            ? {
+                ...prev,
+                entry: merged,
+                ledger_status: merged.ledger_status ?? nextStatus,
+                reviewed_by: merged.reviewed_by ?? prev.reviewed_by,
+                reviewed_at: merged.reviewed_at ?? prev.reviewed_at,
+              }
+            : prev,
+        );
+      }
+      toast.success(t("Evidence status updated to {status}", { status: ledgerStatusMeta(nextStatus).label }));
+    } catch (e) {
+      toast.error(
+        t("Failed to update ledger status: {error}", { error: e instanceof Error ? e.message : String(e) }),
+      );
+    } finally {
+      setReviewingEntryId(null);
+    }
+  };
+
+  const handleOpenReplay = async (entry: RevlabResearchEntry) => {
+    const seq = ++replaySeqRef.current;
+    setReplayTargetEntry(entry);
+    setReplayData(null);
+    setReplayError(null);
+    setReplayLoading(true);
+    setReplayOpen(true);
+    try {
+      const res = await getRevlabResearchEntryReplay(project.id, entry.id, businessProjectId);
+      if (replaySeqRef.current !== seq) return;
+      setReplayData(res);
+    } catch (e) {
+      if (replaySeqRef.current !== seq) return;
+      setReplayError(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (replaySeqRef.current === seq) {
+        setReplayLoading(false);
+      }
+    }
+  };
+
   // Cite a file path from the read-only local FileIndex directly into the active entry or composer.
   const handleCiteFile = (relativePath: string) => {
     if (selectedEntry) {
@@ -586,16 +757,17 @@ export function ProjectResearch({
     const raw = activeLine?.entries ?? [];
     return raw
       .filter((e) => kindFilter === "all" || e.kind === kindFilter)
+      .filter((e) => ledgerFilter === "all" || resolveLedgerStatus(e) === ledgerFilter)
       .filter((e) => {
         if (tokens.length === 0) return true;
-        const hay = `${e.title}\n${e.body}\n${e.source}\n${kindMeta(e.kind).label}`.toLowerCase();
+        const hay = `${e.title}\n${e.body}\n${e.source}\n${kindMeta(e.kind).label}\n${ledgerStatusMeta(resolveLedgerStatus(e)).label}`.toLowerCase();
         return tokens.every((tk) => hay.includes(tk));
       })
       .sort((a, b) => {
         const diff = Date.parse(a.created_at) - Date.parse(b.created_at);
         return order === "desc" ? -diff : diff;
       });
-  }, [activeLine, kindFilter, tokens, order]);
+  }, [activeLine, kindFilter, ledgerFilter, tokens, order]);
 
   const dayGroups = React.useMemo(() => {
     const groups: Array<{ key: string; label: string; entries: RevlabResearchEntry[] }> = [];
@@ -629,11 +801,329 @@ export function ProjectResearch({
     return { kindCounts: counts, presentFilterKinds: [...ordered, ...extra] };
   }, [activeLine]);
 
+  const { ledgerCounts, presentLedgerStatuses } = React.useMemo(() => {
+    const counts: Record<RevlabResearchLedgerStatus, number> = {
+      draft: 0,
+      evidenced: 0,
+      reviewed: 0,
+      conflicted: 0,
+      stale: 0,
+    };
+    for (const e of activeLine?.entries ?? []) {
+      const st = resolveLedgerStatus(e);
+      counts[st] += 1;
+    }
+    const presentStatuses = LEDGER_STATUS_ORDER.filter((st) => counts[st] > 0);
+    return { ledgerCounts: counts, presentLedgerStatuses: presentStatuses };
+  }, [activeLine]);
+
   React.useEffect(() => {
     if (kindFilter !== "all" && !(kindCounts[kindFilter] > 0)) {
       setKindFilter("all");
     }
   }, [kindFilter, kindCounts]);
+
+  React.useEffect(() => {
+    if (ledgerFilter !== "all" && !(ledgerCounts[ledgerFilter] > 0)) {
+      setLedgerFilter("all");
+    }
+  }, [ledgerFilter, ledgerCounts]);
+
+  const renderProvenanceReplaySheet = () => {
+    const entry = replayData?.entry ?? replayTargetEntry;
+    const identity = replayData?.target_identity ?? replayData?.target;
+    const displayTargetName = identity?.label || identity?.name || targetLabel(project);
+    const displaySha = identity?.sha256 || project.sha256 || "";
+    const displayFormat = identity?.format || identity?.kind || project.kind;
+    const displayPlatform = identity?.platform || project.platform;
+    const displayTechniques =
+      identity?.detected_techniques?.length
+        ? identity.detected_techniques
+        : project.protection_summary?.detected_techniques ?? [];
+    const displayStatus = entry ? resolveLedgerStatus({ ...entry, ledger_status: replayData?.ledger_status ?? entry.ledger_status }) : "draft";
+    const statusInfo = ledgerStatusMeta(displayStatus);
+    const reviewer = replayData?.reviewed_by || entry?.reviewed_by;
+    const reviewedAt = replayData?.reviewed_at || entry?.reviewed_at;
+    const reviewNote = replayData?.review_note || entry?.review_note;
+    const inheritance =
+      replayData?.inheritance ??
+      (entry?.inherited_from_target_id
+        ? {
+            from_target_id: entry.inherited_from_target_id,
+            from_entry_id: entry.inherited_from_entry_id,
+            match_score: entry.inheritance_score,
+            match_reasons: entry.inheritance_reasons,
+          }
+        : null);
+    const rawCitedNodes = replayData?.cited_nodes ?? replayData?.nodes ?? [];
+    const fallbackNodeIds = [
+      ...(entry?.node_id ? [entry.node_id] : []),
+      ...(entry?.cited_node_ids ?? []),
+      ...(entry?.node_ids ?? []),
+    ].filter((id, idx, arr) => id && arr.indexOf(id) === idx && !rawCitedNodes.some((n) => n.id === id));
+    const citedNodes: RevlabReplayCitedNode[] = [
+      ...rawCitedNodes,
+      ...fallbackNodeIds.map((id): RevlabReplayCitedNode => ({ id, label: id })),
+    ];
+    const timelineEvents = replayData?.timeline_events ?? replayData?.events ?? [];
+    const revisions = replayData?.revisions ?? replayData?.history ?? [];
+
+    return (
+      <Sheet open={replayOpen} onOpenChange={setReplayOpen}>
+        <SheetContent
+          data-testid="provenance-replay-drawer"
+          className="w-full overflow-y-auto sm:max-w-[520px]"
+        >
+          <SheetHeader>
+            <SheetTitle className="flex items-center gap-2 text-sm">
+              <HistoryIcon className="size-4 text-primary" />
+              {t("Evidence Provenance Replay")}
+            </SheetTitle>
+            <SheetDescription className="text-xs">
+              {t("Read-only audit trail of target identity, review stamp, cited CallGraph nodes, and chronological events.")}
+            </SheetDescription>
+          </SheetHeader>
+
+          <div className="flex min-w-0 flex-col gap-3.5 px-4 pb-6 text-xs">
+            {replayLoading && (
+              <div className="flex items-center gap-2 rounded-lg border bg-muted/20 px-3 py-2 text-muted-foreground">
+                <Loader2Icon className="size-3.5 animate-spin" />
+                {t("Loading provenance replay…")}
+              </div>
+            )}
+
+            {replayError && (
+              <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] break-words text-amber-800 dark:text-amber-200">
+                {t("Server replay details unavailable ({error}); showing local evidence snapshot.", {
+                  error: replayError,
+                })}
+              </div>
+            )}
+
+            {/* 1. Target Identity at observation time */}
+            <section className="min-w-0 space-y-1.5 rounded-lg border bg-muted/20 p-3">
+              <div className="text-[11px] font-semibold tracking-wide text-muted-foreground uppercase">
+                1. {t("Target Identity at Observation")}
+              </div>
+              <div className="min-w-0 font-semibold text-foreground break-words">{displayTargetName}</div>
+              <div className="flex flex-wrap gap-1.5 font-mono text-[10.5px] text-muted-foreground">
+                <Badge variant="outline" className="h-5 font-mono text-[10px]">
+                  {displayFormat}
+                </Badge>
+                <Badge variant="outline" className="h-5 font-mono text-[10px]">
+                  {displayPlatform}
+                </Badge>
+                {displaySha && (
+                  <span className="max-w-full truncate rounded border bg-background px-1.5 py-0.5" title={displaySha}>
+                    SHA-256: {displaySha.slice(0, 16)}…
+                  </span>
+                )}
+              </div>
+              {displayTechniques.length > 0 && (
+                <div className="flex flex-wrap gap-1 pt-1">
+                  {displayTechniques.map((tech) => (
+                    <Badge
+                      key={tech.id}
+                      variant="outline"
+                      className={cn(
+                        "h-5 px-1.5 text-[10px]",
+                        tech.status === "detected"
+                          ? "border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300"
+                          : "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+                      )}
+                    >
+                      {tech.label} ({tech.evidence_node_count})
+                    </Badge>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            {/* 2. Entry Statement, Ledger Status, Reviewer Stamp & Inheritance Provenance */}
+            {entry && (
+              <section className="min-w-0 space-y-2 rounded-lg border bg-card p-3">
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <span className="text-[11px] font-semibold tracking-wide text-muted-foreground uppercase">
+                    2. {t("Conclusion & Review Stamp")}
+                  </span>
+                  <span
+                    className={cn(
+                      "inline-flex h-5 items-center gap-1 rounded border px-1.5 text-[10.5px] font-medium",
+                      statusInfo.tone,
+                    )}
+                  >
+                    <span className={cn("size-1.5 rounded-full", statusInfo.dot)} />
+                    {statusInfo.label}
+                  </span>
+                </div>
+                <div className="font-semibold text-foreground break-words">
+                  {entry.title || t("Untitled entry")}
+                </div>
+                {entry.body && (
+                  <p className="whitespace-pre-wrap break-words leading-relaxed text-muted-foreground">
+                    {entry.body}
+                  </p>
+                )}
+                {(reviewer || reviewedAt || reviewNote) && (
+                  <div className="flex flex-wrap items-center gap-1.5 rounded border border-emerald-500/30 bg-emerald-500/5 px-2.5 py-1.5 text-[11px]">
+                    <ShieldCheckIcon className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                    <span className="font-medium text-foreground">
+                      {reviewer || t("Reviewer")}
+                    </span>
+                    {reviewedAt && (
+                      <span className="font-mono text-[10px] text-muted-foreground">
+                        · {formatDateTimeShort(reviewedAt)}
+                      </span>
+                    )}
+                    {reviewNote && (
+                      <span className="w-full break-words text-muted-foreground">{reviewNote}</span>
+                    )}
+                  </div>
+                )}
+                {inheritance && (
+                  <div className="space-y-1 rounded border border-indigo-500/30 bg-indigo-500/5 px-2.5 py-2 text-[11px]">
+                    <div className="flex flex-wrap items-center gap-1.5 font-medium text-indigo-700 dark:text-indigo-300">
+                      <GitBranchIcon className="size-3 shrink-0" />
+                      <span>
+                        {t("Inherited from {source}", {
+                          source: inheritance.from_target_label || inheritance.from_target_id || "—",
+                        })}
+                      </span>
+                      {typeof inheritance.match_score === "number" && (
+                        <Badge variant="secondary" className="h-4 px-1 font-mono text-[10px]">
+                          {Math.round(inheritance.match_score <= 1 ? inheritance.match_score * 100 : inheritance.match_score)}%
+                        </Badge>
+                      )}
+                    </div>
+                    {(inheritance.match_reasons?.length ?? 0) > 0 && (
+                      <div className="flex flex-wrap gap-1">
+                        {inheritance.match_reasons?.map((r, i) => (
+                          <Badge key={i} variant="outline" className="h-4 px-1.5 text-[10px]">
+                            {r}
+                          </Badge>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </section>
+            )}
+
+            {/* 3. Cited CallGraph Nodes */}
+            <section className="min-w-0 space-y-2 rounded-lg border bg-card p-3">
+              <div className="text-[11px] font-semibold tracking-wide text-muted-foreground uppercase">
+                3. {t("Cited CallGraph Nodes")} ({citedNodes.length})
+              </div>
+              {citedNodes.length === 0 ? (
+                <p className="text-[11px] text-muted-foreground">
+                  {t("No CallGraph nodes linked to this entry yet.")}
+                </p>
+              ) : (
+                <div className="flex flex-col gap-1.5">
+                  {citedNodes.map((node) => (
+                    <button
+                      key={node.id}
+                      type="button"
+                      disabled={!onJumpNode}
+                      onClick={() => {
+                        if (!onJumpNode) return;
+                        setReplayOpen(false);
+                        onJumpNode(node.id);
+                      }}
+                      className="flex min-w-0 items-center justify-between gap-2 rounded-md border border-border/60 bg-muted/20 px-2.5 py-1.5 text-left transition-colors hover:border-primary/50 hover:bg-muted/50 disabled:cursor-default"
+                    >
+                      <span className="flex min-w-0 items-center gap-1.5">
+                        <WaypointsIcon className="size-3.5 shrink-0 text-indigo-500" />
+                        <span className="min-w-0 truncate font-mono text-[11px] font-medium text-foreground">
+                          {node.semantic_name || node.label || node.name || node.id}
+                        </span>
+                      </span>
+                      <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                        {node.address || node.layer || t("Jump")}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            {/* 4. Chronological Timeline Events & Revision History */}
+            <section className="min-w-0 space-y-2 rounded-lg border bg-card p-3">
+              <div className="text-[11px] font-semibold tracking-wide text-muted-foreground uppercase">
+                4. {t("Timeline Events & Revision History")}
+              </div>
+              {timelineEvents.length === 0 && revisions.length === 0 ? (
+                <p className="text-[11px] text-muted-foreground">
+                  {t("No recorded timeline events or revisions yet.")}
+                </p>
+              ) : (
+                <div className="space-y-2">
+                  {timelineEvents.length > 0 && (
+                    <div className="space-y-1">
+                      <div className="text-[10.5px] font-medium text-muted-foreground">
+                        {t("Chronological events")} ({timelineEvents.length})
+                      </div>
+                      {timelineEvents.map((ev, idx) => (
+                        <div
+                          key={ev.id || `${ev.seq}-${idx}`}
+                          className="flex min-w-0 items-start gap-2 rounded border border-border/50 bg-muted/20 px-2 py-1.5 text-[11px]"
+                        >
+                          <ClockIcon className="mt-0.5 size-3 shrink-0 text-muted-foreground" />
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-mono text-[10px] text-muted-foreground">#{ev.seq}</span>
+                              <Badge variant="outline" className="h-4 px-1 text-[9.5px]">
+                                {ev.kind}
+                              </Badge>
+                              <span className="min-w-0 truncate font-medium text-foreground">
+                                {ev.title || ev.summary || ev.kind}
+                              </span>
+                            </div>
+                            {ev.created_at && (
+                              <div className="font-mono text-[10px] text-muted-foreground">
+                                {formatDateTimeShort(ev.created_at)}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {revisions.length > 0 && (
+                    <div className="space-y-1">
+                      <div className="text-[10.5px] font-medium text-muted-foreground">
+                        {t("Revision history")} ({revisions.length})
+                      </div>
+                      {revisions.map((rev, idx) => (
+                        <div
+                          key={rev.id || idx}
+                          className="flex min-w-0 flex-col gap-0.5 rounded border border-border/50 bg-muted/20 px-2 py-1.5 text-[11px]"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-1">
+                            <span className="font-medium text-foreground">
+                              {rev.action || rev.status || t("Updated")}
+                              {rev.from_state && rev.to_state ? ` (${rev.from_state} → ${rev.to_state})` : ""}
+                              {(rev.actor || rev.reviewed_by) ? ` · ${rev.actor || rev.reviewed_by}` : ""}
+                            </span>
+                            <span className="font-mono text-[10px] text-muted-foreground">
+                              {formatDateTimeShort(rev.timestamp || rev.created_at)}
+                            </span>
+                          </div>
+                          {(rev.note || rev.summary) && (
+                            <div className="break-words text-muted-foreground">{rev.note || rev.summary}</div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </section>
+          </div>
+        </SheetContent>
+      </Sheet>
+    );
+  };
 
   if (loading && !workspace) {
     return (
@@ -761,39 +1251,77 @@ export function ProjectResearch({
           </div>
 
           {activeLine && (
-            <div className="flex flex-wrap items-center gap-1">
-              <button
-                type="button"
-                onClick={() => setKindFilter("all")}
-                className={cn(
-                  "inline-flex h-5 items-center gap-1 rounded-full border px-1.5 text-[11px]",
-                  kindFilter === "all"
-                    ? "border-primary/40 bg-primary/10 text-foreground"
-                    : "border-transparent text-muted-foreground hover:bg-muted",
-                )}
-              >
-                {t("All")} <span className="tabular-nums">{activeLine.entries.length}</span>
-              </button>
-              {presentFilterKinds.map((kind) => {
-                const km = kindMeta(kind);
-                return (
+            <div className="flex flex-col gap-1">
+              <div className="flex flex-wrap items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => setKindFilter("all")}
+                  className={cn(
+                    "inline-flex h-5 items-center gap-1 rounded-full border px-1.5 text-[11px]",
+                    kindFilter === "all"
+                      ? "border-primary/40 bg-primary/10 text-foreground"
+                      : "border-transparent text-muted-foreground hover:bg-muted",
+                  )}
+                >
+                  {t("All")} <span className="tabular-nums">{activeLine.entries.length}</span>
+                </button>
+                {presentFilterKinds.map((kind) => {
+                  const km = kindMeta(kind);
+                  return (
+                    <button
+                      key={kind}
+                      type="button"
+                      onClick={() => setKindFilter(kind)}
+                      className={cn(
+                        "inline-flex h-5 items-center gap-1 rounded-full border px-1.5 text-[11px]",
+                        kindFilter === kind
+                          ? "border-primary/40 bg-primary/10 text-foreground"
+                          : "border-transparent text-muted-foreground hover:bg-muted",
+                      )}
+                    >
+                      <span className={cn("size-1.5 rounded-full", km.dot)} />
+                      {km.label}
+                      <span className="tabular-nums">{kindCounts[kind] ?? 0}</span>
+                    </button>
+                  );
+                })}
+              </div>
+              {presentLedgerStatuses.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1">
                   <button
-                    key={kind}
                     type="button"
-                    onClick={() => setKindFilter(kind)}
+                    onClick={() => setLedgerFilter("all")}
                     className={cn(
-                      "inline-flex h-5 items-center gap-1 rounded-full border px-1.5 text-[11px]",
-                      kindFilter === kind
+                      "inline-flex h-5 items-center gap-1 rounded-full border px-1.5 text-[10.5px]",
+                      ledgerFilter === "all"
                         ? "border-primary/40 bg-primary/10 text-foreground"
                         : "border-transparent text-muted-foreground hover:bg-muted",
                     )}
                   >
-                    <span className={cn("size-1.5 rounded-full", km.dot)} />
-                    {km.label}
-                    <span className="tabular-nums">{kindCounts[kind] ?? 0}</span>
+                    {t("All statuses")}
                   </button>
-                );
-              })}
+                  {presentLedgerStatuses.map((st) => {
+                    const sm = ledgerStatusMeta(st);
+                    return (
+                      <button
+                        key={st}
+                        type="button"
+                        onClick={() => setLedgerFilter(st)}
+                        className={cn(
+                          "inline-flex h-5 items-center gap-1 rounded-full border px-1.5 text-[10.5px]",
+                          ledgerFilter === st
+                            ? "border-primary/40 bg-primary/10 text-foreground"
+                            : "border-transparent text-muted-foreground hover:bg-muted",
+                        )}
+                      >
+                        <span className={cn("size-1.5 rounded-full", sm.dot)} />
+                        {sm.label}
+                        <span className="tabular-nums">{ledgerCounts[st]}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -845,6 +1373,9 @@ export function ProjectResearch({
                     {group.entries.map((entry) => {
                       const meta = kindMeta(entry.kind);
                       const Icon = meta.icon;
+                      const ledgerStatus = resolveLedgerStatus(entry);
+                      const statusMeta = ledgerStatusMeta(ledgerStatus);
+                      const isReviewing = reviewingEntryId === entry.id;
                       const selected = entry.id === selectedEntry?.id;
                       const focused = entry.id === focusedEntryId;
                       const sources = sourceList(entry.source);
@@ -877,6 +1408,15 @@ export function ProjectResearch({
                               >
                                 <Icon className="size-3" />
                                 {meta.label}
+                              </span>
+                              <span
+                                className={cn(
+                                  "inline-flex h-5 shrink-0 items-center gap-1 rounded border px-1.5 text-[10px] font-medium",
+                                  statusMeta.tone,
+                                )}
+                              >
+                                <span className={cn("size-1.5 rounded-full", statusMeta.dot)} />
+                                {statusMeta.label}
                               </span>
                               <span
                                 className="min-w-0 flex-1 truncate text-xs font-semibold"
@@ -912,6 +1452,49 @@ export function ProjectResearch({
                               </div>
                             )}
                           </button>
+
+                          {/* Compact Ledger Review & Replay Controls */}
+                          <div className="flex min-w-0 flex-wrap items-center gap-1 border-t border-border/40 pt-1">
+                            <Button
+                              size="sm"
+                              variant={ledgerStatus === "reviewed" ? "secondary" : "ghost"}
+                              className="h-5 gap-1 px-1.5 text-[10px]"
+                              disabled={isReviewing}
+                              onClick={() => void handleSetEntryLedgerStatus(entry, "reviewed")}
+                            >
+                              <CheckCircle2Icon className="size-2.5 text-emerald-600 dark:text-emerald-400" />
+                              {t("Reviewed")}
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant={ledgerStatus === "conflicted" ? "secondary" : "ghost"}
+                              className="h-5 gap-1 px-1.5 text-[10px]"
+                              disabled={isReviewing}
+                              onClick={() => void handleSetEntryLedgerStatus(entry, "conflicted")}
+                            >
+                              <ShieldAlertIcon className="size-2.5 text-rose-600 dark:text-rose-400" />
+                              {t("Conflicted")}
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant={ledgerStatus === "stale" ? "secondary" : "ghost"}
+                              className="h-5 gap-1 px-1.5 text-[10px]"
+                              disabled={isReviewing}
+                              onClick={() => void handleSetEntryLedgerStatus(entry, "stale")}
+                            >
+                              <ClockIcon className="size-2.5 text-amber-600 dark:text-amber-400" />
+                              {t("Stale")}
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              className="ml-auto h-5 gap-1 px-1.5 text-[10px]"
+                              onClick={() => void handleOpenReplay(entry)}
+                            >
+                              <HistoryIcon className="size-2.5" />
+                              {t("Replay")}
+                            </Button>
+                          </div>
 
                           {selected && selectedEntry && (
                             <div className="flex min-w-0 flex-col gap-2 border-t pt-2">
@@ -1048,6 +1631,7 @@ export function ProjectResearch({
             )}
           </div>
         )}
+        {renderProvenanceReplaySheet()}
       </div>
     );
   }
@@ -1388,49 +1972,90 @@ export function ProjectResearch({
                 </div>
               </div>
 
-              {/* Filter bar */}
-              <div className="flex flex-wrap items-center gap-1 border-b px-3 py-2">
-                <button
-                  type="button"
-                  onClick={() => setKindFilter("all")}
-                  className={cn(
-                    "inline-flex h-6 items-center gap-1 rounded-full border px-2 text-xs",
-                    kindFilter === "all"
-                      ? "border-primary/40 bg-primary/10 text-foreground"
-                      : "border-transparent text-muted-foreground hover:bg-muted",
-                  )}
-                >
-                  {t("All")} <span className="tabular-nums">{activeLine.entries.length}</span>
-                </button>
-                {presentFilterKinds.map((kind) => {
-                  const km = kindMeta(kind);
-                  return (
+              {/* Filter bar: Entry Kinds + Dynamic Evidence Ledger Statuses */}
+              <div className="flex flex-col gap-1.5 border-b px-3 py-2">
+                <div className="flex flex-wrap items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setKindFilter("all")}
+                    className={cn(
+                      "inline-flex h-6 items-center gap-1 rounded-full border px-2 text-xs",
+                      kindFilter === "all"
+                        ? "border-primary/40 bg-primary/10 text-foreground"
+                        : "border-transparent text-muted-foreground hover:bg-muted",
+                    )}
+                  >
+                    {t("All")} <span className="tabular-nums">{activeLine.entries.length}</span>
+                  </button>
+                  {presentFilterKinds.map((kind) => {
+                    const km = kindMeta(kind);
+                    return (
+                      <button
+                        key={kind}
+                        type="button"
+                        onClick={() => setKindFilter(kind)}
+                        className={cn(
+                          "inline-flex h-6 items-center gap-1 rounded-full border px-2 text-xs",
+                          kindFilter === kind
+                            ? "border-primary/40 bg-primary/10 text-foreground"
+                            : "border-transparent text-muted-foreground hover:bg-muted",
+                        )}
+                      >
+                        <span className={cn("size-1.5 rounded-full", km.dot)} />
+                        {km.label}
+                        <span className="tabular-nums">{kindCounts[kind] ?? 0}</span>
+                      </button>
+                    );
+                  })}
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="ml-auto h-6 px-2 text-xs"
+                    onClick={() => setOrder((o) => (o === "desc" ? "asc" : "desc"))}
+                  >
+                    <ArrowDownUpIcon className="size-3" />
+                    {order === "desc" ? t("Newest first") : t("Oldest first")}
+                  </Button>
+                </div>
+                {presentLedgerStatuses.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1">
+                    <span className="mr-0.5 text-[10.5px] font-medium text-muted-foreground">
+                      {t("Evidence ledger")}:
+                    </span>
                     <button
-                      key={kind}
                       type="button"
-                      onClick={() => setKindFilter(kind)}
+                      onClick={() => setLedgerFilter("all")}
                       className={cn(
-                        "inline-flex h-6 items-center gap-1 rounded-full border px-2 text-xs",
-                        kindFilter === kind
+                        "inline-flex h-5 items-center gap-1 rounded-full border px-2 text-[11px]",
+                        ledgerFilter === "all"
                           ? "border-primary/40 bg-primary/10 text-foreground"
                           : "border-transparent text-muted-foreground hover:bg-muted",
                       )}
                     >
-                      <span className={cn("size-1.5 rounded-full", km.dot)} />
-                      {km.label}
-                      <span className="tabular-nums">{kindCounts[kind] ?? 0}</span>
+                      {t("All statuses")}
                     </button>
-                  );
-                })}
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  className="ml-auto h-6 px-2 text-xs"
-                  onClick={() => setOrder((o) => (o === "desc" ? "asc" : "desc"))}
-                >
-                  <ArrowDownUpIcon className="size-3" />
-                  {order === "desc" ? t("Newest first") : t("Oldest first")}
-                </Button>
+                    {presentLedgerStatuses.map((st) => {
+                      const sm = ledgerStatusMeta(st);
+                      return (
+                        <button
+                          key={st}
+                          type="button"
+                          onClick={() => setLedgerFilter(st)}
+                          className={cn(
+                            "inline-flex h-5 items-center gap-1 rounded-full border px-2 text-[11px]",
+                            ledgerFilter === st
+                              ? "border-primary/40 bg-primary/10 text-foreground"
+                              : "border-transparent text-muted-foreground hover:bg-muted",
+                          )}
+                        >
+                          <span className={cn("size-1.5 rounded-full", sm.dot)} />
+                          {sm.label}
+                          <span className="tabular-nums">{ledgerCounts[st]}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
 
               {/* Timeline */}
@@ -1450,18 +2075,16 @@ export function ProjectResearch({
                           {group.entries.map((entry) => {
                             const meta = kindMeta(entry.kind);
                             const Icon = meta.icon;
+                            const ledgerStatus = resolveLedgerStatus(entry);
+                            const statusMeta = ledgerStatusMeta(ledgerStatus);
+                            const isReviewing = reviewingEntryId === entry.id;
                             const selected = entry.id === selectedEntry?.id;
                             const focused = entry.id === focusedEntryId;
                             const sources = sourceList(entry.source);
                             return (
-                              <button
+                              <div
                                 key={entry.id}
                                 data-research-entry-id={entry.id}
-                                type="button"
-                                onClick={() => {
-                                  setSelectedEntryId(entry.id);
-                                  setSideTab("detail");
-                                }}
                                 className={cn(
                                   "flex flex-col gap-1.5 rounded-lg border p-2.5 text-left transition-all",
                                   focused
@@ -1473,47 +2096,124 @@ export function ProjectResearch({
                                         : "hover:bg-muted/40",
                                 )}
                               >
-                                <div className="flex items-center gap-2">
-                                  <span
-                                    className={cn(
-                                      "inline-flex h-5 items-center gap-1 rounded border px-1.5 text-[11px] font-medium",
-                                      meta.tone,
-                                    )}
-                                  >
-                                    <Icon className="size-3" />
-                                    {meta.label}
-                                  </span>
-                                  <span className="min-w-0 flex-1 truncate text-xs font-semibold">
-                                    {entry.title || t("Untitled entry")}
-                                  </span>
-                                  <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
-                                    {timeFmt.format(new Date(Date.parse(entry.created_at) || Date.now()))}
-                                  </span>
-                                </div>
-                                {entry.body && (
-                                  <p className="line-clamp-3 whitespace-pre-wrap text-xs leading-relaxed text-muted-foreground">
-                                    {entry.body}
-                                  </p>
-                                )}
-                                {sources.length > 0 && (
-                                  <div className="flex flex-wrap gap-1 pt-0.5">
-                                    {sources.slice(0, 3).map((src) => (
-                                      <Badge
-                                        key={src}
-                                        variant="outline"
-                                        className="max-w-full truncate font-mono text-[10px]"
-                                      >
-                                        {src}
-                                      </Badge>
-                                    ))}
-                                    {sources.length > 3 && (
-                                      <Badge variant="secondary" className="text-[10px]">
-                                        +{sources.length - 3}
-                                      </Badge>
-                                    )}
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedEntryId(entry.id);
+                                    setSideTab("detail");
+                                  }}
+                                  className="flex min-w-0 flex-col gap-1.5 text-left"
+                                >
+                                  <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                                    <span
+                                      className={cn(
+                                        "inline-flex h-5 shrink-0 items-center gap-1 rounded border px-1.5 text-[11px] font-medium",
+                                        meta.tone,
+                                      )}
+                                    >
+                                      <Icon className="size-3" />
+                                      {meta.label}
+                                    </span>
+                                    <span
+                                      className={cn(
+                                        "inline-flex h-5 shrink-0 items-center gap-1 rounded border px-1.5 text-[10.5px] font-medium",
+                                        statusMeta.tone,
+                                      )}
+                                    >
+                                      <span className={cn("size-1.5 rounded-full", statusMeta.dot)} />
+                                      {statusMeta.label}
+                                    </span>
+                                    <span className="min-w-0 flex-1 truncate text-xs font-semibold">
+                                      {entry.title || t("Untitled entry")}
+                                    </span>
+                                    <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                                      {timeFmt.format(new Date(Date.parse(entry.created_at) || Date.now()))}
+                                    </span>
                                   </div>
-                                )}
-                              </button>
+                                  {entry.body && (
+                                    <p className="line-clamp-3 whitespace-pre-wrap break-words text-xs leading-relaxed text-muted-foreground">
+                                      {entry.body}
+                                    </p>
+                                  )}
+                                  {sources.length > 0 && (
+                                    <div className="flex flex-wrap gap-1 pt-0.5">
+                                      {sources.slice(0, 3).map((src) => (
+                                        <Badge
+                                          key={src}
+                                          variant="outline"
+                                          className="max-w-full truncate font-mono text-[10px]"
+                                        >
+                                          {src}
+                                        </Badge>
+                                      ))}
+                                      {sources.length > 3 && (
+                                        <Badge variant="secondary" className="text-[10px]">
+                                          +{sources.length - 3}
+                                        </Badge>
+                                      )}
+                                    </div>
+                                  )}
+                                </button>
+
+                                {/* Evidence Ledger Review & Provenance Replay Bar */}
+                                <div className="flex min-w-0 flex-wrap items-center gap-1.5 border-t border-border/40 pt-1.5">
+                                  {(entry.reviewed_by || entry.reviewed_at) && (
+                                    <Badge
+                                      variant="outline"
+                                      className="h-5 gap-1 border-emerald-500/35 bg-emerald-500/5 px-1.5 text-[10px] text-emerald-700 dark:text-emerald-300"
+                                    >
+                                      <ShieldCheckIcon className="size-2.5" />
+                                      {entry.reviewed_by || t("Reviewed")}
+                                      {entry.reviewed_at ? ` · ${formatDateTimeShort(entry.reviewed_at)}` : ""}
+                                    </Badge>
+                                  )}
+                                  <div className="ml-auto flex flex-wrap items-center gap-1">
+                                    <Button
+                                      size="sm"
+                                      variant={ledgerStatus === "reviewed" ? "secondary" : "ghost"}
+                                      className="h-6 gap-1 px-1.5 text-[10.5px]"
+                                      disabled={isReviewing}
+                                      onClick={() => void handleSetEntryLedgerStatus(entry, "reviewed")}
+                                    >
+                                      {isReviewing ? (
+                                        <Loader2Icon className="size-3 animate-spin" />
+                                      ) : (
+                                        <CheckCircle2Icon className="size-3 text-emerald-600 dark:text-emerald-400" />
+                                      )}
+                                      {t("Mark reviewed")}
+                                    </Button>
+                                    <Button
+                                      size="sm"
+                                      variant={ledgerStatus === "conflicted" ? "secondary" : "ghost"}
+                                      className="h-6 gap-1 px-1.5 text-[10.5px]"
+                                      disabled={isReviewing}
+                                      onClick={() => void handleSetEntryLedgerStatus(entry, "conflicted")}
+                                    >
+                                      <ShieldAlertIcon className="size-3 text-rose-600 dark:text-rose-400" />
+                                      {t("Mark conflicted")}
+                                    </Button>
+                                    <Button
+                                      size="sm"
+                                      variant={ledgerStatus === "stale" ? "secondary" : "ghost"}
+                                      className="h-6 gap-1 px-1.5 text-[10.5px]"
+                                      disabled={isReviewing}
+                                      onClick={() => void handleSetEntryLedgerStatus(entry, "stale")}
+                                    >
+                                      <ClockIcon className="size-3 text-amber-600 dark:text-amber-400" />
+                                      {t("Mark stale")}
+                                    </Button>
+                                    <Button
+                                      size="sm"
+                                      variant="outline"
+                                      className="h-6 gap-1 px-2 text-[10.5px]"
+                                      onClick={() => void handleOpenReplay(entry)}
+                                    >
+                                      <HistoryIcon className="size-3" />
+                                      {t("View provenance replay")}
+                                    </Button>
+                                  </div>
+                                </div>
+                              </div>
                             );
                           })}
                         </div>
@@ -1677,6 +2377,7 @@ export function ProjectResearch({
           </div>
         </aside>
       </div>
+      {renderProvenanceReplaySheet()}
     </div>
   );
 }

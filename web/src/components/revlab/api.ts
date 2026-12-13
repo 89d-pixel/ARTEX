@@ -45,10 +45,14 @@ import type {
   RevlabHostToolConfigUpdate,
   RevlabInstallResult,
   RevlabLaunchProjectTaskResult,
+  RevlabLiveMemoryReadRequest,
+  RevlabLiveMemoryReadResult,
   RevlabProjectObjectRole,
   RevlabProjectTask,
   RevlabPullApkResult,
   RevlabResearchEntry,
+  RevlabResearchEntryReplay,
+  RevlabResearchEntryReviewPayload,
   RevlabResearchImportResult,
   RevlabResearchKind,
   RevlabResearchLine,
@@ -57,6 +61,9 @@ import type {
   RevlabStatus,
   RevlabSymbolInheritResult,
   RevlabSymbolMapping,
+  RevlabVersionInheritanceApplyPayload,
+  RevlabVersionInheritanceApplyResult,
+  RevlabVersionInheritancePreview,
   RevlabAdapterImportResult,
   RevlabAIContextResponse,
   RevlabBaselineRecord,
@@ -938,6 +945,35 @@ export async function importResearchSnapshot(
   );
 }
 
+export async function updateRevlabResearchEntryLedger(
+  targetId: string,
+  entryId: string,
+  payload: RevlabResearchEntryReviewPayload,
+  projectId?: string,
+): Promise<RevlabResearchEntry> {
+  const nextStatus = payload.status ?? payload.ledger_status;
+  return revlabJson<RevlabResearchEntry>(
+    `/targets/${enc(targetId)}/research/entries/${enc(entryId)}/review${researchProjectQuery(projectId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify({
+        ...payload,
+        ...(nextStatus ? { status: nextStatus, ledger_status: nextStatus } : {}),
+      }),
+    },
+  );
+}
+
+export async function getRevlabResearchEntryReplay(
+  targetId: string,
+  entryId: string,
+  projectId?: string,
+): Promise<RevlabResearchEntryReplay> {
+  return revlabJson<RevlabResearchEntryReplay>(
+    `/targets/${enc(targetId)}/research/entries/${enc(entryId)}/replay${researchProjectQuery(projectId)}`,
+  );
+}
+
 // ---------- Multi-object business projects & version diff ----------
 
 export async function listBusinessProjects(): Promise<RevlabBusinessProject[]> {
@@ -1005,6 +1041,74 @@ export async function detachBusinessProjectObject(projectId: string, targetId: s
 export async function diffTargets(projectId: string, baseId: string, headId: string): Promise<RevlabTargetDiff> {
   const params = new URLSearchParams({ base: baseId, head: headId });
   return revlabJson<RevlabTargetDiff>(`/projects/${enc(projectId || "compare")}/diff?${params.toString()}`);
+}
+
+export async function getRevlabVersionInheritance(
+  projectId: string,
+  fromTargetId: string,
+  toTargetId: string,
+): Promise<RevlabVersionInheritancePreview> {
+  const params = new URLSearchParams({
+    from: fromTargetId,
+    to: toTargetId,
+    from_target_id: fromTargetId,
+    to_target_id: toTargetId,
+  });
+  const raw = await revlabJson<
+    Partial<RevlabVersionInheritancePreview> & {
+      buckets?: Partial<Pick<RevlabVersionInheritancePreview, "reusable" | "needs_confirm" | "invalidated" | "new_findings">>;
+    }
+  >(`/projects/${enc(projectId || "compare")}/inheritance?${params.toString()}`);
+  const reusable = Array.isArray(raw?.reusable)
+    ? raw.reusable
+    : Array.isArray(raw?.buckets?.reusable)
+      ? raw.buckets.reusable
+      : [];
+  const needsConfirm = Array.isArray(raw?.needs_confirm)
+    ? raw.needs_confirm
+    : Array.isArray(raw?.buckets?.needs_confirm)
+      ? raw.buckets.needs_confirm
+      : [];
+  const invalidated = Array.isArray(raw?.invalidated)
+    ? raw.invalidated
+    : Array.isArray(raw?.buckets?.invalidated)
+      ? raw.buckets.invalidated
+      : [];
+  const newFindings = Array.isArray(raw?.new_findings)
+    ? raw.new_findings
+    : Array.isArray(raw?.buckets?.new_findings)
+      ? raw.buckets.new_findings
+      : [];
+  return {
+    project_id: raw?.project_id ?? projectId,
+    from_target_id: raw?.from_target_id ?? fromTargetId,
+    to_target_id: raw?.to_target_id ?? toTargetId,
+    from_label: raw?.from_label,
+    to_label: raw?.to_label,
+    summary: raw?.summary ?? {
+      reusable: reusable.length,
+      needs_confirm: needsConfirm.length,
+      invalidated: invalidated.length,
+      new_findings: newFindings.length,
+    },
+    reusable,
+    needs_confirm: needsConfirm,
+    invalidated,
+    new_findings: newFindings,
+  };
+}
+
+export async function applyRevlabVersionInheritance(
+  projectId: string,
+  payload: RevlabVersionInheritanceApplyPayload,
+): Promise<RevlabVersionInheritanceApplyResult> {
+  return revlabJson<RevlabVersionInheritanceApplyResult>(
+    `/projects/${enc(projectId || "compare")}/inheritance/apply`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+  );
 }
 
 // ---------- Code / decompilation reader & semantic symbol mappings ----------
@@ -1239,6 +1343,16 @@ export async function decodeTargetStruct(
   });
 }
 
+export async function readRevlabLiveMemory(
+  targetId: string,
+  payload: RevlabLiveMemoryReadRequest,
+): Promise<RevlabLiveMemoryReadResult> {
+  return revlabJson<RevlabLiveMemoryReadResult>(`/targets/${enc(targetId)}/memory/read`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
 export async function importAdapterSymbols(
   targetId: string,
   adapter: "unity_il2cpp" | "unreal_sdk" | "lua" | "quickjs" | "v8",
@@ -1457,6 +1571,8 @@ export const revlabApi = {
   updateResearchEntry,
   deleteResearchEntry,
   importResearchSnapshot,
+  updateRevlabResearchEntryLedger,
+  getRevlabResearchEntryReplay,
   listBusinessProjects,
   createBusinessProject,
   updateBusinessProject,
@@ -1464,6 +1580,8 @@ export const revlabApi = {
   attachBusinessProjectObject,
   detachBusinessProjectObject,
   diffTargets,
+  getRevlabVersionInheritance,
+  applyRevlabVersionInheritance,
   getCodeTree,
   getCodeFile,
   listSymbols,
@@ -1506,6 +1624,7 @@ export const revlabApi = {
   upsertTargetStruct,
   deleteTargetStruct,
   decodeTargetStruct,
+  readRevlabLiveMemory,
   importAdapterSymbols,
   exportToolBridge,
   importToolBridge,

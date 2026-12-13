@@ -744,6 +744,8 @@ export type RevlabResearchKind = "fact" | "hypothesis" | "conflict" | "todo" | "
 
 export type RevlabResearchLineStatus = "active" | "archived" | "merged";
 
+export type RevlabResearchLedgerStatus = "draft" | "evidenced" | "reviewed" | "conflicted" | "stale";
+
 export interface RevlabResearchEntry {
   id: string;
   target_id: string;
@@ -755,6 +757,100 @@ export interface RevlabResearchEntry {
   task_id?: number;
   created_at: string;
   updated_at: string;
+  /** Commercial Evidence Ledger status (V2.2). */
+  status?: RevlabResearchLedgerStatus | string;
+  ledger_status?: RevlabResearchLedgerStatus | string;
+  review_status?: RevlabResearchLedgerStatus | string;
+  reviewed_by?: string;
+  reviewed_at?: string;
+  review_note?: string;
+  node_id?: string;
+  node_ids?: string[];
+  cited_node_ids?: string[];
+  supporting_refs?: string[];
+  contradicting_refs?: string[];
+  evidence_refs?: string[];
+  inherited_from_target_id?: string;
+  inherited_from_entry_id?: string;
+  inheritance_score?: number;
+  inheritance_reasons?: string[];
+  meta?: Record<string, unknown>;
+}
+
+export interface RevlabResearchEntryReviewPayload {
+  status?: RevlabResearchLedgerStatus;
+  ledger_status?: RevlabResearchLedgerStatus;
+  reviewed_by?: string;
+  review_note?: string;
+  note?: string;
+}
+
+export interface RevlabReplayTargetIdentity {
+  id?: string;
+  target_id?: string;
+  name?: string;
+  label?: string;
+  filename?: string;
+  sha256?: string;
+  kind?: string;
+  format?: string;
+  platform?: string;
+  arch?: string;
+  package_name?: string;
+  detected_techniques?: RevlabProtectionTechniqueSummary[];
+}
+
+export interface RevlabReplayCitedNode {
+  id: string;
+  label?: string;
+  name?: string;
+  semantic_name?: string;
+  language?: string;
+  layer?: string;
+  address?: string;
+  hit_count?: number;
+}
+
+export interface RevlabReplayRevision {
+  id?: string;
+  version?: number;
+  action?: string;
+  status?: string;
+  from_state?: string;
+  to_state?: string;
+  actor?: string;
+  reviewed_by?: string;
+  note?: string;
+  summary?: string;
+  timestamp?: string;
+  created_at?: string;
+}
+
+export interface RevlabResearchEntryReplay {
+  target_id?: string;
+  entry_id?: string;
+  target?: RevlabReplayTargetIdentity;
+  target_identity?: RevlabReplayTargetIdentity;
+  entry: RevlabResearchEntry;
+  line_title?: string;
+  ledger_status?: RevlabResearchLedgerStatus | string;
+  reviewed_by?: string;
+  reviewed_at?: string;
+  review_note?: string;
+  inheritance?: {
+    from_target_id?: string;
+    from_target_label?: string;
+    from_entry_id?: string;
+    match_score?: number;
+    match_reasons?: string[];
+    inherited_at?: string;
+  } | null;
+  cited_nodes?: RevlabReplayCitedNode[];
+  nodes?: RevlabReplayCitedNode[];
+  timeline_events?: RevlabTimelineEvent[];
+  events?: RevlabTimelineEvent[];
+  revisions?: RevlabReplayRevision[];
+  history?: RevlabReplayRevision[];
 }
 
 export interface RevlabResearchLine {
@@ -1156,6 +1252,20 @@ export interface RevlabStructRecord {
   updated_at?: string;
 }
 
+export interface RevlabPointerPreview {
+  offset?: number;
+  field_offset?: number;
+  field_name?: string;
+  address?: string;
+  target_addr?: string;
+  symbol?: string;
+  module_offset?: string;
+  hex_preview?: string;
+  ascii_preview?: string;
+  readable?: boolean;
+  error?: string;
+}
+
 export interface RevlabDecodedField {
   offset: number;
   name: string;
@@ -1164,6 +1274,10 @@ export interface RevlabDecodedField {
   value: string;
   confidence?: number;
   warning?: string;
+  target_address?: string;
+  pointer_target?: string;
+  module_offset?: string;
+  pointer_preview?: RevlabPointerPreview;
 }
 
 export interface RevlabStructDecodeResult {
@@ -1171,6 +1285,51 @@ export interface RevlabStructDecodeResult {
   fields: RevlabDecodedField[];
   c_header: string;
   python_struct: string;
+}
+
+export interface RevlabLiveMemoryReadRequest {
+  address: string;
+  size: number;
+  host_id?: string;
+  device_id?: string;
+  pid?: number;
+  package?: string;
+  package_name?: string;
+  process?: string;
+  process_name?: string;
+  endian?: "little" | "big";
+  pointer_size?: 4 | 8;
+  ptr_size?: 4 | 8;
+  deref_offsets?: number[];
+  struct_id?: string;
+  struct_def?: Partial<RevlabStructRecord>;
+  follow_pointers?: boolean;
+}
+
+export interface RevlabLiveMemoryReadResult {
+  ok?: boolean;
+  target_id?: string;
+  host_id?: string;
+  device_id?: string;
+  pid?: number;
+  process?: string;
+  address?: string;
+  resolved_address?: string;
+  module_offset?: string;
+  module?: string;
+  module_name?: string;
+  offset?: number | string;
+  size: number;
+  hex: string;
+  ascii_preview?: string;
+  raw_base64?: string;
+  backend?: string;
+  timestamp?: string | number;
+  read_at?: string | number;
+  pointer_previews?: Record<string, RevlabPointerPreview> | RevlabPointerPreview[];
+  decoded?: RevlabStructDecodeResult;
+  warnings?: string[];
+  error?: string;
 }
 
 export interface RevlabAdapterImportResult {
@@ -1344,7 +1503,18 @@ export interface RevlabRegressionResult {
     added_nodes?: string[];
     removed_nodes?: string[];
     changed_nodes?: string[];
-    migrated_nodes?: Array<{ old_node_id: string; new_node_id: string; old_id?: string; new_id?: string; reason: string }>;
+    migrated_nodes?: Array<{
+      old_node_id: string;
+      new_node_id: string;
+      old_id?: string;
+      new_id?: string;
+      name?: string;
+      reason: string;
+      confidence?: number;
+      match_score?: number;
+      match_reasons?: string[];
+      needs_review?: boolean;
+    }>;
     added_flows?: string[];
     removed_flows?: string[];
     stale_evidence_ids?: string[];
@@ -1389,6 +1559,80 @@ export interface RevlabDiffMigratedNode {
   new_id?: string;
   name?: string;
   reason?: string;
+  match_score?: number;
+  match_reasons?: string[];
+  needs_review?: boolean;
+}
+
+export type RevlabInheritanceBucket = "reusable" | "needs_confirm" | "invalidated" | "new_findings";
+
+export interface RevlabInheritanceItem {
+  id: string;
+  item_kind?: "symbol" | "research_entry" | "struct" | "node" | string;
+  item_type?: "research_entry" | "semantic_name" | "struct_binding" | "new_node" | string;
+  bucket?: RevlabInheritanceBucket | string;
+  title?: string;
+  name?: string;
+  semantic_name?: string;
+  old_node_id?: string;
+  new_node_id?: string;
+  source_node_id?: string;
+  target_node_id?: string;
+  entry_id?: string;
+  source_entry_id?: string;
+  symbol_id?: string;
+  struct_id?: string;
+  line_id?: string;
+  summary?: string;
+  reason?: string;
+  confidence?: number;
+  match_score?: number;
+  match_reasons?: string[];
+  needs_review?: boolean;
+  old_status?: string;
+  recommended_status?: string;
+  target_status?: RevlabResearchLedgerStatus | string;
+}
+
+export interface RevlabVersionInheritancePreview {
+  project_id?: string;
+  from_target_id: string;
+  to_target_id: string;
+  from_label?: string;
+  to_label?: string;
+  summary?: {
+    reusable?: number;
+    needs_confirm?: number;
+    invalidated?: number;
+    new_findings?: number;
+  };
+  reusable: RevlabInheritanceItem[];
+  needs_confirm: RevlabInheritanceItem[];
+  invalidated: RevlabInheritanceItem[];
+  new_findings: RevlabInheritanceItem[];
+}
+
+export interface RevlabVersionInheritanceApplyPayload {
+  from_target_id: string;
+  to_target_id: string;
+  item_ids?: string[];
+  symbol_ids?: string[];
+  entry_ids?: string[];
+  include_needs_confirm?: boolean;
+  items?: Array<{ id: string; item_kind?: string; bucket?: string }>;
+}
+
+export interface RevlabVersionInheritanceApplyResult {
+  ok?: boolean;
+  project_id?: string;
+  from_target_id?: string;
+  to_target_id?: string;
+  applied_count?: number;
+  inherited_symbols?: number;
+  inherited_entries?: number;
+  needs_review_count?: number;
+  skipped_count?: number;
+  warnings?: string[];
 }
 
 export interface RevlabDiffOverlay {

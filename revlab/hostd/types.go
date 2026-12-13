@@ -60,6 +60,14 @@ type Config struct {
 	// hostd invokes (adb, emulator CLIs, docker, debuggers). Tests use it to
 	// assert the exact argv without real binaries; production leaves it nil.
 	CommandRunner func(ctx context.Context, req ToolExecRequest) (ToolExecResult, error) `json:"-"`
+
+	// DebugSessionIdleTTL expires idle managed debugger sessions (default 10m).
+	DebugSessionIdleTTL time.Duration `json:"debug_session_idle_ttl,omitempty"`
+	// MaxDebugSessions caps concurrent managed debugger sessions (default 8).
+	MaxDebugSessions int `json:"max_debug_sessions,omitempty"`
+	// DebugSessionFactory optionally overrides interactive debugger spawning
+	// (used by tests to inject deterministic mock sessions).
+	DebugSessionFactory DebugSessionFactory `json:"-"`
 }
 
 // ProbeResult is the full host capability snapshot returned by Probe and

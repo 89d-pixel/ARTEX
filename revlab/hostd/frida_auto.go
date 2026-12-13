@@ -129,43 +129,65 @@ type FridaTraceTarget struct {
 
 // FridaTraceRequest is the body of POST /v1/devices/{id}/frida/trace.
 type FridaTraceRequest struct {
-	Mode            string             `json:"mode,omitempty"`
-	DiffPhase       string             `json:"diff_phase,omitempty"`
-	Package         string             `json:"package"`
-	Targets         []FridaTraceTarget `json:"targets,omitempty"`
-	DurationSec     int                `json:"duration_sec,omitempty"`
-	LaunchIfStopped bool               `json:"launch_if_stopped,omitempty"`
+	Mode                   string             `json:"mode,omitempty"`
+	DiffPhase              string             `json:"diff_phase,omitempty"`
+	Package                string             `json:"package"`
+	Targets                []FridaTraceTarget `json:"targets,omitempty"`
+	DurationSec            int                `json:"duration_sec,omitempty"`
+	LaunchIfStopped        bool               `json:"launch_if_stopped,omitempty"`
+	CaptureBacktrace       bool               `json:"capture_backtrace,omitempty"`
+	CaptureRegisterNatives bool               `json:"capture_register_natives,omitempty"`
 }
 
 // FridaTraceHit summarizes real runtime hits observed on one method or symbol.
 type FridaTraceHit struct {
-	NodeID     string `json:"node_id,omitempty"`
-	Name       string `json:"name"`
-	HitCount   int64  `json:"hit_count"`
-	SampleArgs string `json:"sample_args,omitempty"`
-	SampleRet  string `json:"sample_ret,omitempty"`
+	NodeID      string   `json:"node_id,omitempty"`
+	Name        string   `json:"name"`
+	HitCount    int64    `json:"hit_count"`
+	SampleArgs  string   `json:"sample_args,omitempty"`
+	SampleRet   string   `json:"sample_ret,omitempty"`
+	CallerID    string   `json:"caller_id,omitempty"`
+	CallerAddr  string   `json:"caller_addr,omitempty"`
+	StackFrames []string `json:"stack_frames,omitempty"`
+}
+
+// FridaJNIRegistration captures a read-only JNI RegisterNatives binding
+// linking a Java class/method/signature to its resolved native target.
+type FridaJNIRegistration struct {
+	JavaClass    string `json:"java_class"`
+	MethodName   string `json:"method_name"`
+	Signature    string `json:"signature"`
+	Module       string `json:"module,omitempty"`
+	RVA          string `json:"rva,omitempty"`
+	FnPtr        string `json:"fn_ptr,omitempty"`
+	JavaNodeID   string `json:"java_node_id,omitempty"`
+	NativeNodeID string `json:"native_node_id,omitempty"`
 }
 
 // FridaTraceResult is returned by POST /v1/devices/{id}/frida/trace.
 type FridaTraceResult struct {
-	DiffPhase    string          `json:"diff_phase,omitempty"`
-	OK           bool            `json:"ok"`
-	DeviceID     string          `json:"device_id"`
-	Package      string          `json:"package"`
-	PID          int             `json:"pid,omitempty"`
-	FridaStarted bool            `json:"frida_started"`
-	DurationMs   int64           `json:"duration_ms"`
-	HookedCount    int                  `json:"hooked_count"`
-	Hits           []FridaTraceHit      `json:"hits"`
-	SkippedTargets []SkippedTraceTarget `json:"skipped_targets,omitempty"`
-	Warnings       []string             `json:"warnings,omitempty"`
-	Error          string               `json:"error,omitempty"`
+	DiffPhase        string                 `json:"diff_phase,omitempty"`
+	OK               bool                   `json:"ok"`
+	DeviceID         string                 `json:"device_id"`
+	Package          string                 `json:"package"`
+	PID              int                    `json:"pid,omitempty"`
+	FridaStarted     bool                   `json:"frida_started"`
+	DurationMs       int64                  `json:"duration_ms"`
+	HookedCount      int                    `json:"hooked_count"`
+	Hits             []FridaTraceHit        `json:"hits"`
+	JNIRegistrations []FridaJNIRegistration `json:"jni_registrations,omitempty"`
+	SkippedTargets   []SkippedTraceTarget   `json:"skipped_targets,omitempty"`
+	Warnings         []string               `json:"warnings,omitempty"`
+	Error            string                 `json:"error,omitempty"`
 	// JavaBridgeReady reports whether the agent saw a usable global Java
 	// (Frida 16 built-in, or Frida 17 + frida-java-bridge bundle) inside an ART process.
 	JavaBridgeReady bool `json:"java_bridge_ready"`
 	// JavaHookedCount is the Java-layer subset of HookedCount.
 	JavaHookedCount int `json:"java_hooked_count,omitempty"`
 }
+
+// FridaTraceResponse is a type alias for FridaTraceResult.
+type FridaTraceResponse = FridaTraceResult
 
 type sanitizedTraceTarget struct {
 	NodeID string `json:"node_id"`
@@ -186,17 +208,20 @@ type fridaTracePayload struct {
 	Targets     []sanitizedTraceTarget `json:"targets"`
 	// JavaBridgePath is a host-local frida-java-bridge iife bundle prepended to
 	// the agent on Frida >= 17; empty means "rely on built-in Java (Frida 16)".
-	JavaBridgePath string `json:"java_bridge_path,omitempty"`
+	JavaBridgePath         string `json:"java_bridge_path,omitempty"`
+	CaptureBacktrace       bool   `json:"capture_backtrace,omitempty"`
+	CaptureRegisterNatives bool   `json:"capture_register_natives,omitempty"`
 }
 
 type fridaTraceScriptOutput struct {
-	OK              bool            `json:"ok"`
-	HookedCount     int             `json:"hooked_count"`
-	JavaHookedCount int             `json:"java_hooked_count"`
-	JavaBridgeReady bool            `json:"java_bridge_ready"`
-	Hits            []FridaTraceHit `json:"hits"`
-	Warnings        []string        `json:"warnings,omitempty"`
-	Error           string          `json:"error,omitempty"`
+	OK               bool                   `json:"ok"`
+	HookedCount      int                    `json:"hooked_count"`
+	JavaHookedCount  int                    `json:"java_hooked_count"`
+	JavaBridgeReady  bool                   `json:"java_bridge_ready"`
+	Hits             []FridaTraceHit        `json:"hits"`
+	JNIRegistrations []FridaJNIRegistration `json:"jni_registrations,omitempty"`
+	Warnings         []string               `json:"warnings,omitempty"`
+	Error            string                 `json:"error,omitempty"`
 }
 
 // ---------- HTTP Handlers ----------
@@ -369,12 +394,14 @@ func (s *Server) handleDeviceFridaTrace(w http.ResponseWriter, r *http.Request) 
 	}
 
 	payload := fridaTracePayload{
-		DeviceID:       deviceID,
-		Package:        pkg,
-		PID:            pid,
-		DurationSec:    durationSec,
-		Targets:        sanitized,
-		JavaBridgePath: bridgePath,
+		DeviceID:               deviceID,
+		Package:                pkg,
+		PID:                    pid,
+		DurationSec:            durationSec,
+		Targets:                sanitized,
+		JavaBridgePath:         bridgePath,
+		CaptureBacktrace:       req.CaptureBacktrace,
+		CaptureRegisterNatives: req.CaptureRegisterNatives,
 	}
 	payloadBytes, err := json.Marshal(payload)
 	if err != nil {
@@ -453,34 +480,36 @@ func (s *Server) handleDeviceFridaTrace(w http.ResponseWriter, r *http.Request) 
 			errMsg = fmt.Sprintf("frida trace exited %d: %s", execRes.ExitCode, firstLine(execRes.Stderr, execRes.Stdout))
 		}
 		respond(http.StatusBadGateway, FridaTraceResult{
-			OK:              false,
-			DeviceID:        deviceID,
-			Package:         pkg,
-			PID:             pid,
-			FridaStarted:    ensureRes.Started,
-			DurationMs:      durMs,
-			HookedCount:     parsed.HookedCount,
-			Hits:            nonNilHits(parsed.Hits),
-			Warnings:        mergeTraceWarnings(hostWarnings, parsed.Warnings),
-			Error:           errMsg,
-			JavaBridgeReady: parsed.JavaBridgeReady,
-			JavaHookedCount: parsed.JavaHookedCount,
+			OK:               false,
+			DeviceID:         deviceID,
+			Package:          pkg,
+			PID:              pid,
+			FridaStarted:     ensureRes.Started,
+			DurationMs:       durMs,
+			HookedCount:      parsed.HookedCount,
+			Hits:             nonNilHits(parsed.Hits),
+			JNIRegistrations: normalizeJNIRegistrations(parsed.JNIRegistrations),
+			Warnings:         mergeTraceWarnings(hostWarnings, parsed.Warnings),
+			Error:            errMsg,
+			JavaBridgeReady:  parsed.JavaBridgeReady,
+			JavaHookedCount:  parsed.JavaHookedCount,
 		})
 		return
 	}
 
 	respond(http.StatusOK, FridaTraceResult{
-		OK:              true,
-		DeviceID:        deviceID,
-		Package:         pkg,
-		PID:             pid,
-		FridaStarted:    ensureRes.Started,
-		DurationMs:      durMs,
-		HookedCount:     parsed.HookedCount,
-		Hits:            nonNilHits(parsed.Hits),
-		Warnings:        mergeTraceWarnings(hostWarnings, parsed.Warnings),
-		JavaBridgeReady: parsed.JavaBridgeReady,
-		JavaHookedCount: parsed.JavaHookedCount,
+		OK:               true,
+		DeviceID:         deviceID,
+		Package:          pkg,
+		PID:              pid,
+		FridaStarted:     ensureRes.Started,
+		DurationMs:       durMs,
+		HookedCount:      parsed.HookedCount,
+		Hits:             nonNilHits(parsed.Hits),
+		JNIRegistrations: normalizeJNIRegistrations(parsed.JNIRegistrations),
+		Warnings:         mergeTraceWarnings(hostWarnings, parsed.Warnings),
+		JavaBridgeReady:  parsed.JavaBridgeReady,
+		JavaHookedCount:  parsed.JavaHookedCount,
 	})
 }
 
@@ -2072,6 +2101,35 @@ func nonNilHits(hits []FridaTraceHit) []FridaTraceHit {
 	return hits
 }
 
+func normalizeJNIRegistrations(regs []FridaJNIRegistration) []FridaJNIRegistration {
+	if len(regs) == 0 {
+		return nil
+	}
+	out := make([]FridaJNIRegistration, 0, len(regs))
+	for _, r := range regs {
+		r.JavaClass = strings.ReplaceAll(strings.TrimSpace(r.JavaClass), "/", ".")
+		r.MethodName = strings.TrimSpace(r.MethodName)
+		r.Signature = strings.TrimSpace(r.Signature)
+		r.Module = strings.TrimSpace(r.Module)
+		r.RVA = strings.TrimSpace(r.RVA)
+		r.FnPtr = strings.TrimSpace(r.FnPtr)
+		if r.JavaNodeID == "" && r.JavaClass != "" && r.MethodName != "" {
+			r.JavaNodeID = "java:" + r.JavaClass + "." + r.MethodName
+		}
+		if r.NativeNodeID == "" {
+			if r.Module != "" && r.RVA != "" {
+				r.NativeNodeID = "native:" + r.Module + "!" + r.RVA
+			} else if r.Module != "" && r.FnPtr != "" {
+				r.NativeNodeID = "native:" + r.Module + "!" + r.FnPtr
+			} else if r.FnPtr != "" {
+				r.NativeNodeID = "native:" + r.FnPtr
+			}
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
 // ---------- Controlled Python + Frida Read-Only Scripts ----------
 
 // fridaConnectivityPythonScript checks that host Frida can reach device_id.
@@ -2109,6 +2167,11 @@ var hookedCount = 0;
 var javaHookedCount = 0;
 var javaBridgeReady = false;
 var hookedNativeAddrs = {};
+var captureBacktrace = false;
+var jniRegistrations = [];
+var jniRegSeen = {};
+var MAX_JNI_REG_PER_CALL = 64;
+var MAX_JNI_REG_TOTAL = 256;
 
 function pushWarn(msg) {
   if (warnings.length < 24) {
@@ -2170,7 +2233,7 @@ function formatJavaVal(v) {
   }
 }
 
-function recordHit(key, nodeId, name, sampleArgs, sampleRet) {
+function recordHit(key, nodeId, name, sampleArgs, sampleRet, btInfo) {
   var entry = hitMap[key];
   if (!entry) {
     entry = {
@@ -2188,6 +2251,71 @@ function recordHit(key, nodeId, name, sampleArgs, sampleRet) {
   }
   if (!entry.sample_ret && sampleRet) {
     entry.sample_ret = sampleRet;
+  }
+  if (btInfo && (!entry.stack_frames || entry.stack_frames.length === 0)) {
+    if (btInfo.caller_id) entry.caller_id = btInfo.caller_id;
+    if (btInfo.caller_addr) entry.caller_addr = btInfo.caller_addr;
+    if (btInfo.stack_frames && btInfo.stack_frames.length > 0) {
+      entry.stack_frames = btInfo.stack_frames;
+    }
+  }
+}
+
+function captureNativeBacktrace(ctx) {
+  if (!captureBacktrace || !ctx) return null;
+  try {
+    var bt = Thread.backtrace(ctx, Backtracer.FUZZY).slice(0, 6);
+    var frames = [];
+    var callerId = '';
+    var callerAddr = '';
+    for (var i = 0; i < bt.length; i++) {
+      var addr = bt[i];
+      if (!addr || addr.isNull()) continue;
+      var label = addr.toString();
+      try {
+        var sym = DebugSymbol.fromAddress(addr);
+        if (sym && sym.moduleName) {
+          var mod = Process.findModuleByName(sym.moduleName);
+          if (mod && mod.base) {
+            label = sym.moduleName + '+0x' + addr.sub(mod.base).toString(16);
+          } else if (sym.name) {
+            label = sym.moduleName + '!' + sym.name;
+          } else {
+            label = sym.moduleName + '@' + addr.toString();
+          }
+        }
+      } catch (e) {}
+      frames.push(label);
+      if (!callerAddr) {
+        callerAddr = addr.toString();
+        callerId = label;
+      }
+    }
+    return {caller_id: callerId, caller_addr: callerAddr, stack_frames: frames};
+  } catch (e) {
+    return null;
+  }
+}
+
+function captureJavaBacktrace() {
+  if (!captureBacktrace || !javaBridgeReady) return null;
+  try {
+    var Exc = Java.use('java.lang.Exception');
+    var st = Exc.$new().getStackTrace();
+    var frames = [];
+    var cap = Math.min(st.length, 6);
+    for (var i = 0; i < cap; i++) {
+      var el = st[i];
+      if (!el) continue;
+      var cls = el.getClassName ? el.getClassName() : '';
+      var mth = el.getMethodName ? el.getMethodName() : '';
+      var ln = el.getLineNumber ? el.getLineNumber() : -1;
+      frames.push(cls + '.' + mth + (ln >= 0 ? ':' + ln : ''));
+    }
+    var caller = frames.length > 1 ? frames[1] : (frames.length > 0 ? frames[0] : '');
+    return {caller_id: caller, caller_addr: '', stack_frames: frames};
+  } catch (e) {
+    return null;
   }
 }
 
@@ -2212,7 +2340,13 @@ function hookJavaMethod(cls, methodName, key, nodeId, displayName) {
         // Read-only: arguments and return value pass through untouched, and
         // bookkeeping failures can never change what the app observes.
         ov.implementation = function() {
-          try { recordHit(key, nodeId, displayName, formatJavaArgs(arguments), ''); } catch (e) {}
+          try {
+            var btInfo = null;
+            if (captureBacktrace && (!hitMap[key] || !hitMap[key].stack_frames)) {
+              btInfo = captureJavaBacktrace();
+            }
+            recordHit(key, nodeId, displayName, formatJavaArgs(arguments), '', btInfo);
+          } catch (e) {}
           var ret = ov.apply(this, arguments);
           try { recordRet(key, formatJavaVal(ret)); } catch (e) {}
           return ret;
@@ -2267,10 +2401,21 @@ function attachNativePointer(addrPtr, key, nodeId, displayName) {
       try {
         summary = 'a0=' + args[0] + ', a1=' + args[1];
       } catch (e) {}
+      var btInfo = null;
+      if (captureBacktrace) {
+        var needBT = false;
+        for (var j = 0; j < listeners.length; j++) {
+          var existing = hitMap[listeners[j].key];
+          if (!existing || !existing.stack_frames) { needBT = true; break; }
+        }
+        if (needBT) {
+          btInfo = captureNativeBacktrace(this.context);
+        }
+      }
       this._listeners = listeners;
       for (var i = 0; i < listeners.length; i++) {
         var l = listeners[i];
-        recordHit(l.key, l.node_id, l.name, redactSummary(summary), '');
+        recordHit(l.key, l.node_id, l.name, redactSummary(summary), '', btInfo);
       }
     },
     onLeave: function(retval) {
@@ -2288,10 +2433,105 @@ function attachNativePointer(addrPtr, key, nodeId, displayName) {
   return true;
 }
 
+function installRegisterNativesObserver() {
+  try {
+    var artMod = Process.findModuleByName('libart.so');
+    if (!artMod) {
+      pushWarn('register_natives: libart.so not loaded');
+      return;
+    }
+    var syms = [];
+    if (typeof artMod.enumerateSymbols === 'function') {
+      syms = artMod.enumerateSymbols();
+    } else if (typeof Module.enumerateSymbols === 'function') {
+      syms = Module.enumerateSymbols('libart.so');
+    }
+    var targetSym = null;
+    for (var i = 0; i < syms.length; i++) {
+      var s = syms[i];
+      if (!s || !s.name || !s.address || s.address.isNull()) continue;
+      if (s.name.indexOf('RegisterNatives') !== -1 &&
+          s.name.indexOf('CheckJNI') === -1 &&
+          s.name.indexOf('Unregister') === -1) {
+        targetSym = s;
+        break;
+      }
+    }
+    if (!targetSym) {
+      pushWarn('register_natives: RegisterNatives symbol not found in libart.so');
+      return;
+    }
+    var ptrSize = Process.pointerSize;
+    Interceptor.attach(targetSym.address, {
+      onEnter: function(args) {
+        try {
+          if (jniRegistrations.length >= MAX_JNI_REG_TOTAL) return;
+          var methodsPtr = args[2];
+          if (!methodsPtr || methodsPtr.isNull()) return;
+          var nMethods = args[3].toInt32();
+          if (nMethods <= 0) return;
+          var count = Math.min(nMethods, MAX_JNI_REG_PER_CALL);
+          var javaClass = '';
+          try {
+            if (typeof Java !== 'undefined' && Java.vm && typeof Java.vm.tryGetEnv === 'function') {
+              var env = Java.vm.tryGetEnv();
+              if (env && typeof env.getClassName === 'function') {
+                javaClass = String(env.getClassName(args[1]) || '').replace(/\//g, '.');
+              }
+            }
+          } catch (ce) {}
+          for (var idx = 0; idx < count && jniRegistrations.length < MAX_JNI_REG_TOTAL; idx++) {
+            try {
+              var entryPtr = methodsPtr.add(idx * ptrSize * 3);
+              var namePtr = entryPtr.readPointer();
+              var sigPtr = entryPtr.add(ptrSize).readPointer();
+              var fnPtr = entryPtr.add(ptrSize * 2).readPointer();
+              var mName = (!namePtr.isNull()) ? (namePtr.readUtf8String() || '') : '';
+              var sig = (!sigPtr.isNull()) ? (sigPtr.readUtf8String() || '') : '';
+              if (!mName) continue;
+              var fnHex = fnPtr ? fnPtr.toString() : '';
+              var modName = '';
+              var rva = '';
+              if (fnPtr && !fnPtr.isNull()) {
+                var fnMod = Process.findModuleByAddress(fnPtr);
+                if (fnMod) {
+                  modName = fnMod.name || '';
+                  if (fnMod.base) {
+                    rva = '0x' + fnPtr.sub(fnMod.base).toString(16);
+                  }
+                }
+              }
+              var dedupKey = javaClass + '|' + mName + '|' + sig + '|' + fnHex;
+              if (jniRegSeen[dedupKey]) continue;
+              jniRegSeen[dedupKey] = true;
+              var jNode = javaClass ? ('java:' + javaClass + '.' + mName) : '';
+              var nNode = modName ? ('native:' + modName + '!' + (rva || fnHex)) : ('native:' + fnHex);
+              jniRegistrations.push({
+                java_class: javaClass,
+                method_name: mName,
+                signature: sig,
+                module: modName,
+                rva: rva,
+                fn_ptr: fnHex,
+                java_node_id: jNode,
+                native_node_id: nNode
+              });
+            } catch (ie) {}
+          }
+        } catch (e) {}
+      }
+    });
+    hookedCount += 1;
+  } catch (e) {
+    pushWarn('register_natives observer: ' + e.message);
+  }
+}
+
 rpc.exports = {
   init: function(cfg) {
     var targets = cfg.targets || [];
     var pkg = cfg.package || '';
+    captureBacktrace = !!cfg.capture_backtrace;
 
     var hasJavaTargets = false;
     for (var q = 0; q < targets.length; q++) {
@@ -2457,6 +2697,10 @@ rpc.exports = {
       pushWarn('libc connect observer: ' + e.message);
     }
 
+    if (cfg.capture_register_natives) {
+      installRegisterNativesObserver();
+    }
+
     return {hooked_count: hookedCount, java_hooked_count: javaHookedCount, java_bridge_ready: javaBridgeReady, warnings: warnings};
   },
 
@@ -2478,6 +2722,7 @@ rpc.exports = {
       java_hooked_count: javaHookedCount,
       java_bridge_ready: javaBridgeReady,
       hits: list,
+      jni_registrations: jniRegistrations,
       warnings: warnings
     };
   }
@@ -2573,6 +2818,7 @@ def main():
             "java_hooked_count": int(snap.get("java_hooked_count", 0)),
             "java_bridge_ready": bool(snap.get("java_bridge_ready", False)),
             "hits": snap.get("hits", []),
+            "jni_registrations": snap.get("jni_registrations", []),
             "warnings": host_warnings + list(snap.get("warnings", [])),
         }
         print(json.dumps(out, ensure_ascii=False))

@@ -11,6 +11,7 @@ import {
   CopyIcon,
   DownloadIcon,
   FileTextIcon,
+  GitBranchIcon,
   GitCompareIcon,
   Loader2Icon,
   RefreshCwIcon,
@@ -29,10 +30,12 @@ import { intlLocale, t } from "@/i18n";
 import { cn, copyText } from "@/lib/utils";
 
 import {
+  applyRevlabVersionInheritance,
   createBaseline,
   exportAudienceReport,
   getCallGraphReport,
   getReportQualityAssessment,
+  getRevlabVersionInheritance,
   listBaselines,
   runRegressionAgainstBaseline,
   sampleRelPath,
@@ -49,6 +52,8 @@ import type {
   CallGraphReport,
   RevlabBaselineRecord,
   RevlabDevice,
+  RevlabInheritanceBucket,
+  RevlabInheritanceItem,
   RevlabProjectTask,
   RevlabProtectionTechniqueSummary,
   RevlabRegressionResult,
@@ -56,6 +61,7 @@ import type {
   RevlabResearchEntry,
   RevlabResearchWorkspace,
   RevlabTarget,
+  RevlabVersionInheritancePreview,
 } from "./types";
 
 export type ProjectReportDiffOverlay = {
@@ -76,7 +82,43 @@ export interface ProjectReportProps {
   onViewDiffOnGraph?: (diff: ProjectReportDiffOverlay) => void;
   onHighlightDiffOnGraph?: (diff: ProjectReportDiffOverlay) => void;
   onContinueWork?: (sub: "graph" | "research" | "code") => void;
+  onResearchMutated?: () => void;
   refreshVersion?: number;
+}
+
+function formatMatchScorePct(score: number | undefined): string | null {
+  if (typeof score !== "number" || !Number.isFinite(score)) return null;
+  const pct = score <= 1 ? Math.round(score * 100) : Math.round(score);
+  return `${Math.max(0, Math.min(100, pct))}%`;
+}
+
+function localizeMatchReason(raw: string): string {
+  const norm = raw.trim().toLowerCase();
+  switch (norm) {
+    case "cfg":
+    case "cfg_shape":
+    case "cfg_topology":
+      return t("CFG");
+    case "string_xref":
+    case "strings":
+    case "string_xrefs":
+      return t("String Xref");
+    case "call_sig":
+    case "call_signature":
+    case "signature":
+      return t("Call signature");
+    case "simhash":
+    case "code_simhash":
+      return t("SimHash");
+    case "semantic_name":
+    case "reviewed_semantic":
+      return t("Reviewed name");
+    case "exact_symbol":
+    case "exact_id":
+      return t("Exact symbol");
+    default:
+      return raw;
+  }
 }
 
 const BUILTIN_SUMMARY_RE =
@@ -421,6 +463,7 @@ export function ProjectReport({
   onViewDiffOnGraph,
   onHighlightDiffOnGraph,
   onContinueWork,
+  onResearchMutated,
   refreshVersion = 0,
 }: ProjectReportProps) {
   const emitDiffOnGraph = onHighlightDiffOnGraph ?? onViewDiffOnGraph;
@@ -450,6 +493,103 @@ export function ProjectReport({
     }
     return list;
   }, [project, projectTargets]);
+
+  const siblingTargets = React.useMemo(
+    () => targetOptions.filter((item) => item.id !== project.id),
+    [targetOptions, project.id],
+  );
+
+  // V2.2 Version Research Inheritance state
+  const [inheritOpen, setInheritOpen] = React.useState(false);
+  const [inheritFromId, setInheritFromId] = React.useState<string>(() => siblingTargets[0]?.id ?? "");
+  const [inheritPreview, setInheritPreview] = React.useState<RevlabVersionInheritancePreview | null>(null);
+  const [inheritLoading, setInheritLoading] = React.useState(false);
+  const [inheritApplying, setInheritApplying] = React.useState(false);
+  const [inheritError, setInheritError] = React.useState<string | null>(null);
+  const [activeInheritBucket, setActiveInheritBucket] = React.useState<RevlabInheritanceBucket>("reusable");
+  const [selectedInheritIds, setSelectedInheritIds] = React.useState<Record<string, boolean>>({});
+  const inheritReqSeqRef = React.useRef(0);
+
+  React.useEffect(() => {
+    setInheritFromId((prev) =>
+      prev && siblingTargets.some((item) => item.id === prev) ? prev : (siblingTargets[0]?.id ?? ""),
+    );
+    setInheritPreview(null);
+    setInheritError(null);
+    setSelectedInheritIds({});
+  }, [project.id, siblingTargets]);
+
+  const loadInheritancePreview = React.useCallback(
+    async (fromId: string) => {
+      if (!fromId || fromId === project.id) return;
+      const reqSeq = ++inheritReqSeqRef.current;
+      setInheritLoading(true);
+      setInheritError(null);
+      try {
+        const preview = await getRevlabVersionInheritance(businessProjectId || "compare", fromId, project.id);
+        if (inheritReqSeqRef.current !== reqSeq || activeTargetIdRef.current !== project.id) return;
+        setInheritPreview(preview);
+        const initialSelection: Record<string, boolean> = {};
+        for (const item of preview.reusable) {
+          initialSelection[item.id] = true;
+        }
+        setSelectedInheritIds(initialSelection);
+        if (preview.reusable.length > 0) setActiveInheritBucket("reusable");
+        else if (preview.needs_confirm.length > 0) setActiveInheritBucket("needs_confirm");
+        else if (preview.invalidated.length > 0) setActiveInheritBucket("invalidated");
+        else setActiveInheritBucket("new_findings");
+      } catch (e) {
+        if (inheritReqSeqRef.current !== reqSeq || activeTargetIdRef.current !== project.id) return;
+        setInheritError(e instanceof Error ? e.message : t("Failed to analyze version inheritance"));
+      } finally {
+        if (inheritReqSeqRef.current === reqSeq && activeTargetIdRef.current === project.id) {
+          setInheritLoading(false);
+        }
+      }
+    },
+    [businessProjectId, project.id],
+  );
+
+  const handleApplyInheritance = async () => {
+    if (!inheritPreview || !inheritFromId) return;
+    const selectableItems: Array<RevlabInheritanceItem & { resolvedBucket: RevlabInheritanceBucket }> = [
+      ...inheritPreview.reusable.map((it) => ({ ...it, resolvedBucket: "reusable" as const })),
+      ...inheritPreview.needs_confirm.map((it) => ({ ...it, resolvedBucket: "needs_confirm" as const })),
+    ];
+    const chosen = selectableItems.filter((it) => selectedInheritIds[it.id]);
+    if (chosen.length === 0) {
+      toast.info(t("Select at least one item to inherit"));
+      return;
+    }
+    setInheritApplying(true);
+    try {
+      const res = await applyRevlabVersionInheritance(businessProjectId || "compare", {
+        from_target_id: inheritFromId,
+        to_target_id: project.id,
+        item_ids: chosen.map((it) => it.id),
+        symbol_ids: chosen
+          .filter((it) => it.item_type === "semantic_name" || it.item_kind === "symbol" || it.symbol_id)
+          .map((it) => it.symbol_id || it.source_node_id || it.id),
+        entry_ids: chosen
+          .filter((it) => it.item_type === "research_entry" || it.item_kind === "research_entry" || it.source_entry_id || it.entry_id)
+          .map((it) => it.source_entry_id || it.entry_id || it.id),
+        include_needs_confirm: chosen.some((it) => it.resolvedBucket === "needs_confirm"),
+        items: chosen.map((it) => ({
+          id: it.id,
+          item_kind: it.item_type || it.item_kind,
+          bucket: it.resolvedBucket,
+        })),
+      });
+      const count = res.applied_count ?? chosen.length;
+      toast.success(t("Inherited {count} item(s) into current version", { count }));
+      onResearchMutated?.();
+      void loadInheritancePreview(inheritFromId);
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : t("Failed to apply version inheritance"));
+    } finally {
+      setInheritApplying(false);
+    }
+  };
 
   const [baselineTargetId, setBaselineTargetId] = React.useState<string>(project.id);
   const [baselines, setBaselines] = React.useState<RevlabBaselineRecord[]>([]);
@@ -1148,6 +1288,311 @@ export function ProjectReport({
         )}
       </section>
 
+      {/* V2.2 Version Research Inheritance & Structural BinDiff (when >= 2 target versions exist) */}
+      {siblingTargets.length > 0 && (
+        <section
+          data-testid="version-inheritance-section"
+          aria-label={t("Version Research Inheritance")}
+          className="flex min-w-0 flex-col rounded-xl border bg-card text-xs"
+        >
+          <button
+            type="button"
+            onClick={() => {
+              const nextOpen = !inheritOpen;
+              setInheritOpen(nextOpen);
+              if (nextOpen && !inheritPreview && !inheritLoading && inheritFromId) {
+                void loadInheritancePreview(inheritFromId);
+              }
+            }}
+            aria-expanded={inheritOpen}
+            className="flex w-full min-w-0 flex-wrap items-center justify-between gap-2 px-3 py-2.5 text-left font-medium hover:bg-muted/30"
+          >
+            <span className="flex min-w-0 flex-wrap items-center gap-2">
+              <GitBranchIcon className="size-4 shrink-0 text-indigo-500" />
+              <span className="font-semibold text-foreground">{t("Version Research Inheritance")}</span>
+              <Badge variant="outline" className="h-5 px-1.5 text-[10px]">
+                {t("{count} version(s) available", { count: targetOptions.length })}
+              </Badge>
+              {inheritPreview && (
+                <span className="flex flex-wrap items-center gap-1 text-[10.5px] font-normal">
+                  <Badge className="h-5 bg-emerald-500/15 px-1.5 text-[10px] text-emerald-700 dark:text-emerald-300">
+                    {t("Reusable")} {inheritPreview.reusable.length}
+                  </Badge>
+                  <Badge className="h-5 bg-amber-500/15 px-1.5 text-[10px] text-amber-800 dark:text-amber-300">
+                    {t("Needs confirm")} {inheritPreview.needs_confirm.length}
+                  </Badge>
+                  <Badge className="h-5 bg-rose-500/15 px-1.5 text-[10px] text-rose-700 dark:text-rose-300">
+                    {t("Invalidated")} {inheritPreview.invalidated.length}
+                  </Badge>
+                  <Badge className="h-5 bg-sky-500/15 px-1.5 text-[10px] text-sky-700 dark:text-sky-300">
+                    {t("New findings")} {inheritPreview.new_findings.length}
+                  </Badge>
+                </span>
+              )}
+            </span>
+            {inheritOpen ? (
+              <ChevronUpIcon className="size-4 shrink-0 text-muted-foreground" />
+            ) : (
+              <ChevronDownIcon className="size-4 shrink-0 text-muted-foreground" />
+            )}
+          </button>
+
+          {inheritOpen && (
+            <div className="min-w-0 space-y-3 border-t p-3">
+              {/* Source version selector & analyze button */}
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
+                <span className="text-[11px] font-medium text-muted-foreground">{t("Inherit from version")}:</span>
+                <select
+                  aria-label={t("Inherit from version")}
+                  value={inheritFromId}
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    setInheritFromId(nextId);
+                    setInheritPreview(null);
+                    setSelectedInheritIds({});
+                    if (nextId) void loadInheritancePreview(nextId);
+                  }}
+                  className="h-8 max-w-full min-w-[160px] rounded-md border border-input bg-background px-2 text-xs"
+                >
+                  {siblingTargets.map((tgt) => (
+                    <option key={tgt.id} value={tgt.id}>
+                      {targetLabel(tgt)}
+                    </option>
+                  ))}
+                </select>
+                <span className="text-[11px] text-muted-foreground">→ {targetLabel(project)}</span>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-8 gap-1.5 text-xs"
+                  disabled={inheritLoading || !inheritFromId}
+                  onClick={() => void loadInheritancePreview(inheritFromId)}
+                >
+                  {inheritLoading ? (
+                    <Loader2Icon className="size-3.5 animate-spin" />
+                  ) : (
+                    <GitCompareIcon className="size-3.5" />
+                  )}
+                  {t("Analyze inheritance")}
+                </Button>
+              </div>
+
+              {inheritError && (
+                <div
+                  role="alert"
+                  className="flex min-w-0 items-center justify-between gap-2 rounded-lg border border-red-500/40 bg-red-500/5 px-3 py-2 text-xs text-red-600 dark:text-red-400"
+                >
+                  <span className="min-w-0 break-words">{inheritError}</span>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="h-6 shrink-0 text-[11px]"
+                    disabled={inheritLoading}
+                    onClick={() => void loadInheritancePreview(inheritFromId)}
+                  >
+                    {t("Retry")}
+                  </Button>
+                </div>
+              )}
+
+              {inheritLoading && !inheritPreview && (
+                <div className="flex items-center gap-2 py-4 text-muted-foreground">
+                  <Loader2Icon className="size-4 animate-spin" />
+                  {t("Computing structural BinDiff and inheritable research items…")}
+                </div>
+              )}
+
+              {inheritPreview && (
+                <div className="min-w-0 space-y-2.5">
+                  {/* 4 Bucket Tabs */}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {(
+                      [
+                        {
+                          key: "reusable" as const,
+                          label: t("Reusable"),
+                          count: inheritPreview.reusable.length,
+                          tone: "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+                        },
+                        {
+                          key: "needs_confirm" as const,
+                          label: t("Needs confirm"),
+                          count: inheritPreview.needs_confirm.length,
+                          tone: "border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300",
+                        },
+                        {
+                          key: "invalidated" as const,
+                          label: t("Invalidated"),
+                          count: inheritPreview.invalidated.length,
+                          tone: "border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300",
+                        },
+                        {
+                          key: "new_findings" as const,
+                          label: t("New findings"),
+                          count: inheritPreview.new_findings.length,
+                          tone: "border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300",
+                        },
+                      ] as const
+                    ).map((bucket) => (
+                      <button
+                        key={bucket.key}
+                        type="button"
+                        onClick={() => setActiveInheritBucket(bucket.key)}
+                        className={cn(
+                          "inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition-colors",
+                          activeInheritBucket === bucket.key
+                            ? bucket.tone
+                            : "border-border/60 bg-muted/20 text-muted-foreground hover:bg-muted",
+                        )}
+                      >
+                        <span>{bucket.label}</span>
+                        <span className="font-mono text-[11px] tabular-nums">{bucket.count}</span>
+                      </button>
+                    ))}
+                  </div>
+
+                  {activeInheritBucket === "needs_confirm" && inheritPreview.needs_confirm.length > 0 && (
+                    <div className="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-800 dark:text-amber-200">
+                      <AlertTriangleIcon className="mt-0.5 size-3.5 shrink-0" />
+                      <span>
+                        {t(
+                          "Items in Needs Confirm will be imported as Draft / Needs Review and are never silently marked as verified.",
+                        )}
+                      </span>
+                    </div>
+                  )}
+
+                  {/* Active Bucket Items */}
+                  {(() => {
+                    const bucketItems = inheritPreview[activeInheritBucket] ?? [];
+                    const isSelectable = activeInheritBucket === "reusable" || activeInheritBucket === "needs_confirm";
+                    if (bucketItems.length === 0) {
+                      return (
+                        <div className="rounded-md border border-dashed py-5 text-center text-xs text-muted-foreground">
+                          {t("No items in this bucket.")}
+                        </div>
+                      );
+                    }
+                    return (
+                      <div className="max-h-64 space-y-1.5 overflow-y-auto pr-1">
+                        {bucketItems.map((item) => {
+                          const scorePct = formatMatchScorePct(item.match_score ?? item.confidence);
+                          const checked = Boolean(selectedInheritIds[item.id]);
+                          const displayKind = item.item_type || item.item_kind;
+                          const srcNode = item.source_node_id || item.old_node_id;
+                          const dstNode = item.target_node_id || item.new_node_id;
+                          return (
+                            <label
+                              key={item.id}
+                              className={cn(
+                                "flex min-w-0 items-start gap-2 rounded-md border px-2.5 py-2 transition-colors",
+                                isSelectable && "cursor-pointer hover:bg-muted/30",
+                                checked && isSelectable
+                                  ? "border-primary/50 bg-primary/[0.04]"
+                                  : "border-border/60 bg-muted/10",
+                              )}
+                            >
+                              {isSelectable && (
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={(e) =>
+                                    setSelectedInheritIds((prev) => ({ ...prev, [item.id]: e.target.checked }))
+                                  }
+                                  className="mt-0.5 size-3.5 shrink-0 accent-primary"
+                                />
+                              )}
+                              <div className="min-w-0 flex-1 space-y-1">
+                                <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                                  <span className="min-w-0 truncate font-medium text-foreground">
+                                    {item.title || item.semantic_name || item.name || dstNode || srcNode || item.id}
+                                  </span>
+                                  {displayKind && (
+                                    <Badge variant="outline" className="h-4 px-1 text-[9.5px]">
+                                      {displayKind}
+                                    </Badge>
+                                  )}
+                                  {scorePct && (
+                                    <Badge
+                                      variant="secondary"
+                                      className="h-4 px-1.5 font-mono text-[10px] font-semibold"
+                                    >
+                                      {scorePct}
+                                    </Badge>
+                                  )}
+                                  {(activeInheritBucket === "needs_confirm" || item.needs_review) && (
+                                    <Badge
+                                      variant="outline"
+                                      className="h-4 border-amber-500/50 bg-amber-500/15 px-1.5 text-[9.5px] text-amber-800 dark:text-amber-200"
+                                    >
+                                      {t("Imports as draft / needs review")}
+                                    </Badge>
+                                  )}
+                                </div>
+                                {(srcNode || dstNode) && (
+                                  <div className="truncate font-mono text-[10.5px] text-muted-foreground">
+                                    {srcNode || "—"} → {dstNode || "—"}
+                                  </div>
+                                )}
+                                {(item.summary || item.reason) && (
+                                  <div className="break-words text-[11px] text-muted-foreground">
+                                    {item.summary || localizeRegressionReason(item.reason ?? "")}
+                                  </div>
+                                )}
+                                {(item.match_reasons?.length ?? 0) > 0 && (
+                                  <div className="flex flex-wrap gap-1">
+                                    {item.match_reasons?.map((mr, i) => (
+                                      <Badge key={i} variant="outline" className="h-4 px-1.5 text-[9.5px]">
+                                        {localizeMatchReason(mr)}
+                                      </Badge>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    );
+                  })()}
+
+                  {/* Confirm Inherit Footer */}
+                  {(inheritPreview.reusable.length > 0 || inheritPreview.needs_confirm.length > 0) && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-2">
+                      <span className="text-[11px] text-muted-foreground">
+                        {t("{count} item(s) selected for inheritance", {
+                          count: [...inheritPreview.reusable, ...inheritPreview.needs_confirm].filter(
+                            (it) => selectedInheritIds[it.id],
+                          ).length,
+                        })}
+                      </span>
+                      <Button
+                        size="sm"
+                        className="h-7 gap-1.5 text-xs"
+                        disabled={
+                          inheritApplying ||
+                          [...inheritPreview.reusable, ...inheritPreview.needs_confirm].every(
+                            (it) => !selectedInheritIds[it.id],
+                          )
+                        }
+                        onClick={() => void handleApplyInheritance()}
+                      >
+                        {inheritApplying ? (
+                          <Loader2Icon className="size-3 animate-spin" />
+                        ) : (
+                          <CheckCircle2Icon className="size-3" />
+                        )}
+                        {t("Confirm inherit selected")}
+                      </Button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+      )}
+
       {/* Report-Body-First Split: Prominent Report Content + Collapsible Baseline/Regression Sidebar */}
       <div className="flex min-w-0 max-w-full flex-col gap-3 xl:flex-row xl:items-start">
         {/* Main Report Column */}
@@ -1388,15 +1833,48 @@ export function ProjectReport({
                     </Button>
                   )}
                   {(regression.diff.migrated_nodes?.length ?? 0) > 0 && (
-                    <div className="min-w-0 space-y-1 border-t border-border/50 pt-1.5">
+                    <div className="min-w-0 space-y-1.5 border-t border-border/50 pt-1.5">
                       <div className="text-[10px] font-medium text-muted-foreground">{t("Migrated nodes")}</div>
-                      {(regression.diff.migrated_nodes ?? []).slice(0, 5).map((mn, idx) => (
-                        <div key={`${mn.old_node_id}-${idx}`} className="min-w-0 break-words text-[10.5px] text-muted-foreground">
-                          <span className="font-mono text-foreground">{mn.old_node_id}</span> →{" "}
-                          <span className="font-mono text-foreground">{mn.new_node_id}</span>
-                          {mn.reason ? ` · ${localizeRegressionReason(mn.reason)}` : ""}
-                        </div>
-                      ))}
+                      {(regression.diff.migrated_nodes ?? []).slice(0, 8).map((mn, idx) => {
+                        const scorePct = formatMatchScorePct(mn.match_score ?? mn.confidence);
+                        return (
+                          <div
+                            key={`${mn.old_node_id}-${idx}`}
+                            className="min-w-0 space-y-1 rounded border border-border/50 bg-background/60 p-1.5 text-[10.5px] text-muted-foreground"
+                          >
+                            <div className="flex min-w-0 flex-wrap items-center gap-1 break-words">
+                              <span className="font-mono text-foreground">{mn.old_node_id}</span>
+                              <span>→</span>
+                              <span className="font-mono text-foreground">{mn.new_node_id}</span>
+                              {scorePct && (
+                                <Badge variant="secondary" className="h-4 px-1 font-mono text-[9.5px]">
+                                  {scorePct}
+                                </Badge>
+                              )}
+                              {mn.needs_review && (
+                                <Badge
+                                  variant="outline"
+                                  className="h-4 border-amber-500/50 bg-amber-500/15 px-1 text-[9.5px] text-amber-800 dark:text-amber-200"
+                                >
+                                  {t("Needs review")}
+                                </Badge>
+                              )}
+                            </div>
+                            {mn.reason && (
+                              <div className="break-words text-[10px]">{localizeRegressionReason(mn.reason)}</div>
+                            )}
+                            {(mn.match_reasons?.length ?? 0) > 0 && (
+                              <div className="flex flex-wrap gap-1">
+                                {mn.match_reasons?.map((mr, rIdx) => (
+                                  <Badge key={rIdx} variant="outline" className="h-4 px-1 text-[9.5px]">
+                                    {localizeMatchReason(mr)}
+                                  </Badge>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
                   {regression.stale_entries.length > 0 && (

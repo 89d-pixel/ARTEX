@@ -431,6 +431,26 @@ func (s *Server) mcpToolCatalog() []MCPTool {
 				},
 			},
 		},
+		{
+			Name:        "revlab_dbg_session",
+			Description: "Manage persistent read-only interactive debugger sessions (LLDB on macOS/Linux, CDB on Windows) for authorized binaries or PIDs. Supports create, exec (strict read-only allowlist), list, and close.",
+			Annotations: ro,
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"action"},
+				"properties": map[string]any{
+					"action":      map[string]any{"type": "string", "enum": []string{"create", "exec", "list", "close"}},
+					"session_id":  map[string]any{"type": "string", "description": "Debug session ID for exec/close."},
+					"binary_path": map[string]any{"type": "string", "description": "Target binary path for create (or provide task_id + rel_path)."},
+					"task_id":     map[string]any{"type": "string", "description": "Workspace task ID for create."},
+					"rel_path":    map[string]any{"type": "string", "description": "Workspace-relative artifact path for create."},
+					"pid":         map[string]any{"type": "integer", "description": "Target process PID to attach during create."},
+					"backend":     map[string]any{"type": "string", "enum": []string{"lldb", "cdb"}, "description": "Optional debugger backend override (default: platform auto)."},
+					"command":     map[string]any{"type": "string", "description": "Read-only debugger inspection command for exec."},
+					"timeout_sec": map[string]any{"type": "integer", "description": "Optional per-command timeout in seconds (1..30)."},
+				},
+			},
+		},
 	}
 }
 
@@ -469,6 +489,8 @@ func (s *Server) dispatchMCPTool(ctx context.Context, name string, rawArgs json.
 		return s.toolFridaRun(ctx, rawArgs)
 	case "revlab_dbg_exec":
 		return s.toolDbgExec(ctx, rawArgs)
+	case "revlab_dbg_session":
+		return s.toolDbgSession(ctx, rawArgs)
 	default:
 		return mcpErrorResult(fmt.Sprintf("unknown tool %q", name))
 	}
@@ -1720,6 +1742,83 @@ func (s *Server) toolDbgExec(ctx context.Context, rawArgs json.RawMessage) MCPTo
 		"stdout":    truncateStr(res.Stdout, 16384),
 		"stderr":    truncateStr(res.Stderr, 4096),
 	})
+}
+
+func (s *Server) toolDbgSession(ctx context.Context, rawArgs json.RawMessage) MCPToolCallResult {
+	var a struct {
+		Action     string `json:"action"`
+		SessionID  string `json:"session_id"`
+		BinaryPath string `json:"binary_path"`
+		TaskID     string `json:"task_id"`
+		RelPath    string `json:"rel_path"`
+		PID        int    `json:"pid"`
+		Backend    string `json:"backend"`
+		Command    string `json:"command"`
+		TimeoutSec int    `json:"timeout_sec"`
+	}
+	if err := json.Unmarshal(rawArgs, &a); err != nil {
+		return mcpErrorResult("invalid arguments: " + err.Error())
+	}
+	switch strings.ToLower(strings.TrimSpace(a.Action)) {
+	case "create":
+		res, _, err := s.createDebugSession(ctx, DebugSessionCreateRequest{
+			BinaryPath: a.BinaryPath,
+			TaskID:     a.TaskID,
+			RelPath:    a.RelPath,
+			PID:        a.PID,
+			Backend:    a.Backend,
+		})
+		if err != nil {
+			return mcpErrorResult(err.Error())
+		}
+		return mcpJSONResult(res)
+	case "list":
+		list := s.debugSessions.List()
+		return mcpJSONResult(DebugSessionListResponse{
+			OK:          true,
+			Sessions:    list,
+			Count:       len(list),
+			MaxSessions: s.debugSessions.maxSessions,
+		})
+	case "exec":
+		sid := strings.TrimSpace(a.SessionID)
+		if !reDebugSessionID.MatchString(sid) {
+			return mcpErrorResult(fmt.Sprintf("invalid session_id %q", a.SessionID))
+		}
+		cmd := strings.TrimSpace(a.Command)
+		if cmd == "" {
+			return mcpErrorResult("command is required for action=exec")
+		}
+		timeout := defaultDebugExecTimeout
+		if a.TimeoutSec > 0 {
+			if a.TimeoutSec > int(maxDebugExecTimeout/time.Second) {
+				a.TimeoutSec = int(maxDebugExecTimeout / time.Second)
+			}
+			timeout = time.Duration(a.TimeoutSec) * time.Second
+		}
+		execCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		res, err := s.debugSessions.Exec(execCtx, sid, cmd)
+		if err != nil {
+			return mcpErrorResult(err.Error())
+		}
+		return mcpJSONResult(res)
+	case "close":
+		sid := strings.TrimSpace(a.SessionID)
+		if !reDebugSessionID.MatchString(sid) {
+			return mcpErrorResult(fmt.Sprintf("invalid session_id %q", a.SessionID))
+		}
+		if err := s.debugSessions.Close(sid); err != nil {
+			return mcpErrorResult(err.Error())
+		}
+		return mcpJSONResult(map[string]any{
+			"ok":         true,
+			"session_id": sid,
+			"closed":     true,
+		})
+	default:
+		return mcpErrorResult(fmt.Sprintf("unsupported action %q (want create, exec, list, or close)", a.Action))
+	}
 }
 
 func sniffMagic(data []byte) string {

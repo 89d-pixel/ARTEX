@@ -146,7 +146,15 @@ import { cn } from "@/lib/utils";
 const VIEWS = ["projects", "workspace", "devices", "hosts", "toolkit", "setup"] as const;
 type View = (typeof VIEWS)[number];
 const SUBS = ["overview", "code", "graph", "structs", "locator", "timeline", "screen", "research", "tasks", "report"] as const;
+const SUB_QUERY_VALUES = [...SUBS, "device"] as const;
 type WorkspaceSub = (typeof SUBS)[number];
+
+function normalizeWorkspaceSub(raw: string | null | undefined): WorkspaceSub | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (trimmed === "device") return "screen";
+  return SUBS.includes(trimmed as WorkspaceSub) ? (trimmed as WorkspaceSub) : null;
+}
 
 const LS_LAST_PROJECT = "revlab:last_project_id";
 const LS_LAST_SUB = "revlab:project_sub";
@@ -249,10 +257,10 @@ function legacyTabView(tab: string | null): { view: View; sub?: WorkspaceSub } |
 export default function RevlabPage() {
   const [viewParam] = useQueryState("view", "projects", VIEWS);
   const [projectParam] = useQueryState("project", "");
-  const [subParam] = useQueryState("sub", "overview", SUBS);
+  const [subParam] = useQueryState("sub", "overview", SUB_QUERY_VALUES);
   const [bpParam] = useQueryState("bp", "");
   const view = viewParam as View;
-  const sub = subParam as WorkspaceSub;
+  const sub: WorkspaceSub = normalizeWorkspaceSub(subParam) ?? "overview";
 
   const [status, setStatus] = React.useState<RevlabStatus | null>(null);
   const [hosts, setHosts] = React.useState<RevlabHost[]>([]);
@@ -520,15 +528,10 @@ export default function RevlabPage() {
     const params = new URLSearchParams(window.location.search);
     if (params.has("view")) return;
     const urlProject = params.get("project")?.trim();
-    const urlSub = params.get("sub")?.trim();
+    const urlSub = normalizeWorkspaceSub(params.get("sub"));
     if (urlProject && projects.some((p) => p.id === urlProject)) {
-      const storedSub = lsGet(LS_LAST_SUB);
-      const targetSub =
-        urlSub && SUBS.includes(urlSub as WorkspaceSub)
-          ? (urlSub as WorkspaceSub)
-          : SUBS.includes(storedSub as WorkspaceSub)
-            ? (storedSub as WorkspaceSub)
-            : "overview";
+      const storedSub = normalizeWorkspaceSub(lsGet(LS_LAST_SUB));
+      const targetSub = urlSub ?? storedSub ?? "overview";
       go({ view: "workspace", project: urlProject, sub: targetSub }, "replace");
       return;
     }
@@ -538,14 +541,8 @@ export default function RevlabPage() {
     if (legacy && legacy.view !== "workspace") {
       go({ view: legacy.view }, "replace");
     } else if (lastExists && last) {
-      const storedSub = lsGet(LS_LAST_SUB);
-      const restoredSub =
-        legacy?.sub ??
-        (urlSub && SUBS.includes(urlSub as WorkspaceSub)
-          ? (urlSub as WorkspaceSub)
-          : SUBS.includes(storedSub as WorkspaceSub)
-            ? (storedSub as WorkspaceSub)
-            : "overview");
+      const storedSub = normalizeWorkspaceSub(lsGet(LS_LAST_SUB));
+      const restoredSub = legacy?.sub ?? urlSub ?? storedSub ?? "overview";
       go({ view: "workspace", project: last, sub: restoredSub }, "replace");
     } else {
       go({ view: "projects" }, "replace");
@@ -2019,43 +2016,89 @@ function ProjectWorkspace({
     return scoped.length > 0 ? scoped : projects;
   }, [businessProject, projects]);
 
-  const activityItems: Array<{
+  const isMobileTarget =
+    project.platform === "android" ||
+    project.platform === "ios" ||
+    project.kind === "apk" ||
+    project.kind === "aab" ||
+    project.kind === "dex" ||
+    project.kind === "ipa";
+
+  type ActivityRailItem = {
     id: WorkspaceSub;
     label: string;
     title: string;
     icon: React.ComponentType<{ className?: string }>;
-    indicator?: "online" | "running";
+    indicator?: "online" | "running" | "mobile";
     count?: number;
+    muted?: boolean;
+  };
+
+  const activityPillars: Array<{
+    id: "home" | "analyze" | "research" | "deliver" | "activity";
+    label: string;
+    items: ActivityRailItem[];
   }> = [
-    { id: "overview", label: t("Overview"), title: t("Project overview and settings"), icon: LayoutDashboardIcon },
-    { id: "graph", label: t("Call graph"), title: t("Call graph & behavior chains"), icon: WaypointsIcon },
-    { id: "code", label: t("Code"), title: t("Code and symbols"), icon: Code2Icon },
-    { id: "structs", label: t("Structs"), title: t("Structs & Protocols"), icon: BinaryIcon },
-    { id: "locator", label: t("Locate"), title: t("Locator & Bridges"), icon: CrosshairIcon },
     {
-      id: "screen",
-      label: t("Device"),
-      title: t("Bound device & live screen"),
-      icon: MonitorPlayIcon,
-      indicator: boundDevice?.online ? "online" : undefined,
+      id: "home",
+      label: t("Home"),
+      items: [{ id: "overview", label: t("Overview"), title: t("Project overview and settings"), icon: LayoutDashboardIcon }],
     },
-    { id: "timeline", label: t("Timeline & Playbooks"), title: t("Timeline & Playbooks"), icon: ActivityIcon },
+    {
+      id: "analyze",
+      label: t("Analyze"),
+      items: [
+        { id: "graph", label: t("Call graph"), title: t("Call graph & behavior chains"), icon: WaypointsIcon },
+        { id: "code", label: t("Code"), title: t("Code and symbols"), icon: Code2Icon },
+        { id: "structs", label: t("Structs"), title: t("Structs & Protocols"), icon: BinaryIcon },
+        { id: "locator", label: t("Locate"), title: t("Locator & Bridges"), icon: CrosshairIcon },
+        {
+          id: "screen",
+          label: t("Device"),
+          title: isMobileTarget
+            ? t("Bound device & live screen (mobile tool)")
+            : t("Bound device & live screen (mobile tool — optional for {platform})", {
+                platform: project.platform || project.kind,
+              }),
+          icon: MonitorPlayIcon,
+          indicator: boundDevice?.online ? "online" : isMobileTarget ? "mobile" : undefined,
+          muted: !isMobileTarget,
+        },
+      ],
+    },
     {
       id: "research",
       label: t("Research"),
-      title: t("Research threads and evidence index"),
-      icon: GitBranchIcon,
-      count: researchEntryTotal > 0 ? researchEntryTotal : undefined,
+      items: [
+        {
+          id: "research",
+          label: t("Research"),
+          title: t("Research threads and evidence index"),
+          icon: GitBranchIcon,
+          count: researchEntryTotal > 0 ? researchEntryTotal : undefined,
+        },
+      ],
     },
     {
-      id: "tasks",
-      label: t("Tasks"),
-      title: t("AI tasks"),
-      icon: SparklesIcon,
-      indicator: running ? "running" : undefined,
-      count: tasks.length > 0 ? tasks.length : undefined,
+      id: "deliver",
+      label: t("Deliver"),
+      items: [{ id: "report", label: t("Report"), title: t("Consolidated report"), icon: FileTextIcon }],
     },
-    { id: "report", label: t("Report"), title: t("Consolidated report"), icon: FileTextIcon },
+    {
+      id: "activity",
+      label: t("Activity & Tasks"),
+      items: [
+        { id: "timeline", label: t("Timeline & Playbooks"), title: t("Timeline & Playbooks"), icon: ActivityIcon },
+        {
+          id: "tasks",
+          label: t("Tasks"),
+          title: t("AI tasks"),
+          icon: SparklesIcon,
+          indicator: running ? "running" : undefined,
+          count: tasks.length > 0 ? tasks.length : undefined,
+        },
+      ],
+    },
   ];
 
   const handleActivitySelect = (nextSub: WorkspaceSub) => {
@@ -2378,55 +2421,81 @@ function ProjectWorkspace({
 
       {/* Main IDE Body: Left Activity Rail + Central Workspace Area */}
       <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
-        {/* Left Activity Rail (48px) */}
+        {/* Left Activity Rail (48px) — 4 Commercial Workflow Pillars + Activity */}
         <nav
           data-testid="activity-rail"
           aria-label={t("RevLab sections")}
-          className="flex w-12 shrink-0 flex-col items-center gap-1 overflow-y-auto border-r bg-muted/20 py-2"
+          className="flex w-12 shrink-0 flex-col items-center gap-0.5 overflow-y-auto border-r bg-muted/20 py-1.5"
         >
-          {activityItems.map((item) => {
-            const Icon = item.icon;
-            const isActive =
-              layoutPreset === "focus"
-                ? sub === item.id
-                : (layoutPreset === "research" && (item.id === "graph" || item.id === "research")) ||
-                  (layoutPreset === "reading" && (item.id === "code" || item.id === "structs")) ||
-                  (layoutPreset === "observation" &&
-                    (item.id === "graph" || item.id === "screen" || (item.id === "timeline" && bottomDrawerOpen))) ||
-                  (layoutPreset === "compare" && (item.id === "report" || item.id === "locator"));
-            return (
-              <button
-                key={item.id}
-                type="button"
-                data-activity-sub={item.id}
-                aria-label={item.label}
-                aria-current={isActive ? "page" : undefined}
-                title={item.title}
-                onClick={() => handleActivitySelect(item.id)}
-                className={cn(
-                  "relative flex size-9 shrink-0 items-center justify-center rounded-md transition-colors",
-                  isActive
-                    ? "bg-accent text-accent-foreground before:absolute before:inset-y-1.5 before:left-0 before:w-0.5 before:rounded-r before:bg-primary"
-                    : "text-muted-foreground hover:bg-muted hover:text-foreground",
-                )}
+          {activityPillars.map((pillar, pillarIdx) => (
+            <React.Fragment key={pillar.id}>
+              {pillarIdx > 0 && (
+                <div
+                  role="separator"
+                  aria-hidden="true"
+                  className={cn(
+                    "my-0.5 h-px w-6 shrink-0 bg-border/70",
+                    pillar.id === "activity" && "mt-auto",
+                  )}
+                />
+              )}
+              <div
+                role="group"
+                aria-label={pillar.label}
+                data-rail-pillar={pillar.id}
+                className="flex shrink-0 flex-col items-center gap-1"
               >
-                <Icon className="size-4" />
-                {item.indicator === "online" && (
-                  <span className="absolute top-1.5 right-1.5 size-1.5 rounded-full bg-emerald-500" />
-                )}
-                {item.indicator === "running" && (
-                  <span className="absolute top-1 right-1">
-                    <PulseDot />
-                  </span>
-                )}
-                {!item.indicator && item.count !== undefined && (
-                  <span className="absolute right-0.5 bottom-0.5 rounded bg-muted px-0.5 font-mono text-[8.5px] leading-none text-muted-foreground tabular-nums">
-                    {item.count > 99 ? "99+" : item.count}
-                  </span>
-                )}
-              </button>
-            );
-          })}
+                {pillar.items.map((item) => {
+                  const Icon = item.icon;
+                  const isActive =
+                    layoutPreset === "focus"
+                      ? sub === item.id
+                      : (layoutPreset === "research" && (item.id === "graph" || item.id === "research")) ||
+                        (layoutPreset === "reading" && (item.id === "code" || item.id === "structs")) ||
+                        (layoutPreset === "observation" &&
+                          (item.id === "graph" || item.id === "screen" || (item.id === "timeline" && bottomDrawerOpen))) ||
+                        (layoutPreset === "compare" && (item.id === "report" || item.id === "locator"));
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      data-activity-sub={item.id}
+                      aria-label={item.label}
+                      aria-current={isActive ? "page" : undefined}
+                      title={`${pillar.label} · ${item.title}`}
+                      onClick={() => handleActivitySelect(item.id)}
+                      className={cn(
+                        "relative flex size-9 shrink-0 items-center justify-center rounded-md transition-colors",
+                        isActive
+                          ? "bg-accent text-accent-foreground before:absolute before:inset-y-1.5 before:left-0 before:w-0.5 before:rounded-r before:bg-primary"
+                          : item.muted
+                            ? "text-muted-foreground/55 hover:bg-muted hover:text-foreground"
+                            : "text-muted-foreground hover:bg-muted hover:text-foreground",
+                      )}
+                    >
+                      <Icon className="size-4" />
+                      {item.indicator === "online" && (
+                        <span className="absolute top-1.5 right-1.5 size-1.5 rounded-full bg-emerald-500" />
+                      )}
+                      {item.indicator === "mobile" && (
+                        <span className="absolute top-1.5 right-1.5 size-1.5 rounded-full bg-sky-500/80" />
+                      )}
+                      {item.indicator === "running" && (
+                        <span className="absolute top-1 right-1">
+                          <PulseDot />
+                        </span>
+                      )}
+                      {(!item.indicator || item.indicator === "mobile") && item.count !== undefined && (
+                        <span className="absolute right-0.5 bottom-0.5 rounded bg-muted px-0.5 font-mono text-[8.5px] leading-none text-muted-foreground tabular-nums">
+                          {item.count > 99 ? "99+" : item.count}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </React.Fragment>
+          ))}
         </nav>
 
         {/* Central Workspace Area */}
@@ -2511,6 +2580,8 @@ function ProjectWorkspace({
                   <StructInspectorPanel
                     key={project.id}
                     target={project}
+                    boundDevice={boundDevice}
+                    hosts={hosts}
                     focusRequest={structFocusReq}
                     refreshVersion={workspaceRefreshVersion}
                   />
@@ -2587,6 +2658,7 @@ function ProjectWorkspace({
                     onWorkspaceChange={handleResearchChange}
                     onReload={() => void loadResearch()}
                     onLaunchTask={onLaunchTask}
+                    onJumpNode={jumpToGraphNode}
                     focusRequest={researchFocusReq}
                     refreshVersion={workspaceRefreshVersion}
                     compact={false}
@@ -2628,6 +2700,7 @@ function ProjectWorkspace({
                       navigateToVisiblePanel("graph");
                     }}
                     onContinueWork={(nextSub) => navigateToVisiblePanel(nextSub)}
+                    onResearchMutated={() => void loadResearch()}
                   />
                 </div>
               )}
@@ -2650,6 +2723,7 @@ function ProjectWorkspace({
                   onWorkspaceChange={handleResearchChange}
                   onReload={() => void loadResearch()}
                   onLaunchTask={onLaunchTask}
+                  onJumpNode={jumpToGraphNode}
                   focusRequest={researchFocusReq}
                   refreshVersion={workspaceRefreshVersion}
                   compact={true}
@@ -2679,6 +2753,8 @@ function ProjectWorkspace({
                 <StructInspectorPanel
                   key={project.id}
                   target={project}
+                  boundDevice={boundDevice}
+                  hosts={hosts}
                   compact={true}
                   focusRequest={structFocusReq}
                   refreshVersion={workspaceRefreshVersion}
@@ -2722,6 +2798,7 @@ function ProjectWorkspace({
                     setDiffOverlay(diff);
                     navigateToVisiblePanel("graph");
                   }}
+                  onResearchMutated={() => void loadResearch()}
                 />
               </div>
               <div className="min-h-0 min-w-0 overflow-y-auto p-3">
@@ -2822,6 +2899,7 @@ function ProjectWorkspace({
               onWorkspaceChange={handleResearchChange}
               onReload={() => void loadResearch()}
               onLaunchTask={onLaunchTask}
+              onJumpNode={jumpToGraphNode}
               focusRequest={researchFocusReq}
               refreshVersion={workspaceRefreshVersion}
               compact={true}

@@ -69,6 +69,9 @@ type Server struct {
 	// persistent decompiler cache key (<tool>-<sha256_prefix>).
 	cacheMu    sync.Mutex
 	cacheLocks map[string]*sync.Mutex
+
+	// debugSessions manages bounded stateful read-only debugger sessions (lldb/cdb).
+	debugSessions *DebugSessionManager
 }
 
 // NewServer initializes a hostd Server, creates its workspace root, runs an
@@ -115,6 +118,7 @@ func NewServer(cfg Config) (*Server, error) {
 		mux:           http.NewServeMux(),
 		sessions:      make(map[string]time.Time),
 		cacheLocks:    make(map[string]*sync.Mutex),
+		debugSessions: NewDebugSessionManager(cfg.MaxDebugSessions, cfg.DebugSessionIdleTTL, cfg.DebugSessionFactory),
 	}
 
 	probeCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -132,6 +136,14 @@ func NewServer(cfg Config) (*Server, error) {
 // Handler returns the server's HTTP handler.
 func (s *Server) Handler() http.Handler {
 	return s.guardBrowser(s.mux)
+}
+
+// Close releases background resources owned by Server (such as active
+// interactive debugger sessions and idle reapers).
+func (s *Server) Close() {
+	if s.debugSessions != nil {
+		s.debugSessions.CloseAll()
+	}
 }
 
 // Config returns a copy of the resolved server configuration.
@@ -219,8 +231,14 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /v1/devices/{id}/screenshot", s.requireAuth(s.handleDeviceScreenshot))
 	s.mux.HandleFunc("GET /v1/devices/{id}/stream", s.requireAuth(s.handleDeviceStream))
 	s.mux.HandleFunc("POST /v1/devices/{id}/proxy", s.requireAuth(s.handleDeviceProxy))
+	s.mux.HandleFunc("POST /v1/devices/{id}/memory/read", s.requireAuth(s.handleDeviceMemoryRead))
 	s.mux.HandleFunc("POST /v1/workspace/sync", s.requireAuth(s.handleWorkspaceSync))
 	s.mux.HandleFunc("POST /v1/emulate/boundary", s.requireAuth(s.handleEmulateBoundary))
+	// Managed stateful read-only debugger sessions (debug_session.go).
+	s.mux.HandleFunc("POST /v1/debug/sessions", s.requireAuth(s.handleDebugSessionCreate))
+	s.mux.HandleFunc("GET /v1/debug/sessions", s.requireAuth(s.handleDebugSessionList))
+	s.mux.HandleFunc("POST /v1/debug/sessions/{id}/exec", s.requireAuth(s.handleDebugSessionExec))
+	s.mux.HandleFunc("DELETE /v1/debug/sessions/{id}", s.requireAuth(s.handleDebugSessionDelete))
 	// Environment doctor (doctor.go): lists tool paths and env, so auth-only.
 	s.mux.HandleFunc("GET /v1/doctor", s.requireAuth(s.handleConfiguredDoctor))
 

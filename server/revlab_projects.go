@@ -1,10 +1,12 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"sort"
 	"strings"
@@ -682,5 +684,644 @@ func (s *Server) revlabDiffTargets(w http.ResponseWriter, r *http.Request) {
 		"removed_sinks": sortItems(removedSinks),
 		"added_flows":   addedFlows,
 		"removed_flows": removedFlows,
+	})
+}
+
+// ============================================================================
+// V2.2 Version Research Inheritance Engine API
+// ============================================================================
+
+type revlabInheritanceComputeBundle struct {
+	report     *callgraph.InheritanceReport
+	diff       *callgraph.GraphDiff
+	entriesMap map[string]revlabstore.ResearchEntryRecord
+	structsMap map[string]revlabstore.StructRecord
+}
+
+func (s *Server) revlabComputeProjectInheritance(ctx context.Context, projectID, fromID, toID string) (*revlabInheritanceComputeBundle, error) {
+	svc := s.revlabSvc()
+	if _, ok, err := svc.store.GetBusinessProject(ctx, projectID); err != nil {
+		return nil, err
+	} else if !ok {
+		return nil, revlabErrf(http.StatusNotFound, "business project %q not found", projectID)
+	}
+
+	links, err := svc.store.ListProjectObjects(ctx, projectID)
+	if err != nil {
+		return nil, fmt.Errorf("load project objects: %w", err)
+	}
+	var fromLinked, toLinked bool
+	for _, link := range links {
+		if link.TargetID == fromID {
+			fromLinked = true
+		}
+		if link.TargetID == toID {
+			toLinked = true
+		}
+	}
+	if !fromLinked || !toLinked {
+		return nil, revlabErrf(http.StatusForbidden, "both from_target_id and to_target_id must belong to business project %q", projectID)
+	}
+
+	if _, ok, err := svc.store.GetTargetByID(ctx, fromID); err != nil {
+		return nil, fmt.Errorf("load from target: %w", err)
+	} else if !ok {
+		return nil, revlabErrf(http.StatusNotFound, "from_target_id %q not found", fromID)
+	}
+	if _, ok, err := svc.store.GetTargetByID(ctx, toID); err != nil {
+		return nil, fmt.Errorf("load to target: %w", err)
+	} else if !ok {
+		return nil, revlabErrf(http.StatusNotFound, "to_target_id %q not found", toID)
+	}
+
+	fromGraphRaw, err := s.revlabLoadCallGraph(ctx, fromID)
+	if err != nil {
+		return nil, fmt.Errorf("load from callgraph: %w", err)
+	}
+	toGraph, err := s.revlabLoadCallGraph(ctx, toID)
+	if err != nil {
+		return nil, fmt.Errorf("load to callgraph: %w", err)
+	}
+
+	// Build an enriched in-memory copy of fromGraph incorporating persisted
+	// symbol mappings so semantic renames stored in revlab_symbol_mappings are
+	// evaluated identically to inline node metadata.
+	fromSyms, err := svc.store.ListSymbolMappings(ctx, fromID)
+	if err != nil {
+		return nil, fmt.Errorf("load from symbol mappings: %w", err)
+	}
+	symByID := make(map[string]revlabstore.SymbolMappingRecord, len(fromSyms))
+	for _, sm := range fromSyms {
+		symByID[sm.SymbolID] = sm
+		if norm := callgraph.NormalizeNodeID(sm.SymbolID); norm != "" {
+			symByID[norm] = sm
+		}
+	}
+
+	fromSnap := fromGraphRaw.Snapshot()
+	enrichedFrom := callgraph.New(fromID)
+	enrichedNodes := make([]callgraph.Node, 0, len(fromSnap.Nodes))
+	for _, n := range fromSnap.Nodes {
+		if sm, ok := symByID[n.ID]; ok {
+			if n.Meta == nil {
+				n.Meta = make(map[string]any)
+			}
+			if sm.SemanticName != "" && strings.TrimSpace(revlabNodeMetaStr(n, "semantic_name")) == "" {
+				n.Meta["semantic_name"] = sm.SemanticName
+			}
+			if sm.Reviewed {
+				n.Meta["reviewed"] = true
+			}
+		}
+		enrichedNodes = append(enrichedNodes, n)
+	}
+	enrichedFrom.Merge(enrichedNodes, fromSnap.Edges)
+
+	fromEntries, err := svc.store.ListResearchEntriesByScope(ctx, fromID, projectID)
+	if err != nil {
+		return nil, fmt.Errorf("load scoped research entries: %w", err)
+	}
+	entriesMap := make(map[string]revlabstore.ResearchEntryRecord, len(fromEntries))
+	entryInputs := make([]callgraph.InheritanceEntryInput, 0, len(fromEntries))
+	for _, e := range fromEntries {
+		entriesMap[e.ID] = e
+		var nodeIDs []string
+		if e.NodeID != "" {
+			nodeIDs = append(nodeIDs, e.NodeID)
+		}
+		nodeIDs = append(nodeIDs, e.EvidenceRefs...)
+		nodeIDs = append(nodeIDs, e.SupportingRefs...)
+		entryInputs = append(entryInputs, callgraph.InheritanceEntryInput{
+			ID:           e.ID,
+			LineID:       e.LineID,
+			Kind:         e.Kind,
+			Title:        e.Title,
+			Body:         e.Body,
+			Source:       e.Source,
+			LedgerStatus: revlabstore.DeriveLedgerStatus(e),
+			NodeIDs:      nodeIDs,
+		})
+	}
+
+	fromStructs, err := svc.store.ListStructs(ctx, fromID)
+	if err != nil {
+		return nil, fmt.Errorf("load structs: %w", err)
+	}
+	structsMap := make(map[string]revlabstore.StructRecord, len(fromStructs))
+	structDefs := make([]callgraph.StructDef, 0, len(fromStructs))
+	for _, st := range fromStructs {
+		structsMap[st.ID] = st
+		structDefs = append(structDefs, st.ToStructDef())
+	}
+
+	diff := callgraph.DiffGraphs(enrichedFrom, toGraph)
+	report := callgraph.ComputeVersionInheritance(enrichedFrom, toGraph, diff, entryInputs, structDefs)
+	report.ProjectID = projectID
+	return &revlabInheritanceComputeBundle{
+		report:     report,
+		diff:       diff,
+		entriesMap: entriesMap,
+		structsMap: structsMap,
+	}, nil
+}
+
+// GET /api/revlab/projects/{id}/inheritance?from_target_id=<A>&to_target_id=<B>
+func (s *Server) revlabGetVersionInheritance(w http.ResponseWriter, r *http.Request) {
+	projectID := strings.TrimSpace(r.PathValue("id"))
+	if projectID == "" {
+		writeErr(w, http.StatusBadRequest, "missing project id")
+		return
+	}
+	q := r.URL.Query()
+	fromID := firstNonEmpty(strings.TrimSpace(q.Get("from_target_id")), strings.TrimSpace(q.Get("from")), strings.TrimSpace(q.Get("base")))
+	toID := firstNonEmpty(strings.TrimSpace(q.Get("to_target_id")), strings.TrimSpace(q.Get("to")), strings.TrimSpace(q.Get("head")))
+	if err := revlabValidateTargetID(fromID); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid from_target_id: "+err.Error())
+		return
+	}
+	if err := revlabValidateTargetID(toID); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid to_target_id: "+err.Error())
+		return
+	}
+	if fromID == toID {
+		writeErr(w, http.StatusBadRequest, "from_target_id and to_target_id must be different")
+		return
+	}
+
+	bundle, err := s.revlabComputeProjectInheritance(r.Context(), projectID, fromID, toID)
+	if err != nil {
+		writeRevlabAPIErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, bundle.report)
+}
+
+type revlabInheritanceApplyItemResult struct {
+	ItemID        string `json:"item_id"`
+	ItemType      string `json:"item_type,omitempty"`
+	Bucket        string `json:"bucket,omitempty"`
+	Status        string `json:"status"` // applied | skipped
+	Reason        string `json:"reason,omitempty"`
+	TargetNodeID  string `json:"target_node_id,omitempty"`
+	CreatedID     string `json:"created_id,omitempty"`
+	NeedsReview   bool   `json:"needs_review,omitempty"`
+	LedgerStatus  string `json:"ledger_status,omitempty"`
+}
+
+// POST /api/revlab/projects/{id}/inheritance/apply
+func (s *Server) revlabApplyVersionInheritance(w http.ResponseWriter, r *http.Request) {
+	projectID := strings.TrimSpace(r.PathValue("id"))
+	if projectID == "" {
+		writeErr(w, http.StatusBadRequest, "missing project id")
+		return
+	}
+	var req struct {
+		FromTargetID string   `json:"from_target_id"`
+		ToTargetID   string   `json:"to_target_id"`
+		ItemIDs      []string `json:"item_ids"`
+		TargetLineID string   `json:"target_line_id"`
+	}
+	dec := json.NewDecoder(io.LimitReader(r.Body, revlabMaxProjectBodyBytes))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid inheritance apply JSON: "+err.Error())
+		return
+	}
+	fromID := strings.TrimSpace(req.FromTargetID)
+	toID := strings.TrimSpace(req.ToTargetID)
+	if err := revlabValidateTargetID(fromID); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid from_target_id: "+err.Error())
+		return
+	}
+	if err := revlabValidateTargetID(toID); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid to_target_id: "+err.Error())
+		return
+	}
+	if fromID == toID {
+		writeErr(w, http.StatusBadRequest, "from_target_id and to_target_id must be different")
+		return
+	}
+	if len(req.ItemIDs) == 0 {
+		writeErr(w, http.StatusBadRequest, "item_ids is required")
+		return
+	}
+
+	ctx := r.Context()
+	svc := s.revlabSvc()
+	bundle, err := s.revlabComputeProjectInheritance(ctx, projectID, fromID, toID)
+	if err != nil {
+		writeRevlabAPIErr(w, err)
+		return
+	}
+
+	// Validate explicit target_line_id against strict project_id scope before mutating anything.
+	destLineID := strings.TrimSpace(req.TargetLineID)
+	if destLineID != "" {
+		line, found, err := svc.store.GetResearchLineByScope(ctx, toID, projectID, destLineID)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "load target research line: "+err.Error())
+			return
+		}
+		if !found || line.ProjectID != projectID {
+			writeErr(w, http.StatusForbidden, fmt.Sprintf("target_line_id %q does not belong to target %q in project %q", destLineID, toID, projectID))
+			return
+		}
+	}
+
+	// Index all evaluated items and old->new node mapping.
+	itemByID := make(map[string]callgraph.InheritanceItem)
+	for _, list := range [][]callgraph.InheritanceItem{
+		bundle.report.Reusable,
+		bundle.report.NeedsConfirm,
+		bundle.report.Invalidated,
+		bundle.report.NewFindings,
+	} {
+		for _, it := range list {
+			itemByID[it.ID] = it
+		}
+	}
+	oldToNewNode := make(map[string]string, len(bundle.diff.Nodes))
+	for _, dn := range bundle.diff.Nodes {
+		if dn.OldNodeID != "" && dn.NewNodeID != "" {
+			oldToNewNode[dn.OldNodeID] = dn.NewNodeID
+		}
+	}
+
+	// Existing symbol mappings on destination target (to protect human-reviewed symbols).
+	existingToSyms, err := svc.store.ListSymbolMappings(ctx, toID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "load target symbols: "+err.Error())
+		return
+	}
+	protectedSym := make(map[string]bool, len(existingToSyms))
+	for _, sm := range existingToSyms {
+		if sm.Reviewed {
+			protectedSym[sm.SymbolID] = true
+		}
+	}
+
+	actor := strings.TrimSpace(s.approver(r))
+	if actor == "" {
+		actor = "operator"
+	}
+
+	ensureDestLine := func() (string, error) {
+		if destLineID != "" {
+			return destLineID, nil
+		}
+		lines, err := svc.store.ListResearchLinesByScope(ctx, toID, projectID)
+		if err != nil {
+			return "", err
+		}
+		for _, l := range lines {
+			if l.Status == "" || l.Status == "active" {
+				destLineID = l.ID
+				return destLineID, nil
+			}
+		}
+		if len(lines) > 0 {
+			destLineID = lines[0].ID
+			return destLineID, nil
+		}
+		created, err := svc.store.UpsertResearchLine(ctx, revlabstore.ResearchLineRecord{
+			ID:        revlabNewResearchID("rline"),
+			TargetID:  toID,
+			ProjectID: projectID,
+			Title:     fmt.Sprintf("Inherited Research (%s)", fromID),
+			Summary:   fmt.Sprintf("Research entries inherited from %s within project %s", fromID, projectID),
+			Status:    "active",
+		})
+		if err != nil {
+			return "", err
+		}
+		destLineID = created.ID
+		return destLineID, nil
+	}
+
+	// Lock destination graph only if we apply semantic_name updates.
+	var toGraph *callgraph.Graph
+	graphDirty := false
+	loadToGraphLocked := func() (*callgraph.Graph, error) {
+		if toGraph != nil {
+			return toGraph, nil
+		}
+		g, err := svc.store.LoadCallGraph(ctx, toID)
+		if err != nil {
+			return nil, err
+		}
+		toGraph = g
+		return toGraph, nil
+	}
+
+	unlockGraph := revlabLockGraph(toID)
+	defer unlockGraph()
+
+	seenReq := make(map[string]bool, len(req.ItemIDs))
+	results := make([]revlabInheritanceApplyItemResult, 0, len(req.ItemIDs))
+	appliedCount := 0
+	skippedCount := 0
+	appliedIDs := make([]string, 0, len(req.ItemIDs))
+
+	for _, rawID := range req.ItemIDs {
+		itemID := strings.TrimSpace(rawID)
+		if itemID == "" || seenReq[itemID] {
+			continue
+		}
+		seenReq[itemID] = true
+
+		item, ok := itemByID[itemID]
+		if !ok {
+			skippedCount++
+			results = append(results, revlabInheritanceApplyItemResult{
+				ItemID: itemID,
+				Status: "skipped",
+				Reason: "item not found in inheritance report",
+			})
+			continue
+		}
+		if item.Bucket == callgraph.BucketInvalidated || item.Bucket == callgraph.BucketNewFindings {
+			skippedCount++
+			results = append(results, revlabInheritanceApplyItemResult{
+				ItemID:   item.ID,
+				ItemType: item.ItemType,
+				Bucket:   string(item.Bucket),
+				Status:   "skipped",
+				Reason:   fmt.Sprintf("bucket %q is not directly inheritable", item.Bucket),
+			})
+			continue
+		}
+
+		needsReview := item.Bucket == callgraph.BucketNeedsConfirm
+
+		switch item.ItemType {
+		case "semantic_name":
+			if item.TargetNodeID == "" || item.SemanticName == "" {
+				skippedCount++
+				results = append(results, revlabInheritanceApplyItemResult{
+					ItemID:   item.ID,
+					ItemType: item.ItemType,
+					Bucket:   string(item.Bucket),
+					Status:   "skipped",
+					Reason:   "missing target node or semantic name",
+				})
+				continue
+			}
+			if protectedSym[item.TargetNodeID] {
+				skippedCount++
+				results = append(results, revlabInheritanceApplyItemResult{
+					ItemID:       item.ID,
+					ItemType:     item.ItemType,
+					Bucket:       string(item.Bucket),
+					Status:       "skipped",
+					TargetNodeID: item.TargetNodeID,
+					Reason:       "target node already has a human-reviewed symbol mapping",
+				})
+				continue
+			}
+			g, err := loadToGraphLocked()
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, "load target callgraph: "+err.Error())
+				return
+			}
+			node, exists := g.Node(item.TargetNodeID)
+			if !exists {
+				skippedCount++
+				results = append(results, revlabInheritanceApplyItemResult{
+					ItemID:       item.ID,
+					ItemType:     item.ItemType,
+					Bucket:       string(item.Bucket),
+					Status:       "skipped",
+					TargetNodeID: item.TargetNodeID,
+					Reason:       "target node not found in destination callgraph",
+				})
+				continue
+			}
+			meta := make(map[string]any, len(node.Meta)+6)
+			if node.Meta != nil {
+				maps.Copy(meta, node.Meta)
+			}
+			meta["semantic_name"] = item.SemanticName
+			meta["inherited_from_target"] = fromID
+			meta["inherited_from_node"] = item.SourceNodeID
+			meta["inheritance_score"] = item.MatchScore
+			if needsReview {
+				// Hard commercial truthfulness rule: NEVER silently mark uncertain
+				// matches as verified/reviewed.
+				meta["needs_review"] = true
+				meta["reviewed"] = false
+			} else {
+				delete(meta, "needs_review")
+			}
+			node.Meta = meta
+			g.Merge([]callgraph.Node{node}, nil)
+			graphDirty = true
+
+			if _, err := svc.store.UpsertSymbolMapping(ctx, revlabstore.SymbolMappingRecord{
+				TargetID:     toID,
+				SymbolID:     item.TargetNodeID,
+				OriginalName: firstNonEmpty(node.Name, item.TargetNodeID),
+				SemanticName: item.SemanticName,
+				Comment:      fmt.Sprintf("Inherited from %s/%s (score=%.2f, bucket=%s)", fromID, item.SourceNodeID, item.MatchScore, item.Bucket),
+				Reviewed:     false,
+				Source:       "inherited",
+			}); err != nil {
+				writeErr(w, http.StatusInternalServerError, "persist inherited symbol mapping: "+err.Error())
+				return
+			}
+			appliedCount++
+			appliedIDs = append(appliedIDs, item.ID)
+			results = append(results, revlabInheritanceApplyItemResult{
+				ItemID:       item.ID,
+				ItemType:     item.ItemType,
+				Bucket:       string(item.Bucket),
+				Status:       "applied",
+				TargetNodeID: item.TargetNodeID,
+				NeedsReview:  needsReview,
+			})
+
+		case "research_entry":
+			srcEntry, ok := bundle.entriesMap[item.SourceEntryID]
+			if !ok {
+				skippedCount++
+				results = append(results, revlabInheritanceApplyItemResult{
+					ItemID:   item.ID,
+					ItemType: item.ItemType,
+					Bucket:   string(item.Bucket),
+					Status:   "skipped",
+					Reason:   "source research entry not found in project scope",
+				})
+				continue
+			}
+			lineID, err := ensureDestLine()
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, "ensure target research line: "+err.Error())
+				return
+			}
+			newStatus := revlabstore.LedgerStatusEvidenced
+			if needsReview {
+				newStatus = revlabstore.LedgerStatusDraft
+			}
+			meta := make(map[string]any)
+			if srcEntry.Meta != nil {
+				meta = callgraph.DeepCopyMap(srcEntry.Meta)
+			}
+			meta["inherited_from_target"] = fromID
+			meta["inherited_from_entry"] = srcEntry.ID
+			if item.SourceNodeID != "" {
+				meta["inherited_from_node"] = item.SourceNodeID
+			}
+			if item.TargetNodeID != "" {
+				meta["target_node_id"] = item.TargetNodeID
+			}
+			meta["inheritance_score"] = item.MatchScore
+			meta["inheritance_bucket"] = string(item.Bucket)
+			if needsReview {
+				meta["needs_review"] = true
+			}
+
+			newEntry := revlabstore.ResearchEntryRecord{
+				ID:                 revlabNewResearchID("rent"),
+				TargetID:           toID,
+				LineID:             lineID,
+				Kind:               srcEntry.Kind,
+				Title:              srcEntry.Title,
+				Body:               srcEntry.Body,
+				Source:             srcEntry.Source,
+				TaskID:             srcEntry.TaskID,
+				LedgerStatus:       newStatus,
+				ReviewedBy:         "",
+				ReviewedAt:         nil,
+				SupportingRefs:     append([]string(nil), srcEntry.SupportingRefs...),
+				ContradictingRefs:  append([]string(nil), srcEntry.ContradictingRefs...),
+				ApplicableTargetID: toID,
+				NodeID:             item.TargetNodeID,
+				EvidenceRefs:       append([]string(nil), srcEntry.EvidenceRefs...),
+				Meta:               meta,
+			}
+			revlabstore.AppendEntryRevision(&newEntry, revlabstore.ResearchEntryRevision{
+				Action:    "inherited",
+				Actor:     actor,
+				FromState: revlabstore.DeriveLedgerStatus(srcEntry),
+				ToState:   newStatus,
+				Note:      fmt.Sprintf("inherited from %s entry %s (bucket=%s, score=%.2f)", fromID, srcEntry.ID, item.Bucket, item.MatchScore),
+				Timestamp: time.Now().UTC(),
+			})
+			saved, err := svc.store.UpsertResearchEntryByScope(ctx, projectID, newEntry)
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, "persist inherited research entry: "+err.Error())
+				return
+			}
+			appliedCount++
+			appliedIDs = append(appliedIDs, item.ID)
+			results = append(results, revlabInheritanceApplyItemResult{
+				ItemID:       item.ID,
+				ItemType:     item.ItemType,
+				Bucket:       string(item.Bucket),
+				Status:       "applied",
+				TargetNodeID: item.TargetNodeID,
+				CreatedID:    saved.ID,
+				NeedsReview:  needsReview,
+				LedgerStatus: saved.LedgerStatus,
+			})
+
+		case "struct_binding":
+			srcStruct, ok := bundle.structsMap[item.StructID]
+			if !ok {
+				skippedCount++
+				results = append(results, revlabInheritanceApplyItemResult{
+					ItemID:   item.ID,
+					ItemType: item.ItemType,
+					Bucket:   string(item.Bucket),
+					Status:   "skipped",
+					Reason:   "source struct not found",
+				})
+				continue
+			}
+			copiedFields := make([]callgraph.StructField, len(srcStruct.Fields))
+			for i, f := range srcStruct.Fields {
+				cf := f
+				if len(f.NodeRefs) > 0 {
+					remapped := make([]string, 0, len(f.NodeRefs))
+					for _, ref := range f.NodeRefs {
+						if mapped, ok := oldToNewNode[ref]; ok && mapped != "" {
+							remapped = append(remapped, mapped)
+						} else {
+							remapped = append(remapped, ref)
+						}
+					}
+					cf.NodeRefs = remapped
+				}
+				if needsReview {
+					cf.Verified = false
+				}
+				copiedFields[i] = cf
+			}
+			saved, err := svc.store.UpsertStruct(ctx, revlabstore.StructRecord{
+				ID:           srcStruct.ID,
+				TargetID:     toID,
+				Name:         srcStruct.Name,
+				BaseAddr:     srcStruct.BaseAddr,
+				ProtocolHint: srcStruct.ProtocolHint,
+				Fields:       copiedFields,
+			})
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, "persist inherited struct: "+err.Error())
+				return
+			}
+			appliedCount++
+			appliedIDs = append(appliedIDs, item.ID)
+			results = append(results, revlabInheritanceApplyItemResult{
+				ItemID:       item.ID,
+				ItemType:     item.ItemType,
+				Bucket:       string(item.Bucket),
+				Status:       "applied",
+				TargetNodeID: item.TargetNodeID,
+				CreatedID:    saved.ID,
+				NeedsReview:  needsReview,
+			})
+
+		default:
+			skippedCount++
+			results = append(results, revlabInheritanceApplyItemResult{
+				ItemID:   item.ID,
+				ItemType: item.ItemType,
+				Bucket:   string(item.Bucket),
+				Status:   "skipped",
+				Reason:   "unsupported item type",
+			})
+		}
+	}
+
+	if graphDirty && toGraph != nil {
+		if err := svc.store.SaveCallGraph(ctx, toID, toGraph); err != nil {
+			writeErr(w, http.StatusInternalServerError, "save inherited callgraph: "+err.Error())
+			return
+		}
+	}
+
+	s.revlabEmitEvent(ctx, revlabstore.TimelineEvent{
+		TargetID: toID,
+		LineID:   destLineID,
+		Kind:     "version_inheritance_applied",
+		Title:    fmt.Sprintf("Applied %d inherited research item(s) from %s", appliedCount, fromID),
+		Summary:  fmt.Sprintf("project=%s applied=%d skipped=%d", projectID, appliedCount, skippedCount),
+		Payload: map[string]any{
+			"project_id":     projectID,
+			"from_target_id": fromID,
+			"to_target_id":   toID,
+			"applied_count":  appliedCount,
+			"skipped_count":  skippedCount,
+			"applied_ids":    appliedIDs,
+			"actor":          actor,
+		},
+	})
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"project_id":     projectID,
+		"from_target_id": fromID,
+		"to_target_id":   toID,
+		"applied_count":  appliedCount,
+		"skipped_count":  skippedCount,
+		"results":        results,
 	})
 }

@@ -4,8 +4,14 @@ import * as React from "react";
 
 import {
   AlertTriangleIcon,
+  ArrowLeftIcon,
+  ArrowUpRightIcon,
   BinaryIcon,
+  ChevronDownIcon,
+  ChevronUpIcon,
   CopyIcon,
+  CpuIcon,
+  Loader2Icon,
   PlusIcon,
   RefreshCwIcon,
   SaveIcon,
@@ -18,11 +24,27 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
-import { t } from "@/i18n";
-import { copyText } from "@/lib/utils";
+import { intlLocale, t } from "@/i18n";
+import { cn, copyText } from "@/lib/utils";
 
-import { decodeTargetStruct, deleteTargetStruct, listTargetStructs, upsertTargetStruct } from "./api";
-import type { RevlabStructDecodeResult, RevlabStructField, RevlabStructRecord, RevlabTarget } from "./types";
+import {
+  decodeTargetStruct,
+  deleteTargetStruct,
+  listTargetStructs,
+  readRevlabLiveMemory,
+  upsertTargetStruct,
+} from "./api";
+import type {
+  RevlabDecodedField,
+  RevlabDevice,
+  RevlabHost,
+  RevlabLiveMemoryReadResult,
+  RevlabPointerPreview,
+  RevlabStructDecodeResult,
+  RevlabStructField,
+  RevlabStructRecord,
+  RevlabTarget,
+} from "./types";
 
 const FIELD_TYPES: RevlabStructField["type"][] = [
   "int8",
@@ -139,8 +161,86 @@ function defaultSizeForType(ty: RevlabStructField["type"], pointerSize: 4 | 8 = 
   }
 }
 
+const LIVE_READ_SIZES = [32, 64, 128, 256, 512] as const;
+
+function parseHexBytes(hex: string): string[] {
+  const cleaned = hex.replace(/[^0-9a-fA-F]/g, "").toLowerCase();
+  const bytes: string[] = [];
+  for (let i = 0; i + 1 < cleaned.length; i += 2) {
+    bytes.push(cleaned.slice(i, i + 2));
+  }
+  return bytes;
+}
+
+function diffHexByteIndices(prevHex: string, nextHex: string): Set<number> {
+  const changed = new Set<number>();
+  if (!prevHex.trim() || !nextHex.trim()) return changed;
+  const a = parseHexBytes(prevHex);
+  const b = parseHexBytes(nextHex);
+  const len = Math.min(a.length, b.length);
+  for (let i = 0; i < len; i++) {
+    if (a[i] !== b[i]) changed.add(i);
+  }
+  return changed;
+}
+
+function isNonZeroHexAddress(addr: string | undefined): boolean {
+  if (!addr) return false;
+  const trimmed = addr.trim();
+  if (!trimmed) return false;
+  if (/^0x[0]+$/i.test(trimmed) || /^0+$/.test(trimmed)) return false;
+  return /^0x[0-9a-f]+$/i.test(trimmed) || /^[a-zA-Z0-9_.\-]+\+0x[0-9a-f]+$/i.test(trimmed);
+}
+
+function findPointerPreview(
+  field: RevlabDecodedField,
+  previews: RevlabLiveMemoryReadResult["pointer_previews"],
+): RevlabPointerPreview | undefined {
+  if (field.pointer_preview) return field.pointer_preview;
+  if (!previews) return undefined;
+  if (Array.isArray(previews)) {
+    return previews.find(
+      (p) =>
+        (typeof p.field_offset === "number" && p.field_offset === field.offset) ||
+        (typeof p.offset === "number" && p.offset === field.offset) ||
+        (p.field_name && p.field_name === field.name),
+    );
+  }
+  return (
+    previews[field.name] ??
+    previews[String(field.offset)] ??
+    previews[`0x${field.offset.toString(16)}`] ??
+    previews[`+0x${field.offset.toString(16)}`]
+  );
+}
+
+function resolvePointerTargetAddress(
+  field: RevlabDecodedField,
+  preview: RevlabPointerPreview | undefined,
+): string | null {
+  const candidates = [field.target_address, field.pointer_target, preview?.target_addr, preview?.address];
+  if (normalizeFieldType(field.type) === "ptr") {
+    const val = (field.value ?? "").trim();
+    const hexMatch = val.match(/0x[0-9a-fA-F]+/);
+    if (hexMatch) candidates.push(hexMatch[0]);
+  }
+  for (const c of candidates) {
+    if (c && isNonZeroHexAddress(c)) return c.trim();
+  }
+  return null;
+}
+
+function formatLiveTimestamp(ts: string | number | undefined): string {
+  if (!ts) return new Date().toLocaleTimeString(intlLocale);
+  const ms = typeof ts === "number" ? (ts < 1e12 ? ts * 1000 : ts) : Date.parse(ts);
+  if (!Number.isFinite(ms)) return String(ts);
+  return new Date(ms).toLocaleTimeString(intlLocale);
+}
+
 export interface StructInspectorPanelProps {
   target: RevlabTarget;
+  boundDevice?: RevlabDevice;
+  hosts?: RevlabHost[];
   compact?: boolean;
   focusRequest?: { structId?: string; fieldOffset?: number; seq: number } | null;
   refreshVersion?: number;
@@ -222,6 +322,8 @@ function computeDecodeSnapshotKey(opts: {
 
 export function StructInspectorPanel({
   target,
+  boundDevice,
+  hosts,
   compact = false,
   focusRequest = null,
   refreshVersion = 0,
@@ -243,6 +345,47 @@ export function StructInspectorPanel({
   const [loadingList, setLoadingList] = React.useState(false);
   const [loadError, setLoadError] = React.useState<string | null>(null);
   const [highlightedFieldOffset, setHighlightedFieldOffset] = React.useState<number | null>(null);
+
+  // V2.2 Live ReClass memory reader state
+  const [livePanelOpen, setLivePanelOpen] = React.useState(true);
+  const [liveAddr, setLiveAddr] = React.useState("");
+  const [liveSize, setLiveSize] = React.useState<number>(128);
+  const [liveBusy, setLiveBusy] = React.useState(false);
+  const [liveError, setLiveError] = React.useState<string | null>(null);
+  const [liveMeta, setLiveMeta] = React.useState<{
+    address: string;
+    resolvedLabel: string;
+    timestamp: string;
+    pointerPreviews?: RevlabLiveMemoryReadResult["pointer_previews"];
+  } | null>(null);
+  const [previousHex, setPreviousHex] = React.useState("");
+  const [previousHexAddr, setPreviousHexAddr] = React.useState("");
+  const [previousFieldValues, setPreviousFieldValues] = React.useState<Record<string, string>>({});
+  const [addrStack, setAddrStack] = React.useState<Array<{ addr: string; label?: string }>>([]);
+
+  const onlineHost = React.useMemo(() => {
+    if (!hosts?.length) return undefined;
+    const preferredHostId = boundDevice?.host_id || target.host_id;
+    if (preferredHostId) {
+      const exact = hosts.find((h) => h.id === preferredHostId && h.online);
+      if (exact) return exact;
+    }
+    return hosts.find((h) => h.online);
+  }, [hosts, boundDevice?.host_id, target.host_id]);
+
+  const liveConnectionKnown = hosts !== undefined || boundDevice !== undefined;
+  const hasLiveConnection = Boolean(boundDevice?.online || onlineHost);
+  const liveDisabledReason =
+    liveConnectionKnown && !hasLiveConnection
+      ? t("Bind an online device or connect a host daemon to read live process memory")
+      : !liveAddr.trim()
+        ? t("Enter a base address (e.g. module+0x100 or 0x7ff...)")
+        : undefined;
+
+  const changedByteIndices = React.useMemo(() => {
+    if (!liveMeta || !previousHex || previousHexAddr !== liveMeta.address) return new Set<number>();
+    return diffHexByteIndices(previousHex, hexInput);
+  }, [liveMeta, previousHex, previousHexAddr, hexInput]);
 
   const loadSeqRef = React.useRef(0);
   const draftSessionSeqRef = React.useRef(0);
@@ -280,6 +423,13 @@ export function StructInspectorPanel({
     setDecoded(null);
     setDecodedSnapshotKey("");
     setHighlightedFieldOffset(null);
+    setLiveAddr("");
+    setLiveMeta(null);
+    setLiveError(null);
+    setPreviousHex("");
+    setPreviousHexAddr("");
+    setPreviousFieldValues({});
+    setAddrStack([]);
   }, [archDefaults.endian, archDefaults.pointerSize]);
 
   const selectStruct = React.useCallback(
@@ -288,7 +438,9 @@ export function StructInspectorPanel({
       activeIdRef.current = s.id;
       setActiveId(s.id);
       setName(s.name);
-      setBaseAddr(s.base_addr || "0x0");
+      const nextBase = s.base_addr || "0x0";
+      setBaseAddr(nextBase);
+      if (nextBase && nextBase !== "0x0") setLiveAddr(nextBase);
       setProtocolHint(s.protocol_hint || "binary");
       const structEndian = s.endian ?? s.fields.find((f) => f.endian)?.endian ?? archDefaults.endian;
       const structPtrSize: 4 | 8 = s.pointer_size === 4 ? 4 : s.pointer_size === 8 ? 8 : archDefaults.pointerSize;
@@ -306,6 +458,9 @@ export function StructInspectorPanel({
       setDecoded(null);
       setDecodedSnapshotKey("");
       setHighlightedFieldOffset(null);
+      setPreviousHex("");
+      setPreviousHexAddr("");
+      setPreviousFieldValues({});
     },
     [archDefaults.endian, archDefaults.pointerSize],
   );
@@ -555,6 +710,180 @@ export function StructInspectorPanel({
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleReadLiveMemory = async (overrideAddr?: string, opts?: { pushCurrentToStack?: boolean }) => {
+    const queryAddr = (overrideAddr ?? liveAddr).trim();
+    if (!queryAddr) {
+      toast.error(t("Enter a base address (e.g. module+0x100 or 0x7ff...)"));
+      return;
+    }
+    if (liveConnectionKnown && !hasLiveConnection) {
+      toast.error(t("Bind an online device or connect a host daemon to read live process memory"));
+      return;
+    }
+    const reqSessionSeq = draftSessionSeqRef.current;
+    const reqTargetId = target.id;
+    const reqActiveId = activeId;
+    const reqName = name;
+    const reqProtocolHint = protocolHint;
+    const reqEndian = endian;
+    const reqPointerSize = pointerSize;
+    const reqFields = fields.map((f) => ({
+      ...f,
+      type: normalizeFieldType(f.type),
+      endian: f.endian ?? reqEndian,
+    }));
+
+    if (opts?.pushCurrentToStack && liveAddr.trim() && liveAddr.trim() !== queryAddr) {
+      setAddrStack((prev) => [...prev, { addr: liveAddr.trim(), label: liveMeta?.resolvedLabel }]);
+    }
+    if (overrideAddr !== undefined) {
+      setLiveAddr(queryAddr);
+      setBaseAddr(queryAddr);
+    }
+
+    const isSameAddrReread = Boolean(liveMeta && liveMeta.address === queryAddr && hexInput.trim());
+    const prevHexSnapshot = isSameAddrReread ? hexInput : "";
+    const prevFieldMap: Record<string, string> = {};
+    if (isSameAddrReread && decoded?.fields?.length) {
+      for (const df of decoded.fields) {
+        prevFieldMap[`${df.offset}:${df.name}`] = df.raw_hex || df.value;
+      }
+    }
+
+    setLiveBusy(true);
+    setLiveError(null);
+    try {
+      const derefOffsets = reqFields
+        .filter((f) => normalizeFieldType(f.type) === "ptr" && Number.isFinite(f.offset) && f.offset >= 0)
+        .map((f) => f.offset);
+      const res = await readRevlabLiveMemory(reqTargetId, {
+        address: queryAddr,
+        size: liveSize,
+        host_id: boundDevice?.host_id || onlineHost?.id || target.host_id || undefined,
+        device_id: boundDevice?.id || target.device_id || undefined,
+        package: target.package_name || undefined,
+        package_name: target.package_name || undefined,
+        endian: reqEndian,
+        pointer_size: reqPointerSize,
+        ptr_size: reqPointerSize,
+        deref_offsets: derefOffsets.length > 0 ? derefOffsets : undefined,
+        struct_id: reqActiveId || undefined,
+        struct_def: reqFields.length
+          ? {
+              id: reqActiveId || "draft",
+              name: reqName || "LiveStruct",
+              base_addr: queryAddr,
+              endian: reqEndian,
+              pointer_size: reqPointerSize,
+              fields: reqFields,
+            }
+          : undefined,
+        follow_pointers: true,
+      });
+      if (reqTargetId !== activeTargetIdRef.current || reqSessionSeq !== draftSessionSeqRef.current) return;
+      const freshHex = (res.hex ?? "").trim();
+      setPreviousHex(prevHexSnapshot);
+      setPreviousHexAddr(isSameAddrReread ? queryAddr : "");
+      setPreviousFieldValues(prevFieldMap);
+      setHexInput(freshHex);
+      setBaseAddr(queryAddr);
+      const modName = res.module || res.module_name;
+      const formattedOffset =
+        typeof res.offset === "number"
+          ? `0x${res.offset.toString(16)}`
+          : typeof res.offset === "string" && res.offset.trim()
+            ? res.offset.trim()
+            : "";
+      const resolvedLabel =
+        res.module_offset ||
+        (modName && formattedOffset ? `${modName}+${formattedOffset}` : res.resolved_address || res.address || queryAddr);
+      setLiveMeta({
+        address: queryAddr,
+        resolvedLabel,
+        timestamp: formatLiveTimestamp(res.timestamp ?? res.read_at),
+        pointerPreviews: res.pointer_previews,
+      });
+
+      if (res.decoded) {
+        setDecoded(res.decoded);
+        setDecodedSnapshotKey(
+          computeDecodeSnapshotKey({
+            activeId: reqActiveId,
+            name: reqName,
+            baseAddr: queryAddr,
+            protocolHint: reqProtocolHint,
+            endian: reqEndian,
+            pointerSize: reqPointerSize,
+            fields: reqFields,
+            hexInput: freshHex,
+          }),
+        );
+      } else if (freshHex) {
+        try {
+          const dec = await decodeTargetStruct(reqTargetId, {
+            struct_def: {
+              id: reqActiveId || "draft",
+              name: reqName || "LiveStruct",
+              base_addr: queryAddr,
+              endian: reqEndian,
+              pointer_size: reqPointerSize,
+              fields: reqFields,
+            },
+            hex: freshHex,
+            endian: reqEndian,
+            pointer_size: reqPointerSize,
+            auto_infer: reqFields.length === 0,
+          });
+          if (reqTargetId !== activeTargetIdRef.current || reqSessionSeq !== draftSessionSeqRef.current) return;
+          const nextFields =
+            reqFields.length === 0 && dec.struct_def?.fields?.length
+              ? dec.struct_def.fields.map((f) => ({ ...f, type: normalizeFieldType(f.type) }))
+              : reqFields;
+          if (reqFields.length === 0 && dec.struct_def?.fields?.length) {
+            setFields(nextFields);
+          }
+          setDecoded(dec);
+          setDecodedSnapshotKey(
+            computeDecodeSnapshotKey({
+              activeId: reqActiveId,
+              name: reqName,
+              baseAddr: queryAddr,
+              protocolHint: reqProtocolHint,
+              endian: reqEndian,
+              pointerSize: reqPointerSize,
+              fields: nextFields,
+              hexInput: freshHex,
+            }),
+          );
+        } catch {
+          // Keep live hex buffer even if decode fails
+        }
+      }
+      toast.success(t("Live memory read ({size}B)", { size: res.size || parseHexBytes(freshHex).length }));
+    } catch (e) {
+      if (reqTargetId === activeTargetIdRef.current && reqSessionSeq === draftSessionSeqRef.current) {
+        const msg = e instanceof Error ? e.message : t("Failed to read live memory");
+        setLiveError(msg);
+        toast.error(msg);
+      }
+    } finally {
+      if (reqTargetId === activeTargetIdRef.current) {
+        setLiveBusy(false);
+      }
+    }
+  };
+
+  const handleFollowPointer = (targetAddr: string) => {
+    void handleReadLiveMemory(targetAddr, { pushCurrentToStack: true });
+  };
+
+  const handleStepBackPointer = () => {
+    if (addrStack.length === 0) return;
+    const prev = addrStack[addrStack.length - 1];
+    setAddrStack((stack) => stack.slice(0, -1));
+    void handleReadLiveMemory(prev.addr, { pushCurrentToStack: false });
   };
 
   const addField = () => {
@@ -858,6 +1187,154 @@ export function StructInspectorPanel({
             : "min-w-0 space-y-3 rounded-lg border border-border/70 bg-card p-3 lg:col-span-4"
         }
       >
+        {/* V2.2 Collapsible Live ReClass Memory Toolbar */}
+        <div
+          data-testid="live-memory-toolbar"
+          className="min-w-0 rounded-md border border-border/70 bg-muted/20 text-xs"
+        >
+          <button
+            type="button"
+            onClick={() => setLivePanelOpen((v) => !v)}
+            aria-expanded={livePanelOpen}
+            className="flex w-full min-w-0 items-center justify-between gap-2 px-2.5 py-1.5 text-left font-medium hover:bg-muted/40"
+          >
+            <span className="flex min-w-0 items-center gap-1.5">
+              <CpuIcon className="size-3.5 shrink-0 text-primary" />
+              <span className="truncate">{t("Live Memory (ReClass)")}</span>
+              <span
+                className={cn(
+                  "size-1.5 shrink-0 rounded-full",
+                  !liveConnectionKnown || hasLiveConnection ? "bg-emerald-500" : "bg-muted-foreground/40",
+                )}
+              />
+            </span>
+            {livePanelOpen ? (
+              <ChevronUpIcon className="size-3.5 shrink-0 text-muted-foreground" />
+            ) : (
+              <ChevronDownIcon className="size-3.5 shrink-0 text-muted-foreground" />
+            )}
+          </button>
+
+          {livePanelOpen && (
+            <div className="min-w-0 space-y-2 border-t border-border/60 p-2.5">
+              <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                <Input
+                  value={liveAddr}
+                  onChange={(e) => setLiveAddr(e.target.value)}
+                  placeholder="module+0x100 / 0x7ff..."
+                  aria-label={t("Live memory base address")}
+                  className="h-7 min-w-[120px] flex-1 font-mono text-[11px]"
+                />
+                <select
+                  aria-label={t("Live memory read size")}
+                  value={String(liveSize)}
+                  onChange={(e) => setLiveSize(Number(e.target.value) || 128)}
+                  className="h-7 shrink-0 rounded-md border border-input bg-background px-1.5 font-mono text-[11px]"
+                >
+                  {LIVE_READ_SIZES.map((sz) => (
+                    <option key={sz} value={sz}>
+                      {sz}B
+                    </option>
+                  ))}
+                </select>
+                <span title={liveDisabledReason} className="inline-flex shrink-0">
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    className="h-7 gap-1 px-2 text-[11px]"
+                    disabled={liveBusy || Boolean(liveDisabledReason)}
+                    onClick={() => void handleReadLiveMemory()}
+                  >
+                    {liveBusy ? (
+                      <Loader2Icon className="size-3 animate-spin" />
+                    ) : (
+                      <RefreshCwIcon className="size-3" />
+                    )}
+                    {t("Read live memory")}
+                  </Button>
+                </span>
+              </div>
+
+              {liveConnectionKnown && !hasLiveConnection && (
+                <div className="flex min-w-0 items-center gap-1.5 text-[10.5px] text-muted-foreground">
+                  <AlertTriangleIcon className="size-3 shrink-0 text-amber-500" />
+                  <span className="min-w-0 break-words">
+                    {t("Bind an online device or connect a host daemon to read live process memory")}
+                  </span>
+                </div>
+              )}
+
+              {addrStack.length > 0 && (
+                <div className="flex min-w-0 flex-wrap items-center gap-1 rounded border border-indigo-500/30 bg-indigo-500/5 px-2 py-1 text-[10.5px]">
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="h-5 gap-1 px-1.5 text-[10.5px] text-indigo-700 hover:bg-indigo-500/10 dark:text-indigo-300"
+                    disabled={liveBusy}
+                    onClick={handleStepBackPointer}
+                  >
+                    <ArrowLeftIcon className="size-3" />
+                    {t("Back")}
+                  </Button>
+                  <span className="min-w-0 truncate font-mono text-muted-foreground">
+                    {addrStack.map((item) => item.addr).join(" → ")} →{" "}
+                    <strong className="text-foreground">{liveAddr}</strong>
+                  </span>
+                </div>
+              )}
+
+              {liveError && (
+                <div
+                  role="alert"
+                  className="rounded border border-red-500/40 bg-red-500/5 px-2 py-1 text-[10.5px] break-words text-red-600 dark:text-red-400"
+                >
+                  {liveError}
+                </div>
+              )}
+
+              {liveMeta && (
+                <div className="min-w-0 space-y-1 rounded border border-border/50 bg-background/70 px-2 py-1.5 text-[10.5px]">
+                  <div className="flex min-w-0 flex-wrap items-center justify-between gap-1.5">
+                    <span className="min-w-0 truncate font-mono font-medium text-foreground" title={liveMeta.resolvedLabel}>
+                      {liveMeta.resolvedLabel}
+                    </span>
+                    <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                      {liveMeta.timestamp}
+                    </span>
+                  </div>
+                  {changedByteIndices.size > 0 && (
+                    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                      <Badge
+                        variant="outline"
+                        className="h-4 border-amber-500/50 bg-amber-500/15 px-1.5 text-[10px] text-amber-800 dark:text-amber-300"
+                      >
+                        {t("Diff vs previous read")}: {t("{n} bytes changed", { n: changedByteIndices.size })}
+                      </Badge>
+                      <div className="flex max-h-14 w-full flex-wrap gap-0.5 overflow-y-auto rounded bg-muted/40 p-1 font-mono text-[10px]">
+                        {parseHexBytes(hexInput)
+                          .slice(0, 64)
+                          .map((byte, idx) => (
+                            <span
+                              key={idx}
+                              className={cn(
+                                "rounded px-0.5",
+                                changedByteIndices.has(idx)
+                                  ? "bg-amber-500/30 font-semibold text-amber-900 dark:text-amber-200"
+                                  : "text-muted-foreground",
+                              )}
+                            >
+                              {byte}
+                            </span>
+                          ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
         <div className="text-xs font-medium">{t("Live Hex Decoder & Code Export")}</div>
         <Textarea
           rows={3}
@@ -898,19 +1375,73 @@ export function StructInspectorPanel({
               </div>
             )}
             <div className={isDecodeStale ? "space-y-1 opacity-60" : "space-y-1"}>
-              {decoded.fields.map((df, i) => (
-                <div
-                  key={i}
-                  className="flex min-w-0 items-center justify-between gap-2 rounded border border-border/50 bg-muted/20 px-2 py-1"
-                >
-                  <span className="min-w-0 truncate font-mono text-[11px]">
-                    +0x{df.offset.toString(16)} <strong>{df.name}</strong> ({df.type})
-                  </span>
-                  <Badge variant="secondary" className="shrink-0 font-mono text-[11px]">
-                    {df.value}
-                  </Badge>
-                </div>
-              ))}
+              {decoded.fields.map((df, i) => {
+                const fieldKey = `${df.offset}:${df.name}`;
+                const matchingDef = fields.find((f) => f.offset === df.offset && f.name === df.name);
+                const byteSpan = matchingDef?.size ?? Math.max(1, parseHexBytes(df.raw_hex || "").length);
+                let byteChanged = false;
+                for (let b = df.offset; b < df.offset + byteSpan; b++) {
+                  if (changedByteIndices.has(b)) {
+                    byteChanged = true;
+                    break;
+                  }
+                }
+                const prevVal = previousFieldValues[fieldKey];
+                const fieldChanged = byteChanged || (prevVal !== undefined && prevVal !== (df.raw_hex || df.value));
+                const ptrPreview = findPointerPreview(df, liveMeta?.pointerPreviews);
+                const ptrTarget = resolvePointerTargetAddress(df, ptrPreview);
+                return (
+                  <div
+                    key={i}
+                    className={cn(
+                      "flex min-w-0 flex-wrap items-center justify-between gap-1.5 rounded border px-2 py-1 transition-colors",
+                      fieldChanged
+                        ? "border-amber-500/60 bg-amber-500/10"
+                        : "border-border/50 bg-muted/20",
+                    )}
+                  >
+                    <span className="min-w-0 truncate font-mono text-[11px]">
+                      +0x{df.offset.toString(16)} <strong>{df.name}</strong> ({df.type})
+                      {fieldChanged && (
+                        <span
+                          className="ml-1 inline-block rounded bg-amber-500/25 px-1 text-[9.5px] font-semibold text-amber-800 dark:text-amber-200"
+                          title={t("Changed vs previous read")}
+                        >
+                          Δ
+                        </span>
+                      )}
+                    </span>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <Badge
+                        variant="secondary"
+                        className={cn(
+                          "shrink-0 font-mono text-[11px]",
+                          fieldChanged && "bg-amber-500/20 text-amber-900 dark:text-amber-200",
+                        )}
+                      >
+                        {df.value}
+                      </Badge>
+                      {ptrTarget && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          className="h-5 gap-0.5 px-1.5 text-[10px]"
+                          disabled={liveBusy || (liveConnectionKnown && !hasLiveConnection)}
+                          title={
+                            ptrPreview?.symbol || ptrPreview?.module_offset || ptrPreview?.ascii_preview
+                              ? `${ptrTarget}${ptrPreview.symbol || ptrPreview.module_offset ? ` (${ptrPreview.symbol || ptrPreview.module_offset})` : ""}${ptrPreview.ascii_preview ? ` · ${ptrPreview.ascii_preview}` : ""}`
+                              : t("Follow pointer to {addr}", { addr: ptrTarget })
+                          }
+                          onClick={() => handleFollowPointer(ptrTarget)}
+                        >
+                          <ArrowUpRightIcon className="size-2.5" />
+                          {t("Follow pointer")}
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
             </div>
             <div className="flex flex-wrap gap-1.5">
               <Button

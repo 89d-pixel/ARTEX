@@ -640,9 +640,12 @@ type binaryInfo struct {
 	sections       []sectionInfo
 	rwxSections    []string
 	maxEntropy     float64
-	tlsCallbacks   []string
-	delayImports   []string
-	initArrayAddrs []string
+	tlsCallbacks       []string
+	delayImports       []string
+	initArrayAddrs     []string
+	ptDynamicFallback  bool
+	dyldChainedFixups  bool
+	objcClasslistCount int
 }
 
 const (
@@ -813,7 +816,255 @@ func parseELF(r io.ReaderAt, scanLimit int64) (*binaryInfo, error) {
 			bi.recordSection(sec.Name, sec.Size, data, isRWX)
 		}
 	}
+	if len(f.Sections) == 0 {
+		parseELFPTDynamicFallback(f, r, bi, scanLimit)
+	}
 	return bi, nil
+}
+
+func elfVaddrToFileOffset(progs []*elf.Prog, vaddr uint64) (int64, bool) {
+	for _, p := range progs {
+		if p.Type != elf.PT_LOAD || p.Filesz == 0 {
+			continue
+		}
+		if vaddr >= p.Vaddr && vaddr < p.Vaddr+p.Filesz {
+			return int64(p.Off + (vaddr - p.Vaddr)), true
+		}
+	}
+	return 0, false
+}
+
+func readELFAt(r io.ReaderAt, off int64, size int64) []byte {
+	if off < 0 || size <= 0 {
+		return nil
+	}
+	const maxBuf = 2 << 20
+	if size > maxBuf {
+		size = maxBuf
+	}
+	buf := make([]byte, size)
+	n, _ := r.ReadAt(buf, off)
+	if n <= 0 {
+		return nil
+	}
+	return buf[:n]
+}
+
+func readCStringAt(buf []byte, off uint64) string {
+	if off >= uint64(len(buf)) {
+		return ""
+	}
+	end := bytes.IndexByte(buf[off:], 0)
+	if end < 0 {
+		if len(buf)-int(off) > 256 {
+			return string(buf[off : off+256])
+		}
+		return string(buf[off:])
+	}
+	return string(buf[off : off+uint64(end)])
+}
+
+// parseELFPTDynamicFallback recovers libraries (DT_NEEDED), dynamic symbols
+// (DT_STRTAB / DT_SYMTAB), and constructors (DT_INIT_ARRAY) from program
+// headers when an ELF binary has stripped section headers (len(f.Sections) == 0).
+func parseELFPTDynamicFallback(f *elf.File, r io.ReaderAt, bi *binaryInfo, scanLimit int64) {
+	bi.notes = append(bi.notes, "elf_stripped_sections")
+	ptrWidth := 8
+	entSize := 16
+	defaultSymEnt := 24
+	if f.Class == elf.ELFCLASS32 {
+		ptrWidth = 4
+		entSize = 8
+		defaultSymEnt = 16
+	}
+
+	remaining := scanLimit
+	var dynProg *elf.Prog
+	for i, p := range f.Progs {
+		if p.Type == elf.PT_DYNAMIC {
+			dynProg = p
+		}
+		if p.Type == elf.PT_LOAD && p.Filesz > 0 {
+			isRWX := p.Flags&(elf.PF_R|elf.PF_W|elf.PF_X) == (elf.PF_R | elf.PF_W | elf.PF_X)
+			var data []byte
+			if remaining > 0 {
+				readMax := min(remaining, min(int64(p.Filesz), 1<<20))
+				data = readELFAt(r, int64(p.Off), readMax)
+				remaining -= int64(len(data))
+				if len(data) > 0 && p.Flags&elf.PF_X == 0 {
+					bi.scanStrings(data, false)
+				}
+			}
+			if len(data) > 0 || isRWX {
+				bi.recordSection(fmt.Sprintf("PT_LOAD[%d]", i), p.Filesz, data, isRWX)
+			}
+		}
+	}
+	if dynProg == nil || dynProg.Filesz == 0 {
+		return
+	}
+
+	dynBytes := readELFAt(r, int64(dynProg.Off), min(int64(dynProg.Filesz), 256<<10))
+	if len(dynBytes) < entSize {
+		return
+	}
+
+	var (
+		strtabAddr    uint64
+		strtabSize    uint64
+		symtabAddr    uint64
+		symentSize    uint64
+		hashAddr      uint64
+		initArrayAddr uint64
+		initArraySize uint64
+		neededOffsets []uint64
+	)
+	for off := 0; off+entSize <= len(dynBytes); off += entSize {
+		var tag int64
+		var val uint64
+		if f.Class == elf.ELFCLASS64 {
+			tag = int64(f.ByteOrder.Uint64(dynBytes[off : off+8]))
+			val = f.ByteOrder.Uint64(dynBytes[off+8 : off+16])
+		} else {
+			tag = int64(int32(f.ByteOrder.Uint32(dynBytes[off : off+4])))
+			val = uint64(f.ByteOrder.Uint32(dynBytes[off+4 : off+8]))
+		}
+		if elf.DynTag(tag) == elf.DT_NULL {
+			break
+		}
+		switch elf.DynTag(tag) {
+		case elf.DT_NEEDED:
+			neededOffsets = append(neededOffsets, val)
+		case elf.DT_STRTAB:
+			strtabAddr = val
+		case elf.DT_STRSZ:
+			strtabSize = val
+		case elf.DT_SYMTAB:
+			symtabAddr = val
+		case elf.DT_SYMENT:
+			symentSize = val
+		case elf.DT_HASH:
+			hashAddr = val
+		case elf.DT_INIT_ARRAY:
+			initArrayAddr = val
+		case elf.DT_INIT_ARRAYSZ:
+			initArraySize = val
+		}
+	}
+
+	bi.ptDynamicFallback = true
+	bi.notes = append(bi.notes, "elf_pt_dynamic_fallback")
+
+	var strtab []byte
+	if strtabAddr != 0 {
+		if strOff, ok := elfVaddrToFileOffset(f.Progs, strtabAddr); ok {
+			sz := int64(strtabSize)
+			if sz <= 0 || sz > 2<<20 {
+				sz = 256 << 10
+			}
+			strtab = readELFAt(r, strOff, sz)
+		}
+	}
+
+	if len(strtab) > 0 {
+		seenLib := make(map[string]bool)
+		for _, noff := range neededOffsets {
+			lib := strings.TrimSpace(readCStringAt(strtab, noff))
+			if lib != "" && !seenLib[lib] {
+				seenLib[lib] = true
+				bi.libraries = append(bi.libraries, lib)
+			}
+		}
+	}
+
+	if initArrayAddr != 0 && initArraySize >= uint64(ptrWidth) {
+		if initOff, ok := elfVaddrToFileOffset(f.Progs, initArrayAddr); ok {
+			rawInit := readELFAt(r, initOff, min(int64(initArraySize), int64(32*ptrWidth)))
+			for off := 0; off+ptrWidth <= len(rawInit); off += ptrWidth {
+				var addr uint64
+				if ptrWidth == 8 {
+					addr = f.ByteOrder.Uint64(rawInit[off : off+8])
+				} else {
+					addr = uint64(f.ByteOrder.Uint32(rawInit[off : off+4]))
+				}
+				if addr != 0 && addr != ^uint64(0) && addr != 0xffffffff {
+					bi.initArrayAddrs = append(bi.initArrayAddrs, fmt.Sprintf("0x%x", addr))
+				}
+			}
+			count := len(bi.initArrayAddrs)
+			if count == 0 {
+				count = int(initArraySize / uint64(ptrWidth))
+			}
+			if count > 0 {
+				bi.notes = append(bi.notes, fmt.Sprintf("elf_init_array:%d", count))
+			}
+		}
+	}
+
+	if symtabAddr != 0 && len(strtab) > 0 {
+		if symOff, ok := elfVaddrToFileOffset(f.Progs, symtabAddr); ok {
+			symEnt := int(symentSize)
+			if symEnt < defaultSymEnt {
+				symEnt = defaultSymEnt
+			}
+			maxSyms := 0
+			if hashAddr != 0 {
+				if hashOff, ok := elfVaddrToFileOffset(f.Progs, hashAddr); ok {
+					hdr := readELFAt(r, hashOff, 8)
+					if len(hdr) == 8 {
+						nchain := int(f.ByteOrder.Uint32(hdr[4:8]))
+						if nchain > 0 && nchain <= 4096 {
+							maxSyms = nchain
+						}
+					}
+				}
+			}
+			if maxSyms == 0 && strtabAddr > symtabAddr {
+				maxSyms = int((strtabAddr - symtabAddr) / uint64(symEnt))
+			}
+			if maxSyms <= 0 || maxSyms > 4096 {
+				maxSyms = 256
+			}
+			symBytes := readELFAt(r, symOff, int64(maxSyms*symEnt))
+			seenImp := make(map[string]bool)
+			seenExp := make(map[string]bool)
+			for off := symEnt; off+symEnt <= len(symBytes); off += symEnt {
+				var stName uint32
+				var stInfo uint8
+				var stShndx uint16
+				if f.Class == elf.ELFCLASS64 {
+					stName = f.ByteOrder.Uint32(symBytes[off : off+4])
+					stInfo = symBytes[off+4]
+					stShndx = f.ByteOrder.Uint16(symBytes[off+6 : off+8])
+				} else {
+					stName = f.ByteOrder.Uint32(symBytes[off : off+4])
+					stInfo = symBytes[off+12]
+					stShndx = f.ByteOrder.Uint16(symBytes[off+14 : off+16])
+				}
+				if uint64(stName) >= uint64(len(strtab)) {
+					continue
+				}
+				name := strings.TrimSpace(readCStringAt(strtab, uint64(stName)))
+				if name == "" {
+					continue
+				}
+				bind := elf.ST_BIND(stInfo)
+				symType := elf.ST_TYPE(stInfo)
+				if elf.SectionIndex(stShndx) == elf.SHN_UNDEF {
+					if !seenImp[name] {
+						seenImp[name] = true
+						bi.imports = append(bi.imports, name)
+					}
+				} else if (symType == elf.STT_FUNC || symType == elf.STT_NOTYPE || symType == elf.STT_GNU_IFUNC) &&
+					(bind == elf.STB_GLOBAL || bind == elf.STB_WEAK) {
+					if !seenExp[name] {
+						seenExp[name] = true
+						bi.exports = append(bi.exports, name)
+					}
+				}
+			}
+		}
+	}
 }
 
 var peMachines = map[uint16]string{0x14c: "i386", 0x8664: "amd64", 0xaa64: "arm64", 0x1c0: "arm", 0x1c4: "armnt"}
@@ -1175,8 +1426,12 @@ func parseMachO(r io.ReaderAt, fat bool, scanLimit int64) (*binaryInfo, error) {
 		}
 	}
 	rwxSegments := make(map[string]bool)
+	var textVmAddr uint64
 	for _, l := range f.Loads {
 		if seg, ok := l.(*macho.Segment); ok {
+			if seg.Name == "__TEXT" && textVmAddr == 0 {
+				textVmAddr = seg.Addr
+			}
 			// VM_PROT_READ (1) | VM_PROT_WRITE (2) | VM_PROT_EXECUTE (4)
 			if seg.Prot&0x7 == 0x7 && seg.Name != "" {
 				rwxSegments[seg.Name] = true
@@ -1185,14 +1440,32 @@ func parseMachO(r io.ReaderAt, fat bool, scanLimit int64) (*binaryInfo, error) {
 			}
 		}
 		raw := l.Raw()
-		if len(raw) >= 20 {
+		if len(raw) >= 8 {
 			cmd := f.ByteOrder.Uint32(raw)
-			// LC_ENCRYPTION_INFO(_64): cryptid != 0 means FairPlay-encrypted
-			// text; static strings/imports of __text are then meaningless.
-			if (cmd == 0x21 || cmd == 0x2C) && f.ByteOrder.Uint32(raw[16:]) != 0 {
-				bi.notes = append(bi.notes, "encrypted:fairplay")
+			switch cmd {
+			case 0x21, 0x2C: // LC_ENCRYPTION_INFO(_64)
+				if len(raw) >= 20 && f.ByteOrder.Uint32(raw[16:]) != 0 {
+					bi.notes = append(bi.notes, "encrypted:fairplay")
+				}
+			case 0x80000028: // LC_MAIN
+				if len(raw) >= 16 {
+					entryOff := f.ByteOrder.Uint64(raw[8:16])
+					entryAddr := entryOff
+					if textVmAddr > 0 {
+						entryAddr = textVmAddr + entryOff
+					}
+					bi.entry = fmt.Sprintf("0x%x", entryAddr)
+					bi.notes = append(bi.notes, "macho_lc_main:"+bi.entry)
+				}
+			case 0x80000034: // LC_DYLD_CHAINED_FIXUPS
+				bi.dyldChainedFixups = true
+				bi.notes = append(bi.notes, "macho_dyld_chained_fixups")
 			}
 		}
+	}
+	machOPtrWidth := uint64(4)
+	if f.Magic == macho.Magic64 {
+		machOPtrWidth = 8
 	}
 	remaining := scanLimit
 	entropyBudget := int64(maxEntropyReadBytes)
@@ -1209,6 +1482,31 @@ func parseMachO(r io.ReaderAt, fat bool, scanLimit int64) (*binaryInfo, error) {
 				if len(c) > 0 && len(bi.objcClasses) < 4096 {
 					bi.objcClasses = append(bi.objcClasses, string(c))
 				}
+			}
+		case "__objc_classlist":
+			data = readCapped(s.Open(), min(remaining, min(int64(s.Size), 256<<10)))
+			remaining -= int64(len(data))
+			count := int(s.Size / machOPtrWidth)
+			if len(data) >= int(machOPtrWidth) {
+				nonZero := 0
+				for off := 0; off+int(machOPtrWidth) <= len(data); off += int(machOPtrWidth) {
+					var ptr uint64
+					if machOPtrWidth == 8 {
+						ptr = f.ByteOrder.Uint64(data[off : off+8])
+					} else {
+						ptr = uint64(f.ByteOrder.Uint32(data[off : off+4]))
+					}
+					if ptr != 0 {
+						nonZero++
+					}
+				}
+				if nonZero > 0 {
+					count = nonZero
+				}
+			}
+			if count > 0 {
+				bi.objcClasslistCount += count
+				bi.notes = append(bi.notes, fmt.Sprintf("objc_classlist:%d", count))
 			}
 		case "__cstring", "__const", "__data", "__cfstring", "__ustring":
 			if remaining > 0 && s.Flags&0x80000000 == 0 { // S_ATTR_PURE_INSTRUCTIONS
@@ -1430,6 +1728,15 @@ func (b *skeletonBuilder) addBinaryModule(name, filePath string, bi *binaryInfo)
 	if len(bi.initArrayAddrs) > 0 {
 		extra["init_array_addrs"] = bi.initArrayAddrs
 		extra["init_array_count"] = len(bi.initArrayAddrs)
+	}
+	if bi.ptDynamicFallback {
+		extra["pt_dynamic_fallback"] = true
+	}
+	if bi.dyldChainedFixups {
+		extra["dyld_chained_fixups"] = true
+	}
+	if bi.objcClasslistCount > 0 {
+		extra["objc_classlist_count"] = bi.objcClasslistCount
 	}
 	mod := skeletonNode(mr.moduleID, name, bi.lang, name, LayerNative,
 		fmt.Sprintf("原生模块 %s", name), summary, evidence, extra)

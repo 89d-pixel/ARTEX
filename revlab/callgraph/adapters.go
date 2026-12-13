@@ -1209,3 +1209,361 @@ func PreviewToolBridgeImport(existing []BridgeSymbol, incoming ToolBridgeBundle)
 
 	return preview, nil
 }
+
+// ---------- Flutter / Dart Blutter AOT Adapter ----------
+
+// BlutterOptions configures optional module and platform resolution hints for
+// ImportFlutterBlutter.
+type BlutterOptions struct {
+	ModuleName string
+	Platform   string
+	TargetKind string
+}
+
+type blutterMethod struct {
+	Name       string   `json:"name"`
+	Class      string   `json:"class,omitempty"`
+	Library    string   `json:"library,omitempty"`
+	Package    string   `json:"package,omitempty"`
+	Offset     flexAddr `json:"offset,omitempty"`
+	Address    flexAddr `json:"address,omitempty"`
+	CodeOffset flexAddr `json:"code_offset,omitempty"`
+	Size       int      `json:"size,omitempty"`
+	Signature  string   `json:"signature,omitempty"`
+	Calls      []string `json:"calls,omitempty"`
+	Callees    []string `json:"callees,omitempty"`
+	Strings    []string `json:"strings,omitempty"`
+}
+
+type blutterClass struct {
+	Name      string          `json:"name"`
+	Library   string          `json:"library,omitempty"`
+	Package   string          `json:"package,omitempty"`
+	Super     string          `json:"super,omitempty"`
+	Methods   []blutterMethod `json:"methods,omitempty"`
+	Functions []blutterMethod `json:"functions,omitempty"`
+}
+
+type blutterPayload struct {
+	ModuleName   string `json:"module_name,omitempty"`
+	Module       string `json:"module,omitempty"`
+	Binary       string `json:"binary,omitempty"`
+	Platform     string `json:"platform,omitempty"`
+	DartVersion  string `json:"dart_version,omitempty"`
+	SnapshotHash string `json:"snapshot_hash,omitempty"`
+	Libraries    []struct {
+		URI       string          `json:"uri"`
+		Name      string          `json:"name"`
+		Classes   []blutterClass  `json:"classes,omitempty"`
+		Functions []blutterMethod `json:"functions,omitempty"`
+		Methods   []blutterMethod `json:"methods,omitempty"`
+	} `json:"libraries,omitempty"`
+	Classes    []blutterClass  `json:"classes,omitempty"`
+	Methods    []blutterMethod `json:"methods,omitempty"`
+	Functions  []blutterMethod `json:"functions,omitempty"`
+	ObjectPool []struct {
+		Offset flexAddr `json:"offset,omitempty"`
+		Index  int      `json:"index,omitempty"`
+		Type   string   `json:"type,omitempty"`
+		Value  string   `json:"value,omitempty"`
+	} `json:"object_pool,omitempty"`
+}
+
+func resolveBlutterModuleName(g *Graph, payload blutterPayload, opts BlutterOptions) string {
+	for _, cand := range []string{opts.ModuleName, payload.ModuleName, payload.Module, payload.Binary} {
+		if s := strings.TrimSpace(cand); s != "" {
+			return s
+		}
+	}
+	hint := strings.ToLower(strings.TrimSpace(opts.Platform + " " + opts.TargetKind + " " + payload.Platform))
+	switch {
+	case strings.Contains(hint, "ios") || strings.Contains(hint, "macos") || strings.Contains(hint, "ipa") || strings.Contains(hint, "macho") || strings.Contains(hint, "darwin"):
+		return "App.framework/App"
+	}
+	if g != nil {
+		for _, known := range []string{"App.framework/App", "libapp.so"} {
+			if _, ok := g.Node("module:" + known); ok {
+				return known
+			}
+		}
+	}
+	return "libapp.so"
+}
+
+func blutterMethodOffset(m blutterMethod) string {
+	for _, cand := range []flexAddr{m.Offset, m.CodeOffset, m.Address} {
+		if s := normalizeHexAddr(string(cand)); s != "" && s != "0x0" {
+			return s
+		}
+	}
+	return ""
+}
+
+// ImportFlutterBlutter imports Flutter AOT Dart classes, methods, code offsets,
+// and object-pool strings produced by Blutter into g with LangDart nodes and
+// dynamic libapp.so / App.framework/App native module attribution.
+func ImportFlutterBlutter(g *Graph, jsonData []byte, opts BlutterOptions) (*AdapterImportResult, error) {
+	if g == nil {
+		return nil, errors.New("target graph is required")
+	}
+	if len(strings.TrimSpace(string(jsonData))) == 0 {
+		return nil, errors.New("blutter JSON payload is empty")
+	}
+	var payload blutterPayload
+	if err := json.Unmarshal(jsonData, &payload); err != nil {
+		return nil, fmt.Errorf("parse blutter JSON: %w", err)
+	}
+
+	res := &AdapterImportResult{Adapter: "blutter"}
+	moduleName := resolveBlutterModuleName(g, payload, opts)
+	moduleID := "module:" + moduleName
+
+	var allMethods []blutterMethod
+	addClass := func(c blutterClass, defaultLib string) {
+		clsName := strings.TrimSpace(c.Name)
+		lib := strings.TrimSpace(c.Library)
+		if lib == "" {
+			lib = strings.TrimSpace(c.Package)
+		}
+		if lib == "" {
+			lib = defaultLib
+		}
+		for _, m := range append(append([]blutterMethod(nil), c.Methods...), c.Functions...) {
+			if strings.TrimSpace(m.Class) == "" {
+				m.Class = clsName
+			}
+			if strings.TrimSpace(m.Library) == "" {
+				m.Library = lib
+			}
+			allMethods = append(allMethods, m)
+		}
+	}
+	for _, lib := range payload.Libraries {
+		libName := strings.TrimSpace(lib.URI)
+		if libName == "" {
+			libName = strings.TrimSpace(lib.Name)
+		}
+		for _, c := range lib.Classes {
+			addClass(c, libName)
+		}
+		for _, m := range append(append([]blutterMethod(nil), lib.Functions...), lib.Methods...) {
+			if strings.TrimSpace(m.Library) == "" {
+				m.Library = libName
+			}
+			allMethods = append(allMethods, m)
+		}
+	}
+	for _, c := range payload.Classes {
+		addClass(c, "")
+	}
+	allMethods = append(allMethods, payload.Methods...)
+	allMethods = append(allMethods, payload.Functions...)
+
+	var nodes []Node
+	var edges []Edge
+	if len(allMethods) > 0 || len(payload.ObjectPool) > 0 {
+		modMeta := map[string]any{
+			"layer":   string(LayerNative),
+			"source":  "adapter",
+			"adapter": "blutter",
+		}
+		if payload.DartVersion != "" {
+			modMeta["dart_version"] = strings.TrimSpace(payload.DartVersion)
+		}
+		if payload.SnapshotHash != "" {
+			modMeta["snapshot_hash"] = strings.TrimSpace(payload.SnapshotHash)
+		}
+		nodes = append(nodes, Node{
+			ID:   moduleID,
+			Name: moduleName,
+			Lang: LangNative,
+			Pkg:  moduleName,
+			Meta: modMeta,
+		})
+	}
+
+	methodIDByKey := make(map[string]string, len(allMethods)*2)
+	seenIDs := make(map[string]int, len(allMethods))
+	type pendingCall struct {
+		srcID   string
+		callees []string
+	}
+	var pendingCalls []pendingCall
+
+	for idx, m := range allMethods {
+		mName := strings.TrimSpace(m.Name)
+		clsName := strings.TrimSpace(m.Class)
+		libName := strings.TrimSpace(m.Library)
+		if libName == "" {
+			libName = strings.TrimSpace(m.Package)
+		}
+		off := blutterMethodOffset(m)
+		if mName == "" && off == "" {
+			continue
+		}
+		if mName == "" {
+			mName = "dart_fn_" + off
+		}
+		displayName := mName
+		if clsName != "" && !strings.HasPrefix(mName, clsName+".") {
+			displayName = clsName + "." + mName
+		}
+		pkg := libName
+		if pkg == "" {
+			pkg = clsName
+		}
+		if pkg == "" {
+			pkg = moduleName
+		}
+		baseTok := sanitizeIDToken(displayName)
+		if libName != "" {
+			baseTok = sanitizeIDToken(libName) + "::" + baseTok
+		}
+		dartID := "dart:" + baseTok
+		seenIDs[dartID]++
+		if seenIDs[dartID] > 1 {
+			if off != "" {
+				dartID = dartID + "@" + off
+			} else {
+				dartID = fmt.Sprintf("%s#%d", dartID, idx)
+			}
+		}
+
+		meta := map[string]any{
+			"layer":       string(LayerApp),
+			"source":      "adapter",
+			"adapter":     "blutter",
+			"module_name": moduleName,
+		}
+		if clsName != "" {
+			meta["class_name"] = clsName
+		}
+		if libName != "" {
+			meta["library"] = libName
+		}
+		if sig := strings.TrimSpace(m.Signature); sig != "" {
+			meta["signature"] = sig
+		}
+		if m.Size > 0 {
+			meta["code_size"] = m.Size
+		}
+		if payload.DartVersion != "" {
+			meta["dart_version"] = strings.TrimSpace(payload.DartVersion)
+		}
+		if len(m.Strings) > 0 {
+			meta["string_xrefs"] = append([]string(nil), m.Strings...)
+		}
+
+		nodes = append(nodes, Node{
+			ID:   dartID,
+			Name: displayName,
+			Lang: LangDart,
+			Pkg:  pkg,
+			Addr: off,
+			Meta: meta,
+		})
+		res.SymbolsImported++
+
+		methodIDByKey[displayName] = dartID
+		methodIDByKey[mName] = dartID
+		if off != "" {
+			methodIDByKey[off] = dartID
+			nativeID := fmt.Sprintf("native:%s!%s", sanitizeIDToken(moduleName), off)
+			nodes = append(nodes, Node{
+				ID:   nativeID,
+				Name: displayName,
+				Lang: LangNative,
+				Pkg:  moduleName,
+				Addr: off,
+				Meta: map[string]any{
+					"layer":       string(LayerNative),
+					"source":      "adapter",
+					"adapter":     "blutter",
+					"module_name": moduleName,
+					"dart_method": displayName,
+				},
+			})
+			edges = append(edges,
+				Edge{
+					SrcID:      dartID,
+					DstID:      nativeID,
+					Kind:       EdgeStatic,
+					SampleArgs: "blutter_offset=" + off,
+					Meta:       map[string]any{"link_kind": "blutter_aot_offset", "module_name": moduleName},
+				},
+				Edge{SrcID: nativeID, DstID: moduleID, Kind: EdgeStatic},
+			)
+		} else {
+			edges = append(edges, Edge{SrcID: dartID, DstID: moduleID, Kind: EdgeStatic})
+		}
+
+		callees := append(append([]string(nil), m.Calls...), m.Callees...)
+		if len(callees) > 0 {
+			pendingCalls = append(pendingCalls, pendingCall{srcID: dartID, callees: callees})
+		}
+	}
+
+	// Wire intra-Dart call edges declared in Blutter output.
+	for _, pc := range pendingCalls {
+		for _, rawCallee := range pc.callees {
+			c := strings.TrimSpace(rawCallee)
+			if c == "" {
+				continue
+			}
+			dstID := methodIDByKey[c]
+			if dstID == "" {
+				if norm := normalizeHexAddr(c); norm != "" {
+					dstID = methodIDByKey[norm]
+				}
+			}
+			if dstID == "" {
+				dstID = "dart:" + sanitizeIDToken(c)
+				nodes = append(nodes, Node{
+					ID:   dstID,
+					Name: c,
+					Lang: LangDart,
+					Pkg:  moduleName,
+					Meta: map[string]any{
+						"layer":       string(LayerApp),
+						"source":      "adapter",
+						"adapter":     "blutter",
+						"module_name": moduleName,
+					},
+				})
+			}
+			if dstID != pc.srcID {
+				edges = append(edges, Edge{SrcID: pc.srcID, DstID: dstID, Kind: EdgeStatic})
+			}
+		}
+	}
+
+	// Capture object-pool strings as static evidence on the module node.
+	if len(payload.ObjectPool) > 0 {
+		poolStrs := make([]string, 0, min(len(payload.ObjectPool), 64))
+		for _, item := range payload.ObjectPool {
+			v := strings.TrimSpace(item.Value)
+			if v == "" {
+				continue
+			}
+			if len(poolStrs) < 64 {
+				poolStrs = append(poolStrs, v)
+			}
+		}
+		if len(poolStrs) > 0 && len(nodes) > 0 {
+			nodes[0].Meta["static_evidence"] = poolStrs
+		}
+	}
+
+	beforeNodes := g.NodeCount()
+	beforeEdges := g.EdgeCount()
+	g.MergeStatic(nodes, edges)
+	res.NodesAdded = g.NodeCount() - beforeNodes
+	res.EdgesAdded = g.EdgeCount() - beforeEdges
+	if res.NodesAdded < 0 {
+		res.NodesAdded = 0
+	}
+	if res.EdgesAdded < 0 {
+		res.EdgesAdded = 0
+	}
+	return res, nil
+}

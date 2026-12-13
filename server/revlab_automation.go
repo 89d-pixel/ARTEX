@@ -331,39 +331,99 @@ type revlabHostdTraceRequest struct {
 	Targets         []revlabTraceTarget `json:"targets"`
 }
 
+type revlabHostdStackFrame struct {
+	NodeID string `json:"node_id,omitempty"`
+	Name   string `json:"name,omitempty"`
+	Symbol string `json:"symbol,omitempty"`
+	Module string `json:"module,omitempty"`
+	Addr   string `json:"addr,omitempty"`
+	Lang   string `json:"lang,omitempty"`
+}
+
+func (f *revlabHostdStackFrame) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var raw string
+		if err := json.Unmarshal(trimmed, &raw); err != nil {
+			return err
+		}
+		raw = strings.TrimSpace(raw)
+		f.Name = raw
+		if bang := strings.IndexByte(raw, '!'); bang > 0 {
+			f.Module = strings.TrimSpace(raw[:bang])
+			rest := strings.TrimSpace(raw[bang+1:])
+			if strings.HasPrefix(strings.ToLower(rest), "0x") {
+				f.Addr = rest
+			} else {
+				f.Symbol = rest
+			}
+		}
+		return nil
+	}
+	type alias revlabHostdStackFrame
+	var a alias
+	if err := json.Unmarshal(trimmed, &a); err != nil {
+		return err
+	}
+	*f = revlabHostdStackFrame(a)
+	return nil
+}
+
+type revlabHostdJNIRegistration struct {
+	JavaNodeID   string `json:"java_node_id,omitempty"`
+	JavaClass    string `json:"java_class,omitempty"`
+	JavaMethod   string `json:"java_method,omitempty"`
+	MethodName   string `json:"method_name,omitempty"`
+	Signature    string `json:"signature,omitempty"`
+	NativeNodeID string `json:"native_node_id,omitempty"`
+	NativeName   string `json:"native_name,omitempty"`
+	NativeAddr   string `json:"native_addr,omitempty"`
+	RVA          string `json:"rva,omitempty"`
+	Module       string `json:"module,omitempty"`
+	FnPtr        string `json:"fn_ptr,omitempty"`
+}
+
 type revlabHostdTraceHit struct {
-	NodeID       string   `json:"node_id"`
-	Name         string   `json:"name,omitempty"`
-	Lang         string   `json:"lang,omitempty"`
-	Pkg          string   `json:"pkg,omitempty"`
-	Addr         string   `json:"addr,omitempty"`
-	HitCount     int64    `json:"hit_count"`
-	Count        int64    `json:"count,omitempty"`
-	Samples      []string `json:"samples,omitempty"`
-	SampleArgs   string   `json:"sample_args,omitempty"`
-	SampleRet    string   `json:"sample_ret,omitempty"`
-	TraceSamples []any    `json:"trace_samples,omitempty"`
-	Args         []string `json:"args,omitempty"`
-	Ret          string   `json:"ret,omitempty"`
-	Thread       string   `json:"thread,omitempty"`
+	NodeID       string                  `json:"node_id"`
+	Name         string                  `json:"name,omitempty"`
+	Lang         string                  `json:"lang,omitempty"`
+	Pkg          string                  `json:"pkg,omitempty"`
+	Addr         string                  `json:"addr,omitempty"`
+	CallerID     string                  `json:"caller_id,omitempty"`
+	CallerName   string                  `json:"caller_name,omitempty"`
+	CallerAddr   string                  `json:"caller_addr,omitempty"`
+	StackFrames  []revlabHostdStackFrame `json:"stack_frames,omitempty"`
+	HitCount     int64                   `json:"hit_count"`
+	Count        int64                   `json:"count,omitempty"`
+	Samples      []string                `json:"samples,omitempty"`
+	SampleArgs   string                  `json:"sample_args,omitempty"`
+	SampleRet    string                  `json:"sample_ret,omitempty"`
+	TraceSamples []any                   `json:"trace_samples,omitempty"`
+	Args         []string                `json:"args,omitempty"`
+	Ret          string                  `json:"ret,omitempty"`
+	Thread       string                  `json:"thread,omitempty"`
 }
 
 type revlabHostdTraceResponse struct {
-	DiffPhase       string                `json:"diff_phase,omitempty"`
-	OK              bool                  `json:"ok"`
-	DeviceID        string                `json:"device_id,omitempty"`
-	Package         string                `json:"package,omitempty"`
-	PID             int                   `json:"pid,omitempty"`
-	FridaStarted    bool                  `json:"frida_started,omitempty"`
-	HookedCount     int                   `json:"hooked_count,omitempty"`
-	DurationMs      int64                 `json:"duration_ms,omitempty"`
-	Hits            []revlabHostdTraceHit `json:"hits"`
-	SkippedTargets  []any                 `json:"skipped_targets,omitempty"`
-	Warnings        []string              `json:"warnings,omitempty"`
-	JavaBridgeReady bool                  `json:"java_bridge_ready"`
-	JavaHookedCount int                   `json:"java_hooked_count,omitempty"`
-	Error           string                `json:"error,omitempty"`
-	Message         string                `json:"message,omitempty"`
+	DiffPhase        string                       `json:"diff_phase,omitempty"`
+	OK               bool                         `json:"ok"`
+	DeviceID         string                       `json:"device_id,omitempty"`
+	Package          string                       `json:"package,omitempty"`
+	PID              int                          `json:"pid,omitempty"`
+	FridaStarted     bool                         `json:"frida_started,omitempty"`
+	HookedCount      int                          `json:"hooked_count,omitempty"`
+	DurationMs       int64                        `json:"duration_ms,omitempty"`
+	Hits             []revlabHostdTraceHit        `json:"hits"`
+	JNIRegistrations []revlabHostdJNIRegistration `json:"jni_registrations,omitempty"`
+	SkippedTargets   []any                        `json:"skipped_targets,omitempty"`
+	Warnings         []string                     `json:"warnings,omitempty"`
+	JavaBridgeReady  bool                         `json:"java_bridge_ready"`
+	JavaHookedCount  int                          `json:"java_hooked_count,omitempty"`
+	Error            string                       `json:"error,omitempty"`
+	Message          string                       `json:"message,omitempty"`
 }
 
 type revlabDynamicTraceHitOut struct {
@@ -532,8 +592,9 @@ func (s *Server) revlabTargetDynamicTrace(w http.ResponseWriter, r *http.Request
 	}
 	traceTaskID, traceIntentID := revlabResolveTaskContext(r.Context(), explicitTaskID, &t)
 
-	// (f) Persist dynamic hits and redacted trace_samples into the target call graph.
-	hitsOut, totalHits, crossFlowUpdated, crossFlowID, err := s.revlabApplyDynamicTraceHits(r.Context(), t.ID, deviceID, traceTaskID, traceIntentID, hostdResp.Hits)
+	// (f) Persist dynamic hits, redacted trace_samples, backtrace caller edges,
+	// and RegisterNatives JNI edges into the target call graph.
+	hitsOut, totalHits, crossFlowUpdated, crossFlowID, err := s.revlabApplyDynamicTraceHits(r.Context(), t.ID, deviceID, traceTaskID, traceIntentID, hostdResp.Hits, hostdResp.JNIRegistrations...)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "persist dynamic trace hits: "+err.Error())
 		return
@@ -938,8 +999,8 @@ func revlabSelectTraceTargets(g *callgraph.Graph, appPkg string, limit int) []re
 //     nodes with HitCount > 0 so "dynamic_only=1" immediately shows them.
 //   - Best-effort upserts the cross-verification FeatureFlow entity linking
 //     dynamic hits with their 1-hop static callers/callees.
-func (s *Server) revlabApplyDynamicTraceHits(ctx context.Context, targetID, deviceID string, taskID, intentID int64, hits []revlabHostdTraceHit) ([]revlabDynamicTraceHitOut, int64, bool, string, error) {
-	if len(hits) == 0 {
+func (s *Server) revlabApplyDynamicTraceHits(ctx context.Context, targetID, deviceID string, taskID, intentID int64, hits []revlabHostdTraceHit, jniRegs ...revlabHostdJNIRegistration) ([]revlabDynamicTraceHitOut, int64, bool, string, error) {
+	if len(hits) == 0 && len(jniRegs) == 0 {
 		return []revlabDynamicTraceHitOut{}, 0, false, "", nil
 	}
 
@@ -952,9 +1013,10 @@ func (s *Server) revlabApplyDynamicTraceHits(ctx context.Context, targetID, devi
 		return nil, 0, false, "", err
 	}
 
-	// Build fallback lookup by (pkg, name) and name for hits without node_id.
+	// Build fallback lookup by (pkg, name), name, and addr for hits/frames/JNI registrations.
 	byPkgName := make(map[string]string)
 	byName := make(map[string]string)
+	byAddr := make(map[string]string)
 	for _, n := range g.Nodes() {
 		if n.Name != "" {
 			if n.Pkg != "" {
@@ -964,6 +1026,11 @@ func (s *Server) revlabApplyDynamicTraceHits(ctx context.Context, targetID, devi
 				byName[n.Name] = n.ID
 			}
 		}
+		if a := strings.ToLower(strings.TrimSpace(n.Addr)); a != "" {
+			if _, exists := byAddr[a]; !exists {
+				byAddr[a] = n.ID
+			}
+		}
 	}
 
 	now := time.Now().UTC()
@@ -971,9 +1038,114 @@ func (s *Server) revlabApplyDynamicTraceHits(ctx context.Context, targetID, devi
 	nowUnixMs := now.UnixMilli()
 
 	working := make(map[string]callgraph.Node)
+	var dynamicEdges []callgraph.Edge
 	hitSummary := make(map[string]*revlabDynamicTraceHitOut)
 	var totalHits int64
 	sampleSeq := 0
+
+	ensureDynamicNode := func(id, name, pkg, addr string, lang callgraph.MethodLang, discoveredBy string) string {
+		id = revlabCleanText(strings.TrimSpace(id), revlabMaxNodeIDLen)
+		if id == "" {
+			return ""
+		}
+		if _, inWorking := working[id]; inWorking {
+			return id
+		}
+		if existing, exists := g.Node(id); exists {
+			if existing.Meta == nil {
+				existing.Meta = map[string]any{}
+			} else {
+				cp := make(map[string]any, len(existing.Meta)+2)
+				maps.Copy(cp, existing.Meta)
+				existing.Meta = cp
+			}
+			working[id] = existing
+			return id
+		}
+		if lang == "" {
+			if strings.HasPrefix(name, "Java_") || strings.HasSuffix(strings.ToLower(pkg), ".so") || strings.HasPrefix(strings.ToLower(addr), "0x") {
+				lang = callgraph.LangNative
+			} else {
+				lang = callgraph.LangJava
+			}
+		}
+		n := callgraph.Node{
+			ID:   id,
+			Name: firstNonEmpty(name, id),
+			Lang: lang,
+			Pkg:  pkg,
+			Addr: addr,
+			Meta: map[string]any{
+				"discovered_by": discoveredBy,
+			},
+		}
+		if taskID > 0 {
+			n.SourceTaskID = taskID
+			n.TaskIDs = callgraph.MergeInt64IDs(nil, nil, taskID)
+		}
+		if intentID > 0 {
+			n.IntentIDs = callgraph.MergeInt64IDs(nil, nil, intentID)
+		}
+		working[id] = n
+		return id
+	}
+
+	resolveFrameNodeID := func(fr revlabHostdStackFrame) string {
+		if id := revlabCleanText(strings.TrimSpace(fr.NodeID), revlabMaxNodeIDLen); id != "" {
+			return ensureDynamicNode(id, revlabCleanText(firstNonEmpty(fr.Symbol, fr.Name), revlabMaxShortText), revlabCleanText(fr.Module, revlabMaxShortText), revlabCleanText(fr.Addr, 64), callgraph.MethodLang(strings.ToLower(strings.TrimSpace(fr.Lang))), "frida_backtrace")
+		}
+		sym := revlabCleanText(strings.TrimSpace(firstNonEmpty(fr.Symbol, fr.Name)), revlabMaxShortText)
+		mod := revlabCleanText(strings.TrimSpace(fr.Module), revlabMaxShortText)
+		addr := revlabCleanText(strings.TrimSpace(fr.Addr), 64)
+		if mod != "" && sym != "" {
+			if id := byPkgName[mod+"\x00"+sym]; id != "" {
+				return id
+			}
+		}
+		if sym != "" {
+			if id := byName[sym]; id != "" {
+				return id
+			}
+		}
+		if addr != "" {
+			if id := byAddr[strings.ToLower(addr)]; id != "" {
+				return id
+			}
+		}
+		synth := revlabSynthDynamicNodeID(mod, sym, addr)
+		if synth == "" {
+			return ""
+		}
+		return ensureDynamicNode(synth, firstNonEmpty(sym, addr, synth), mod, addr, callgraph.MethodLang(strings.ToLower(strings.TrimSpace(fr.Lang))), "frida_backtrace")
+	}
+
+	addEdge := func(srcID, dstID string, kind callgraph.EdgeKind, count int64, meta map[string]any) {
+		srcID = strings.TrimSpace(srcID)
+		dstID = strings.TrimSpace(dstID)
+		if srcID == "" || dstID == "" || srcID == dstID {
+			return
+		}
+		if count <= 0 {
+			count = 1
+		}
+		ts := now
+		e := callgraph.Edge{
+			SrcID:      srcID,
+			DstID:      dstID,
+			Kind:       kind,
+			HitCount:   count,
+			FirstHitAt: &ts,
+			Meta:       meta,
+		}
+		if taskID > 0 {
+			e.SourceTaskID = taskID
+			e.TaskIDs = callgraph.MergeInt64IDs(nil, nil, taskID)
+		}
+		if intentID > 0 {
+			e.IntentIDs = callgraph.MergeInt64IDs(nil, nil, intentID)
+		}
+		dynamicEdges = append(dynamicEdges, e)
+	}
 
 	for _, h := range hits {
 		delta := h.HitCount
@@ -1073,6 +1245,28 @@ func (s *Server) revlabApplyDynamicTraceHits(ctx context.Context, targetID, devi
 		}
 		working[nodeID] = node
 
+		// Automatically ingest dynamic caller -> callee edges from caller_id and stack_frames.
+		if callerID := revlabCleanText(strings.TrimSpace(h.CallerID), revlabMaxNodeIDLen); callerID != "" && callerID != nodeID {
+			resolvedCaller := ensureDynamicNode(callerID, revlabCleanText(strings.TrimSpace(h.CallerName), revlabMaxShortText), "", "", "", "frida_backtrace")
+			addEdge(resolvedCaller, nodeID, callgraph.EdgeDynamic, delta, map[string]any{
+				"source": "frida_caller_id",
+			})
+		}
+		if len(h.StackFrames) > 0 {
+			// stack_frames are ordered innermost (top of stack) -> outermost caller.
+			prevCallee := nodeID
+			for _, frame := range h.StackFrames {
+				frameID := resolveFrameNodeID(frame)
+				if frameID == "" || frameID == prevCallee {
+					continue
+				}
+				addEdge(frameID, prevCallee, callgraph.EdgeDynamic, delta, map[string]any{
+					"source": "frida_backtrace",
+				})
+				prevCallee = frameID
+			}
+		}
+
 		totalHits += delta
 		if entry, ok := hitSummary[nodeID]; ok {
 			entry.HitCount += delta
@@ -1085,7 +1279,72 @@ func (s *Server) revlabApplyDynamicTraceHits(ctx context.Context, targetID, devi
 		}
 	}
 
-	if len(working) == 0 {
+	// Automatically ingest dynamic RegisterNatives JNI registrations as EdgeJNI.
+	for _, reg := range jniRegs {
+		javaCls := revlabNormalizeDalvikClassName(reg.JavaClass)
+		javaMethod := revlabCleanText(strings.TrimSpace(firstNonEmpty(reg.JavaMethod, reg.MethodName)), revlabMaxShortText)
+		javaID := revlabCleanText(strings.TrimSpace(reg.JavaNodeID), revlabMaxNodeIDLen)
+		if javaID == "" && javaCls != "" && javaMethod != "" {
+			if id := byPkgName[javaCls+"\x00"+javaMethod]; id != "" {
+				javaID = id
+			} else {
+				javaID = "java:" + javaCls + "." + javaMethod
+			}
+		}
+		if javaID == "" && javaMethod != "" {
+			javaID = firstNonEmpty(byName[javaMethod], "java:"+javaMethod)
+		}
+
+		nativeMod := revlabCleanText(strings.TrimSpace(reg.Module), revlabMaxShortText)
+		nativeAddr := revlabCleanText(strings.TrimSpace(firstNonEmpty(reg.NativeAddr, reg.RVA, reg.FnPtr)), 64)
+		nativeName := revlabCleanText(strings.TrimSpace(reg.NativeName), revlabMaxShortText)
+		nativeID := revlabCleanText(strings.TrimSpace(reg.NativeNodeID), revlabMaxNodeIDLen)
+		if nativeID == "" && nativeAddr != "" {
+			if id := byAddr[strings.ToLower(nativeAddr)]; id != "" {
+				nativeID = id
+			}
+		}
+		if nativeID == "" && nativeMod != "" && nativeName != "" {
+			if id := byPkgName[nativeMod+"\x00"+nativeName]; id != "" {
+				nativeID = id
+			}
+		}
+		if nativeID == "" {
+			switch {
+			case nativeMod != "" && nativeAddr != "":
+				nativeID = fmt.Sprintf("native:%s!%s", nativeMod, nativeAddr)
+			case nativeMod != "" && nativeName != "":
+				nativeID = fmt.Sprintf("native:%s!%s", nativeMod, nativeName)
+			case nativeAddr != "":
+				nativeID = "native:" + nativeAddr
+			case nativeName != "":
+				nativeID = "native:" + nativeName
+			}
+		}
+		if javaID == "" || nativeID == "" {
+			continue
+		}
+
+		resolvedJava := ensureDynamicNode(javaID, firstNonEmpty(javaMethod, javaID), javaCls, "", callgraph.LangJava, "frida_register_natives")
+		resolvedNative := ensureDynamicNode(nativeID, firstNonEmpty(nativeName, nativeAddr, nativeID), nativeMod, nativeAddr, callgraph.LangNative, "frida_register_natives")
+
+		jniMeta := map[string]any{
+			"register_natives": true,
+			"source":           "frida_register_natives",
+		}
+		if sig := revlabCleanText(strings.TrimSpace(reg.Signature), 256); sig != "" {
+			jniMeta["signature"] = sig
+		}
+		if ptr := revlabCleanText(strings.TrimSpace(firstNonEmpty(reg.FnPtr, reg.NativeAddr)), 64); ptr != "" {
+			jniMeta["fn_ptr"] = ptr
+		}
+		if nativeMod != "" {
+			jniMeta["module"] = nativeMod
+		}
+		addEdge(resolvedJava, resolvedNative, callgraph.EdgeJNI, 1, jniMeta)
+	}
+
+	if len(working) == 0 && len(dynamicEdges) == 0 {
 		return []revlabDynamicTraceHitOut{}, 0, false, "", nil
 	}
 
@@ -1093,7 +1352,7 @@ func (s *Server) revlabApplyDynamicTraceHits(ctx context.Context, targetID, devi
 	for _, n := range working {
 		toMerge = append(toMerge, n)
 	}
-	g.Merge(toMerge, nil)
+	g.Merge(toMerge, dynamicEdges)
 	if err := svc.store.SaveCallGraph(ctx, targetID, g); err != nil {
 		return nil, 0, false, "", err
 	}
