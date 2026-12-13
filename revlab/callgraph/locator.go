@@ -767,7 +767,7 @@ func IngestRuntimeDump(g *Graph, spec RuntimeDumpSpec) (addedNodes int, addedEdg
 	// override empty/previous values cleanly.
 	g.mu.Lock()
 	for _, n := range extractedNodes {
-		if existing, ok := g.nodes[n.ID]; ok {
+		if existing, ok := g.nodes[NormalizeNodeID(n.ID)]; ok {
 			if existing.Meta == nil {
 				existing.Meta = make(map[string]any)
 			}

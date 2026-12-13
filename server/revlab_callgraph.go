@@ -272,7 +272,7 @@ func sanitizeRevlabFlow(f callgraph.FeatureFlow, idx int) (callgraph.FeatureFlow
 	f.Title = revlabCleanText(f.Title, revlabMaxShortText)
 	f.Summary = revlabCleanText(f.Summary, revlabMaxSummaryText)
 	f.Category = revlabCleanText(f.Category, 128)
-	f.EntryNodeID = revlabCleanText(f.EntryNodeID, revlabMaxNodeIDLen)
+	f.EntryNodeID = callgraph.NormalizeNodeID(revlabCleanText(f.EntryNodeID, revlabMaxNodeIDLen))
 	f.SinkNodeIDs = revlabCleanIDList(f.SinkNodeIDs, revlabMaxFlowNodeIDs)
 	f.NodeIDs = revlabCleanIDList(f.NodeIDs, revlabMaxFlowNodeIDs)
 	if len(f.Steps) > revlabMaxFlowSteps {
@@ -290,7 +290,7 @@ func revlabCleanIDList(in []string, maxItems int) []string {
 	}
 	out := make([]string, 0, min(len(in), maxItems))
 	for _, id := range in {
-		id = strings.TrimSpace(revlabCleanText(id, revlabMaxNodeIDLen))
+		id = callgraph.NormalizeNodeID(revlabCleanText(id, revlabMaxNodeIDLen))
 		if id == "" {
 			continue
 		}
@@ -404,7 +404,7 @@ func revlabCleanID(raw, field string, idx int) (string, error) {
 	if len(id) > revlabMaxNodeIDLen || strings.ContainsRune(id, 0) {
 		return "", revlabErrf(http.StatusBadRequest, "%s[%d]: id must be at most %d bytes without NUL", field, idx, revlabMaxNodeIDLen)
 	}
-	return revlabCleanText(id, revlabMaxNodeIDLen), nil
+	return callgraph.NormalizeNodeID(revlabCleanText(id, revlabMaxNodeIDLen)), nil
 }
 
 func revlabRawJSONField(raw json.RawMessage, field string, idx int) (any, error) {
@@ -487,7 +487,7 @@ func (in revlabUpsertNode) toNode(idx int) (callgraph.Node, error) {
 	}
 	n := callgraph.Node{
 		ID:       id,
-		Name:     revlabCleanText(firstNonEmpty(in.Symbol, in.Name, in.Label), revlabMaxShortText),
+		Name:     callgraph.NormalizeJNIDescriptor(revlabCleanText(firstNonEmpty(in.Symbol, in.Name, in.Label), revlabMaxShortText)),
 		Lang:     callgraph.MethodLang(revlabCleanText(strings.ToLower(strings.TrimSpace(firstNonEmpty(in.Language, in.Lang))), 32)),
 		Pkg:      revlabCleanText(firstNonEmpty(in.PackageName, in.Pkg), revlabMaxShortText),
 		Addr:     revlabCleanText(firstNonEmpty(in.Address, in.Addr), 64),
@@ -1080,7 +1080,7 @@ func (s *Server) revlabQueryPaths(ctx context.Context, targetID, from, to, mode 
 	if err := revlabValidateTargetID(targetID); err != nil {
 		return nil, revlabErrf(http.StatusBadRequest, "%s", err.Error())
 	}
-	from, to = strings.TrimSpace(from), strings.TrimSpace(to)
+	from, to = callgraph.NormalizeNodeID(from), callgraph.NormalizeNodeID(to)
 	for name, v := range map[string]string{"from": from, "to": to} {
 		if len(v) > revlabMaxNodeIDLen || strings.ContainsRune(v, 0) {
 			return nil, revlabErrf(http.StatusBadRequest, "%s must be a node id of at most %d bytes", name, revlabMaxNodeIDLen)

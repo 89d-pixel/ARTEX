@@ -182,6 +182,7 @@ func (g *Graph) EdgeCount() int {
 
 // Node returns a copy of the node with id, if present.
 func (g *Graph) Node(id string) (Node, bool) {
+	id = NormalizeNodeID(id)
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	n, ok := g.nodes[id]
@@ -193,6 +194,8 @@ func (g *Graph) Node(id string) (Node, bool) {
 
 // Edge returns a copy of the edge matching (srcID, dstID, kind), if present.
 func (g *Graph) Edge(srcID, dstID string, kind EdgeKind) (Edge, bool) {
+	srcID = NormalizeNodeID(srcID)
+	dstID = NormalizeNodeID(dstID)
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	e, ok := g.edges[EdgeKey{SrcID: srcID, DstID: dstID, Kind: kind}]
@@ -265,13 +268,30 @@ func (g *Graph) MergeStatic(nodes []Node, edges []Edge) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
+	// Process already-canonical node IDs before non-canonical (e.g. spaced JNI
+	// descriptor) duplicates so canonical rows establish primary metadata while
+	// legacy duplicates backfill missing fields and union list metadata.
+	var nonCanonical []Node
 	for _, n := range nodes {
-		if n.ID == "" {
+		normID := NormalizeNodeID(n.ID)
+		if normID == "" {
 			continue
 		}
+		if normID != n.ID {
+			n.ID = normID
+			n.Name = NormalizeJNIDescriptor(n.Name)
+			nonCanonical = append(nonCanonical, n)
+			continue
+		}
+		n.Name = NormalizeJNIDescriptor(n.Name)
+		g.upsertNodeLocked(n)
+	}
+	for _, n := range nonCanonical {
 		g.upsertNodeLocked(n)
 	}
 	for _, e := range edges {
+		e.SrcID = NormalizeNodeID(e.SrcID)
+		e.DstID = NormalizeNodeID(e.DstID)
 		if e.SrcID == "" || e.DstID == "" {
 			continue
 		}
@@ -289,6 +309,8 @@ func (g *Graph) MergeStatic(nodes []Node, edges []Edge) {
 }
 
 func (g *Graph) upsertNodeLocked(in Node) {
+	in.ID = NormalizeNodeID(in.ID)
+	in.Name = NormalizeJNIDescriptor(in.Name)
 	existing, ok := g.nodes[in.ID]
 	if !ok {
 		cp := cloneNode(in)
@@ -321,8 +343,15 @@ func (g *Graph) upsertNodeLocked(in Node) {
 			existing.Meta = make(map[string]any, len(in.Meta))
 		}
 		for k, v := range in.Meta {
-			if _, exists := existing.Meta[k]; !exists {
+			if isEmptyMetaValue(v) {
+				continue
+			}
+			old, exists := existing.Meta[k]
+			switch {
+			case !exists || isEmptyMetaValue(old):
 				existing.Meta[k] = v
+			case listMergeKeys[k]:
+				existing.Meta[k] = mergeMetaList(old, v)
 			}
 		}
 	}
@@ -374,6 +403,10 @@ func (g *Graph) ApplyDynamicHits(hits []DynamicHit) ApplySummary {
 	touchedNodes := make(map[string]struct{})
 
 	for _, hit := range hits {
+		hit.SrcID = NormalizeNodeID(hit.SrcID)
+		hit.DstID = NormalizeNodeID(hit.DstID)
+		hit.SrcName = NormalizeJNIDescriptor(hit.SrcName)
+		hit.DstName = NormalizeJNIDescriptor(hit.DstName)
 		if hit.SrcID == "" && hit.DstID == "" {
 			continue
 		}
@@ -521,6 +554,8 @@ func edgeKindPriority(k EdgeKind) int {
 // deterministic BFS. It returns the ordered node IDs, the traversed edges, and
 // whether a path was found.
 func (g *Graph) ShortestPath(srcID, dstID string) ([]string, []Edge, bool) {
+	srcID = NormalizeNodeID(srcID)
+	dstID = NormalizeNodeID(dstID)
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 
@@ -859,6 +894,7 @@ func dominantLang(counts map[MethodLang]int) MethodLang {
 // All directed edges whose endpoints are both within the extracted node set are
 // preserved.
 func (g *Graph) SubgraphAround(nodeID string, depth int) *Graph {
+	nodeID = NormalizeNodeID(nodeID)
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 
@@ -947,10 +983,12 @@ func NormalizeHit(h DynamicHit) (DynamicHit, error) {
 			return h, fmt.Errorf("%w: %s must be valid UTF-8 without NUL bytes", ErrInvalidHit, id.field)
 		}
 	}
+	h.SrcID = NormalizeNodeID(h.SrcID)
+	h.DstID = NormalizeNodeID(h.DstID)
 	h.Count = clampHitCount(h.Count)
 	h.Kind = EdgeKind(cleanHitText(string(h.Kind), MaxHitLabelLen))
-	h.SrcName = cleanHitText(h.SrcName, MaxHitLabelLen)
-	h.DstName = cleanHitText(h.DstName, MaxHitLabelLen)
+	h.SrcName = NormalizeJNIDescriptor(cleanHitText(h.SrcName, MaxHitLabelLen))
+	h.DstName = NormalizeJNIDescriptor(cleanHitText(h.DstName, MaxHitLabelLen))
 	h.SrcPkg = cleanHitText(h.SrcPkg, MaxHitLabelLen)
 	h.DstPkg = cleanHitText(h.DstPkg, MaxHitLabelLen)
 	h.SrcLang = MethodLang(cleanHitText(string(h.SrcLang), MaxHitLabelLen))
@@ -1603,6 +1641,8 @@ func sortScoredPaths(ps []scoredPath) {
 // ordered by length, then by how many nodes/edges on the path were observed
 // at runtime (dynamic hits), so confirmed chains float to the top.
 func (g *Graph) FindPaths(fromID, toID string, maxDepth, limit int) []PathResult {
+	fromID = NormalizeNodeID(fromID)
+	toID = NormalizeNodeID(toID)
 	maxDepth, limit = clampPathBounds(maxDepth, limit)
 	g.mu.RLock()
 	defer g.mu.RUnlock()
@@ -1642,6 +1682,7 @@ func (g *Graph) FindPaths(fromID, toID string, maxDepth, limit int) []PathResult
 // result covers many sinks instead of repeating one; results are sorted by
 // length then dynamic hits and capped at limit.
 func (g *Graph) FindPathsToSinks(fromID string, maxDepth, limit int) []PathResult {
+	fromID = NormalizeNodeID(fromID)
 	maxDepth, limit = clampPathBounds(maxDepth, limit)
 	g.mu.RLock()
 	defer g.mu.RUnlock()
@@ -1757,9 +1798,11 @@ func (g *Graph) Merge(nodes []Node, edges []Edge) (nodesAdded, edgesAdded int) {
 	defer g.mu.Unlock()
 
 	for _, n := range nodes {
+		n.ID = NormalizeNodeID(n.ID)
 		if n.ID == "" {
 			continue
 		}
+		n.Name = NormalizeJNIDescriptor(n.Name)
 		existing, ok := g.nodes[n.ID]
 		if !ok {
 			g.upsertNodeLocked(n)
@@ -1769,6 +1812,8 @@ func (g *Graph) Merge(nodes []Node, edges []Edge) (nodesAdded, edgesAdded int) {
 		mergeNodeInto(existing, n)
 	}
 	for _, e := range edges {
+		e.SrcID = NormalizeNodeID(e.SrcID)
+		e.DstID = NormalizeNodeID(e.DstID)
 		if e.SrcID == "" || e.DstID == "" {
 			continue
 		}

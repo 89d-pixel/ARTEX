@@ -79,8 +79,14 @@ func (s *Server) revlabCallGraphTopic(w http.ResponseWriter, r *http.Request) {
 	for _, sym := range syms {
 		if sym.Reviewed {
 			reviewed[sym.SymbolID] = true
+			if norm := callgraph.NormalizeNodeID(sym.SymbolID); norm != "" {
+				reviewed[norm] = true
+			}
 			if sym.OriginalName != "" {
 				reviewed[sym.OriginalName] = true
+				if norm := callgraph.NormalizeJNIDescriptor(sym.OriginalName); norm != "" {
+					reviewed[norm] = true
+				}
 			}
 		}
 	}

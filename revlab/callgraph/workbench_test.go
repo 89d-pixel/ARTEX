@@ -688,3 +688,305 @@ func TestFreezeBaselineAndDiffAgainstBaseline(t *testing.T) {
 		t.Fatalf("expected StaleEvidenceIDs=%v, got %v", wantStale, diff.StaleEvidenceIDs)
 	}
 }
+
+func TestProtectionMapCalibrationAndPrecision(t *testing.T) {
+	g := New("tgt-prot-calibration")
+	g.Merge([]Node{
+		// --- Core Entry (Bootstrap) ---
+		{
+			ID: "entry:com.xt.launcher", Name: "com.xt.launcher", Lang: LangJava, Pkg: "com.xt.launcher",
+			Meta: map[string]any{"layer": "ui", "semantic_name": "应用入口与 v2 签名身份"},
+		},
+		{
+			ID: "Lcom/xt/launcher/MainActivity;->onCreate(Landroid/os/Bundle;)V", Name: "onCreate", Lang: LangJava, Pkg: "com.xt.launcher", HitCount: 1,
+			Meta: map[string]any{"layer": "entry", "behavior": "ui_render", "semantic_name": "Compose 登录界面入口"},
+		},
+		{
+			ID: "Lcom/xt/launcher/MainActivity;->onResume()V", Name: "onResume", Lang: LangJava, Pkg: "com.xt.launcher", HitCount: 1,
+			Meta: map[string]any{"layer": "entry", "behavior": "ui_render", "semantic_name": "前台恢复触发本地卡密恢复"},
+		},
+		{
+			ID: "Lcom/xt/launcher/App;->attachBaseContext(Landroid/content/Context;)V", Name: "attachBaseContext", Lang: LangJava, Pkg: "com.xt.launcher",
+			Meta: map[string]any{"layer": "entry"},
+		},
+
+		// --- Core Anti-Debug ---
+		{
+			ID: "native:libxt_guard.so!__system_property_get", Name: "__system_property_get", Lang: LangNative, HitCount: 35,
+			Meta: map[string]any{"layer": "native", "behavior": "device", "semantic_name": "Android 系统属性读取 Sink", "tags": []string{"protection-map", "environment-probe"}},
+		},
+		{
+			ID: "native:libxt_guard.so!getauxval", Name: "getauxval", Lang: LangNative, HitCount: 21,
+			Meta: map[string]any{"layer": "native", "behavior": "device", "semantic_name": "辅助向量硬件能力读取 Sink", "tags": []string{"protection-map", "environment-probe"}},
+		},
+		{
+			ID: "native:libguard.so!check_ptrace_tracerpid", Name: "check_ptrace_tracerpid", Lang: LangNative,
+			Meta: map[string]any{"layer": "native", "summary": "Reads /proc/self/status TracerPid and ro.kernel.qemu"},
+		},
+		{
+			ID: "Ljava/lang/Process;->destroyForcibly()Ljava/lang/Process;", Name: "destroyForcibly", Lang: LangJava,
+		},
+
+		// --- Core Anti-Hook ---
+		{
+			ID: "jni:libxt_guard.so!RegisterNatives", Name: "RegisterNatives", Lang: LangNative,
+			Meta: map[string]any{"layer": "bridge", "behavior": "process", "semantic_name": "JNI 原生方法动态注册 Sink", "tags": []string{"protection-map", "jni-register"}},
+		},
+		{
+			ID: "native:libxt_guard.so!0xb0180", Name: "sub_B0180", Lang: LangNative,
+			Meta: map[string]any{"layer": "bridge", "behavior": "process", "semantic_name": "JNI RegisterNatives 包装器（ARM64）", "tags": []string{"protection-map", "jni-register"}},
+		},
+		{
+			ID: "native:libguard.so!scan_frida_maps", Name: "scan_frida_maps", Lang: LangNative,
+			Meta: map[string]any{"layer": "native", "summary": "Scans /proc/self/maps for frida/xposed/dobby inline hook"},
+		},
+
+		// --- Core Packer / VM / Obfuscation / Guard Loader ---
+		{
+			ID: "jni:libxt_guard.so!JNI_OnLoad", Name: "JNI_OnLoad", Lang: LangNative, Pkg: "libxt_guard.so",
+			Meta: map[string]any{"layer": "bridge", "tags": []string{"jni"}},
+		},
+		{
+			ID: "Lcom/xt/launcher/account/NativeGuard;->b(Landroid/content/Context;)Z", Name: "b", Lang: LangJava, Pkg: "com.xt.launcher.account", HitCount: 1,
+			Meta: map[string]any{"layer": "bridge", "semantic_name": "xt_guard 双重检查初始化"},
+		},
+		{
+			ID: "Lcom/xt/launcher/account/NativeGuard;-><clinit>()V", Name: "<clinit>", Lang: LangJava, Pkg: "com.xt.launcher.account",
+			Meta: map[string]any{"layer": "bridge", "semantic_name": "NativeGuard 静态初始化入口"},
+		},
+		{
+			ID: "Lcom/xt/launcher/account/NativeGuard;->nativeExtractRtAsset(Landroid/content/res/AssetManager;Ljava/lang/String;Ljava/lang/String;)Z", Name: "nativeExtractRtAsset", Lang: LangJava,
+			Meta: map[string]any{"layer": "bridge", "behavior": "storage", "semantic_name": "rt.pak 原生资源释放"},
+		},
+		{
+			ID: "native:libxt_guard.so!dl_iterate_phdr", Name: "dl_iterate_phdr", Lang: LangNative,
+			Meta: map[string]any{"layer": "native", "behavior": "process"},
+		},
+		{
+			ID: "native:libguard.so!ollvm_cff_dispatcher", Name: "ollvm_cff_dispatcher", Lang: LangNative,
+			Meta: map[string]any{"layer": "native", "summary": "OLLVM 控制流平坦化与字符串加密"},
+		},
+		{
+			ID: "native:libxt_guard.so!0x9a934", Name: "sub_9A934", Lang: LangNative,
+			Meta: map[string]any{
+				"layer":         "native",
+				"semantic_name": "ARM64 混淆初始化 thunk（语义未解析）",
+				"summary":       ".init_array[2]；含不透明谓词与间接调用，静态证据支持控制流混淆，但不足以命名为反调试、反 Hook 或壳解密。",
+			},
+		},
+		{
+			ID: "java:java.lang.System.loadLibrary", Name: "System.loadLibrary", Lang: LangJava,
+			Meta: map[string]any{"layer": "jni"},
+		},
+
+		// --- Core Integrity / Signature / Root / Crypto ---
+		{
+			ID: "Lcom/xt/launcher/account/NativeGuard;->nativeVerifyAuthoritySig([B[B)Z", Name: "nativeVerifyAuthoritySig", Lang: LangJava,
+			Meta: map[string]any{"layer": "bridge", "behavior": "crypto", "semantic_name": "授权签名原生验证"},
+		},
+		{
+			ID: "Lcom/xt/launcher/account/NativeGuard;->nativeVerifyReleaseSig([B[B)Z", Name: "nativeVerifyReleaseSig", Lang: LangJava,
+			Meta: map[string]any{"layer": "bridge", "behavior": "crypto", "semantic_name": "release 签名原生验证"},
+		},
+		{
+			ID: "Lcom/xt/launcher/account/NativeGuard;->nativeVerifyFileSha256(Ljava/lang/String;Ljava/lang/String;)Z", Name: "nativeVerifyFileSha256", Lang: LangJava,
+			Meta: map[string]any{"layer": "bridge", "behavior": "crypto", "semantic_name": "文件 SHA-256 原生校验"},
+		},
+		{
+			ID: "Lcom/jccnh/core/CardRecord;->decode([B)Lcom/jccnh/core/CardRecord;", Name: "CardRecord.decode", Lang: LangJava,
+			Meta: map[string]any{"layer": "sink", "behavior": "crypto", "semantic_name": "HCR2 卡密记录解密与规范化校验"},
+		},
+		{
+			ID: "Lx/ov0;->b(Landroid/content/Context;)Lx/sv0;", Name: "b", Lang: LangJava,
+			Meta: map[string]any{"layer": "sink", "behavior": "device", "semantic_name": "Root 环境及 RT 驱动探测"},
+		},
+		{
+			ID: "Lx/ib0;->B(Ljava/lang/String;Ljava/lang/String;)Lorg/json/JSONObject;", Name: "B", Lang: LangJava,
+			Meta: map[string]any{"layer": "sink", "behavior": "crypto", "semantic_name": "verify 请求授权签名校验节点", "tags": []string{"protection-map", "integrity"}},
+		},
+
+		// --- Unrelated Business / UI / Compose / AndroidX Boilerplate (MUST NOT be highlighted!) ---
+		{
+			ID: "Lx/e;->h(Ljava/lang/Object;)Ljava/lang/Object;", Name: "h", Lang: LangJava,
+			Meta: map[string]any{
+				"layer":           "entry",
+				"behavior":        "ui_render",
+				"semantic_name":   "卡密输入框 onValueChange",
+				"tags":            []string{"approved-dynamic-hook-candidate"},
+				"static_evidence": []string{"reflection signature=edit(Ljava/lang/String;)V"},
+			},
+		},
+		{
+			ID: "Lx/x1;->a()Ljava/lang/Object;", Name: "a", Lang: LangJava,
+			Meta: map[string]any{"layer": "app", "behavior": "ui_render", "semantic_name": "手动卡密提交回调", "tags": []string{"approved-dynamic-hook-candidate"}},
+		},
+		{
+			ID: "Lx/o;->e(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", Name: "o.e", Lang: LangJava,
+			Meta: map[string]any{"layer": "entry", "behavior": "ui_render", "semantic_name": "MainActivity Compose 内容分发"},
+		},
+		{
+			ID: "Lx/u2;->d()Z", Name: "d", Lang: LangJava,
+			Meta: map[string]any{
+				"layer":         "app",
+				"behavior":      "ui_render",
+				"semantic_name": "进入按钮可用性门控",
+				"summary":       "后续经审批可 Hook 观测返回值，但本轮未动态执行。",
+				"tags":          []string{"approved-dynamic-hook-candidate"},
+			},
+		},
+		{
+			ID: "ui:com.xt.launcher.main_screen", Name: "登录成功主界面", Lang: LangJava,
+			Meta: map[string]any{"layer": "entry", "behavior": "ui_render", "semantic_name": "登录态主界面 Sink"},
+		},
+		{
+			ID: "ui:com.xt.launcher.login_error", Name: "卡密错误提示", Lang: LangJava,
+			Meta: map[string]any{"layer": "entry", "behavior": "ui_render", "semantic_name": "登录错误文本 Sink"},
+		},
+		{
+			ID: "manifest:androidx.profileinstaller.ProfileInstallReceiver", Name: "ProfileInstallReceiver",
+			Meta: map[string]any{"layer": "business", "behavior": "ipc", "semantic_name": "AndroidX Profile 安装广播接收器"},
+		},
+		{
+			ID: "manifest:androidx.startup.InitializationProvider", Name: "InitializationProvider",
+			Meta: map[string]any{"layer": "business", "behavior": "ipc", "semantic_name": "AndroidX 启动初始化 Provider"},
+		},
+		{
+			ID: "java:androidx.graphics.path.ConicConverter.internalConicToQuadratics", Name: "internalConicToQuadratics", Lang: LangJava, Pkg: "androidx.graphics.path",
+			Meta: map[string]any{
+				"layer":   "app",
+				"summary": "DEX 中声明的 native 方法，推断经 JNI_OnLoad 中 RegisterNatives 动态注册",
+				"tags":    []string{"java", "native_decl"},
+			},
+		},
+		{
+			ID: "jni:libandroidx.graphics.path.so!JNI_OnLoad", Name: "JNI_OnLoad", Lang: LangNative, Pkg: "libandroidx.graphics.path.so",
+			Meta: map[string]any{
+				"layer":   "bridge",
+				"summary": "JNI_OnLoad 在 System.loadLibrary 时由 ART 调用，通常在此 RegisterNatives 动态注册本地方法、做反调试/完整性校验",
+				"tags":    []string{"jni"},
+			},
+		},
+		{
+			ID: "java:androidx.graphics.path.PathIteratorPreApi34Impl.createInternalPathIterator", Name: "createInternalPathIterator", Lang: LangJava, Pkg: "androidx.graphics.path",
+			Meta: map[string]any{"layer": "app", "tags": []string{"java", "native_decl"}},
+		},
+		{
+			ID: "sink:XT_READY", Name: "XT_READY", Lang: LangJava,
+			Meta: map[string]any{"layer": "app", "behavior": "process", "semantic_name": "主程序启动成功 Sink"},
+		},
+		{
+			ID: "endpoint:https://www.xtpronew.com/verify", Name: "POST /verify",
+			Meta: map[string]any{"layer": "sink", "behavior": "network", "semantic_name": "卡密验证服务端点"},
+		},
+		{
+			ID: "Lx/ib0;->C(Ljava/lang/String;)Lx/y50;", Name: "C", Lang: LangJava,
+			Meta: map[string]any{"layer": "app", "behavior": "network", "semantic_name": "卡密 verify 响应业务判定"},
+		},
+	}, nil)
+
+	proj := ProjectTopicGraph(g, LensProtectionMap, nil)
+	byID := make(map[string]TopicNode, len(proj.Nodes))
+	coreByLane := make(map[string]int)
+	dynCoreIDs := make(map[string]bool)
+	for _, tn := range proj.Nodes {
+		byID[tn.ID] = tn
+		if tn.Highlight {
+			coreByLane[tn.Swimlane]++
+			if tn.Evidence.DynamicVerified {
+				dynCoreIDs[tn.ID] = true
+			}
+		}
+	}
+
+	wantCore := map[string]struct {
+		lane   string
+		minRel float64
+	}{
+		"entry:com.xt.launcher":                                            {"entry", 0.75},
+		"Lcom/xt/launcher/MainActivity;->onCreate(Landroid/os/Bundle;)V":   {"entry", 0.75},
+		"Lcom/xt/launcher/MainActivity;->onResume()V":                      {"entry", 0.75},
+		"Lcom/xt/launcher/App;->attachBaseContext(Landroid/content/Context;)V": {"entry", 0.75},
+		"native:libxt_guard.so!__system_property_get":                      {"anti_debug", 0.80},
+		"native:libxt_guard.so!getauxval":                                  {"anti_debug", 0.80},
+		"native:libguard.so!check_ptrace_tracerpid":                        {"anti_debug", 0.80},
+		"Ljava/lang/Process;->destroyForcibly()Ljava/lang/Process;":        {"anti_debug", 0.80},
+		"jni:libxt_guard.so!RegisterNatives":                               {"anti_hook", 0.80},
+		"native:libxt_guard.so!0xb0180":                                    {"anti_hook", 0.80},
+		"native:libguard.so!scan_frida_maps":                               {"anti_hook", 0.80},
+		"jni:libxt_guard.so!JNI_OnLoad":                                    {"packer_vm", 0.78},
+		"Lcom/xt/launcher/account/NativeGuard;->b(Landroid/content/Context;)Z": {"packer_vm", 0.78},
+		"Lcom/xt/launcher/account/NativeGuard;-><clinit>()V":               {"packer_vm", 0.78},
+		"Lcom/xt/launcher/account/NativeGuard;->nativeExtractRtAsset(Landroid/content/res/AssetManager;Ljava/lang/String;Ljava/lang/String;)Z": {"packer_vm", 0.78},
+		"native:libxt_guard.so!dl_iterate_phdr":                            {"packer_vm", 0.78},
+		"native:libguard.so!ollvm_cff_dispatcher":                          {"packer_vm", 0.78},
+		"native:libxt_guard.so!0x9a934":                                    {"packer_vm", 0.78},
+		"java:java.lang.System.loadLibrary":                                {"packer_vm", 0.78},
+		"Lcom/xt/launcher/account/NativeGuard;->nativeVerifyAuthoritySig([B[B)Z": {"integrity_sink", 0.78},
+		"Lcom/xt/launcher/account/NativeGuard;->nativeVerifyReleaseSig([B[B)Z":   {"integrity_sink", 0.78},
+		"Lcom/xt/launcher/account/NativeGuard;->nativeVerifyFileSha256(Ljava/lang/String;Ljava/lang/String;)Z": {"integrity_sink", 0.78},
+		"Lcom/jccnh/core/CardRecord;->decode([B)Lcom/jccnh/core/CardRecord;": {"integrity_sink", 0.78},
+		"Lx/ov0;->b(Landroid/content/Context;)Lx/sv0;":                     {"integrity_sink", 0.78},
+		"Lx/ib0;->B(Ljava/lang/String;Ljava/lang/String;)Lorg/json/JSONObject;": {"integrity_sink", 0.78},
+	}
+	for id, want := range wantCore {
+		tn, ok := byID[id]
+		if !ok {
+			t.Fatalf("missing node %q in projection", id)
+		}
+		if tn.Swimlane != want.lane || !tn.Highlight || tn.Relevance < want.minRel {
+			t.Errorf("core node %q: got lane=%q rel=%.2f hl=%v, want lane=%q rel>=%.2f hl=true",
+				id, tn.Swimlane, tn.Relevance, tn.Highlight, want.lane, want.minRel)
+		}
+	}
+
+	// All 5 swimlanes must have core highlighted nodes.
+	for _, lane := range proj.Swimlanes {
+		if coreByLane[lane] == 0 {
+			t.Errorf("expected highlighted core nodes in swimlane %q, got 0", lane)
+		}
+	}
+
+	// Unrelated UI / Compose / AndroidX / business nodes MUST NOT be highlighted.
+	wantUnhighlighted := []string{
+		"Lx/e;->h(Ljava/lang/Object;)Ljava/lang/Object;",
+		"Lx/x1;->a()Ljava/lang/Object;",
+		"Lx/o;->e(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+		"Lx/u2;->d()Z",
+		"ui:com.xt.launcher.main_screen",
+		"ui:com.xt.launcher.login_error",
+		"manifest:androidx.profileinstaller.ProfileInstallReceiver",
+		"manifest:androidx.startup.InitializationProvider",
+		"java:androidx.graphics.path.ConicConverter.internalConicToQuadratics",
+		"jni:libandroidx.graphics.path.so!JNI_OnLoad",
+		"java:androidx.graphics.path.PathIteratorPreApi34Impl.createInternalPathIterator",
+		"sink:XT_READY",
+		"endpoint:https://www.xtpronew.com/verify",
+		"Lx/ib0;->C(Ljava/lang/String;)Lx/y50;",
+	}
+	for _, id := range wantUnhighlighted {
+		tn, ok := byID[id]
+		if !ok {
+			t.Fatalf("missing boilerplate node %q in projection", id)
+		}
+		if tn.Highlight || tn.Relevance > 0.35 {
+			t.Errorf("boilerplate node %q should NOT be highlighted (got lane=%q rel=%.2f hl=%v)",
+				id, tn.Swimlane, tn.Relevance, tn.Highlight)
+		}
+		if tn.Swimlane == "anti_hook" {
+			t.Errorf("boilerplate node %q must not pollute anti_hook swimlane", id)
+		}
+	}
+
+	// Dynamic-hit + core intersection must retain all 5 dynamically hit protection nodes.
+	for _, id := range []string{
+		"Lcom/xt/launcher/MainActivity;->onCreate(Landroid/os/Bundle;)V",
+		"Lcom/xt/launcher/MainActivity;->onResume()V",
+		"Lcom/xt/launcher/account/NativeGuard;->b(Landroid/content/Context;)Z",
+		"native:libxt_guard.so!__system_property_get",
+		"native:libxt_guard.so!getauxval",
+	} {
+		if !dynCoreIDs[id] {
+			t.Errorf("expected dynamically hit protection node %q in dynamic+core set", id)
+		}
+	}
+}

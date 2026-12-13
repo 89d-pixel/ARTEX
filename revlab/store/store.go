@@ -1252,7 +1252,8 @@ func (s *Store) LoadCallGraph(ctx context.Context, targetID string) (*callgraph.
 	nodeRows, err := s.db.QueryContext(ctx, `
 SELECT node_id, name, lang, pkg, addr, file_path, hit_count, meta_json
 FROM revlab_callgraph_nodes
-WHERE target_id = $1`, targetID)
+WHERE target_id = $1
+ORDER BY node_id`, targetID)
 	if err != nil {
 		return nil, err
 	}
@@ -1284,7 +1285,8 @@ WHERE target_id = $1`, targetID)
 	edgeRows, err := s.db.QueryContext(ctx, `
 SELECT src_id, dst_id, kind, hit_count, first_hit_at, sample_args
 FROM revlab_callgraph_edges
-WHERE target_id = $1`, targetID)
+WHERE target_id = $1
+ORDER BY src_id, dst_id, kind`, targetID)
 	if err != nil {
 		return nil, err
 	}

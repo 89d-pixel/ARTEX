@@ -467,7 +467,8 @@ func buildNodeEvidence(n Node, reviewed map[string]bool) EvidenceFlags {
 
 	isReviewed := metaBool(n.Meta, "symbol_reviewed") || metaBool(n.Meta, "human_reviewed")
 	if !isReviewed && len(reviewed) > 0 {
-		if reviewed[n.ID] || (n.Name != "" && reviewed[n.Name]) {
+		if reviewed[n.ID] || reviewed[NormalizeNodeID(n.ID)] ||
+			(n.Name != "" && (reviewed[n.Name] || reviewed[NormalizeJNIDescriptor(n.Name)])) {
 			isReviewed = true
 		}
 	}
@@ -514,7 +515,8 @@ func isSymbolReviewed(n Node, reviewed map[string]bool) bool {
 	if len(reviewed) == 0 {
 		return false
 	}
-	return reviewed[n.ID] || (n.Name != "" && reviewed[n.Name])
+	return reviewed[n.ID] || reviewed[NormalizeNodeID(n.ID)] ||
+		(n.Name != "" && (reviewed[n.Name] || reviewed[NormalizeJNIDescriptor(n.Name)]))
 }
 
 func classifyNodeForLens(n Node, layer NodeLayer, lens TopicLens) (swimlane string, relevance float64) {
@@ -561,25 +563,7 @@ func classifyNodeForLens(n Node, layer NodeLayer, lens TopicLens) (swimlane stri
 		return "input_parse", 0.45
 
 	case LensProtectionMap:
-		if containsAny(blob, "ptrace", "debugger", "isdebugger", "tracerpid", "antidebug", "anti_debug", "anti-debug", "sysctl", "csops") {
-			return "anti_debug", 0.95
-		}
-		if containsAny(blob, "frida", "xposed", "substrate", "dobby", "shadowhook", "sandhook", "gum-js-loop", "antihook", "anti_hook", "hook", "lsposed", "zygisk") {
-			return "anti_hook", 0.95
-		}
-		if containsAny(blob, "packer", "upx", "vmprotect", "vmp", "themida", "jiagu", "bangcle", "secneo", "obfusc", "ollvm", "vm_handler", "dexclassloader", "inmemorydex", "decrypt") || metaBool(n.Meta, "is_packed") {
-			return "packer_vm", 0.95
-		}
-		if containsAny(blob, "root", "magisk", "jailbreak", "cydia", "safetynet", "integrity", "tamper", "crc", "checksum", "signature", "cert", "sslpinning") || layer == LayerSink {
-			return "integrity_sink", 0.85
-		}
-		if layer == LayerEntry {
-			return "entry", 0.7
-		}
-		if layer == LayerBridge {
-			return "packer_vm", 0.55
-		}
-		return "anti_debug", 0.35
+		return classifyProtectionMapNode(n, layer, blob)
 
 	case LensSecurityAudit:
 		if metaBool(n.Meta, "is_server_rpc") || metaBool(n.Meta, "authority_audit") || containsAny(blob, "serverrpc", "server_rpc", "rpc", "grpc", "endpoint") {
@@ -824,6 +808,222 @@ func containsAny(s string, subs ...string) bool {
 		}
 	}
 	return false
+}
+
+// containsWord reports whether any lowercase ASCII word appears in s bounded
+// on both sides by non-alphanumeric characters (preventing false positives such
+// as "got" in "forgot", "kill" in "skill", "elf" in "self", or "ban" in "bank").
+func containsWord(s string, words ...string) bool {
+	isWordChar := func(b byte) bool {
+		return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+	}
+	for _, w := range words {
+		if w == "" {
+			continue
+		}
+		start := 0
+		for {
+			idx := strings.Index(s[start:], w)
+			if idx < 0 {
+				break
+			}
+			pos := start + idx
+			end := pos + len(w)
+			leftOK := pos == 0 || !isWordChar(s[pos-1])
+			rightOK := end == len(s) || !isWordChar(s[end])
+			if leftOK && rightOK {
+				return true
+			}
+			start = pos + 1
+		}
+	}
+	return false
+}
+
+func hasVerifySig(blob string) bool {
+	if containsAny(blob,
+		"verifyauthoritysig", "verifyreleasesig", "verifysig", "verifysignature",
+		"sigverify", "signatureverify", "签名校验", "签名验证",
+	) {
+		return true
+	}
+	return strings.Contains(blob, "verify") && containsAny(blob, "signature", "authoritysig", "releasesig", "签名")
+}
+
+// classifyProtectionMapNode classifies a node strictly for the protection-map
+// (自我保护全景) lens. Only genuine protection, anti-debug, anti-hook, packer/
+// obfuscation/JNI-loader, integrity/root, and core bootstrap entry nodes earn
+// Highlight=true (relevance >= 0.70); unrelated UI/Compose/business/AndroidX
+// nodes remain unhighlighted at low relevance (0.25–0.35).
+//
+// Crucially, classification uses the node's structured identity (ID, Name, Pkg,
+// semantic_name, and sanitized tags) rather than free-form static_evidence or
+// prose summary notes, so analyst commentary (e.g. "后续可 Hook 观测", "推断经
+// RegisterNatives 注册", "reflection signature=...", or "服务端 release shell")
+// never pulls ordinary UI/business/AndroidX nodes into protection core lanes.
+func classifyProtectionMapNode(n Node, layer NodeLayer, _ string) (string, float64) {
+	tagsBlob := strings.ToLower(strings.Join(metaStrings(n.Meta, "tags"), " "))
+	if containsAny(tagsBlob, "superseded", "incorrect-mapping", "historical-aggregate") {
+		return "entry", 0.25
+	}
+
+	// Sanitize benign dynamic-analysis planning tags so UI hook targets never
+	// masquerade as anti-hook defenses.
+	sanitizedTags := strings.NewReplacer(
+		"approved-dynamic-hook-candidate", "",
+		"dynamic-hook-candidate", "",
+		"hook-candidate", "",
+	).Replace(tagsBlob)
+
+	symbolBlob := strings.ToLower(strings.Join([]string{n.ID, n.Name, n.Pkg}, " "))
+	identBlob := strings.ToLower(strings.Join([]string{
+		n.ID,
+		n.Name,
+		n.Pkg,
+		metaString(n.Meta, "semantic_name"),
+		sanitizedTags,
+	}, " "))
+	summaryBlob := strings.ToLower(metaString(n.Meta, "summary"))
+	// Ignore summary text that is a generic template description or explicitly
+	// disclaims protection behavior (e.g. "不足以命名为反调试", "不能据此单独认定反调试",
+	// "通常在此...做反调试").
+	if containsAny(summaryBlob,
+		"不足以", "不能据此", "未发现", "未见", "无反调试", "无反hook", "无反 hook",
+		"通常在此", "no anti", "not anti", "no evidence of anti",
+	) {
+		summaryBlob = ""
+	}
+
+	// Exclude known AndroidX / Compose UI boilerplate from ever being promoted
+	// to core protection lanes unless it is an explicit anti-debug/hook/packer.
+	isAndroidXBoilerplate := containsAny(symbolBlob,
+		"androidx.graphics.path.",
+		"androidx.profileinstaller.",
+		"androidx.startup.",
+		"libandroidx.graphics.path.so",
+	)
+	isUIBoilerplate := isAndroidXBoilerplate ||
+		strings.HasPrefix(n.ID, "ui:") ||
+		containsAny(identBlob, "compose", "onvaluechange", "输入框", "按钮", "文案", "主界面", "错误提示", "提交回调", "账户页")
+
+	// 0. Explicit app entrypoints & core Android lifecycle bootstrap methods
+	// take precedence over incidental keywords in semantic names (e.g. "v2 签名身份").
+	if strings.HasPrefix(n.ID, "entry:") {
+		return "entry", 0.80
+	}
+	if !strings.HasPrefix(n.ID, "ui:") && containsAny(symbolBlob,
+		"mainactivity", "attachbasecontext",
+		"application.oncreate", "application;->oncreate",
+		"contentprovider.oncreate", "contentprovider;->oncreate",
+		"activity.oncreate", "activity;->oncreate",
+		"activity.onresume", "activity;->onresume",
+		"->oncreate(", ".oncreate", "->onresume(", ".onresume",
+	) {
+		return "entry", 0.80
+	}
+
+	// 1. Anti-debug / anti-emulator / tracer / environment probe checks.
+	if !isAndroidXBoilerplate && (containsAny(identBlob,
+		"ptrace", "tracerpid", "antidebug", "anti_debug", "anti-debug",
+		"isdebuggerconnected", "isdebugger", "debugger",
+		"ro.debuggable", "ro.kernel.qemu", "qemu", "emulator", "goldfish",
+		"proc/self/status", "__system_property_get", "getauxval",
+		"destroyforcibly", "sigtrap", "seccomp", "clock_gettime", "gettimeofday", "rdtsc",
+		"sysctl", "csops", "prctl", "sigkill", "killprocess", "tgkill", "tkill",
+		"environment-probe", "hwcap", "ro.arch", "anti_analysis",
+		"反调试", "调试检测", "模拟器检测", "调试上报", "环境异常", "进程内存读取",
+	) || containsWord(identBlob, "kill", "timing") ||
+		containsAny(summaryBlob,
+			"ptrace", "tracerpid", "antidebug", "anti_debug", "anti-debug",
+			"isdebuggerconnected", "ro.debuggable", "ro.kernel.qemu", "proc/self/status",
+			"反调试", "调试检测", "模拟器检测", "调试上报",
+		) || n.ID == "sink:device") {
+		return "anti_debug", 0.90
+	}
+
+	// 2. Anti-hook / Frida / Xposed / GOT-PLT / inline-hook / RegisterNatives.
+	if !isAndroidXBoilerplate && (containsAny(identBlob,
+		"frida", "xposed", "lsposed", "substrate", "dobby", "whale",
+		"shadowhook", "sandhook", "zygisk", "gum-js-loop",
+		"antihook", "anti_hook", "anti-hook",
+		"method_hook", "inline_hook", "inlinehook", "inline-hook", "inline hook",
+		"got_hook", "plt_hook", "got/plt", "proc/self/maps",
+		"registernatives", "jni-register", "artmethod",
+		"hook_detect", "detect_hook", "ishooked", "checkhook",
+		"反hook", "反 hook", "hook检测", "hook 检测",
+	) || containsWord(identBlob, "got", "plt", "maps", "hook") ||
+		containsAny(summaryBlob,
+			"frida", "xposed", "lsposed", "substrate", "dobby", "shadowhook", "sandhook",
+			"gum-js-loop", "antihook", "anti_hook", "anti-hook", "proc/self/maps",
+			"inline hook", "inline_hook", "got_hook", "plt_hook", "反hook", "反 hook", "hook检测",
+		)) {
+		return "anti_hook", 0.90
+	}
+	if bk, ok := NodeBehavior(n); ok && bk == BehaviorHook {
+		return "anti_hook", 0.88
+	}
+
+	// 3a. Primary packer / obfuscation / VM / dynamic loader / JNI_OnLoad signals
+	// (checked before integrity_sink so explicit loader/packer methods stay in packer_vm).
+	if !isAndroidXBoilerplate && (metaBool(n.Meta, "is_packed") ||
+		containsAny(identBlob,
+			"packer", "unpack", "upx", "vmprotect", "themida", "jiagu", "bangcle", "secneo",
+			"ollvm", "obfusc", "vm_handler", "控制流平坦化", "字符串加密", "混淆", "加壳",
+			"jni_onload", "dlopen", "dlsym", "dl_iterate_phdr", "phdr",
+			"dexclassloader", "inmemorydexclassloader", "pathclassloader",
+			"rt.pak", "extractrtasset", "nativeinit", "nativegetconfig",
+			"loadlibrary", "system.load", ".init_array",
+		) || containsWord(identBlob, "vmp", "llvm", "cff", "bcf", "fla", "shell", "shield") ||
+		containsAny(summaryBlob,
+			"vmprotect", "ollvm", "控制流平坦化", "字符串加密", "dexclassloader", "inmemorydexclassloader",
+		)) {
+		return "packer_vm", 0.88
+	}
+
+	// 4. Integrity / signature / SHA-256 / tamper / root-env / keystore / AES-GCM / ban telemetry.
+	if !isUIBoilerplate && (hasVerifySig(identBlob) ||
+		containsAny(identBlob,
+			"authoritysig", "releasesig", "verifyfilesha256",
+			"sha256", "sha-256", "signature", "checksum", "crc32", "crc16", "hmac",
+			"tamper", "integrity", "authenticity", "完整性",
+			"magisk", "kernelsu", "apatch", "superuser", "jailbreak", "cydia",
+			"safetynet", "playintegrity", "attest", "sslpinning",
+			"keystore", "aes-gcm", "aes_gcm", "aesgcm", "hcr2", "cipher",
+			"cardrecord", "checkcard", "x509", "certificate",
+			"su ", "/bin/su", "/xbin/su", "which su",
+			"root_detect", "isrooted", "checkroot",
+			"风控", "封禁", "report_debug", "telemetry",
+			"sink:crypto", "sink:kernel_driver",
+		) || containsWord(identBlob, "root", "crc", "aes", "gcm", "cert", "safety", "ban")) {
+		return "integrity_sink", 0.85
+	}
+
+	// 3b. Secondary guard / native loader / decrypt / guard <clinit> signals
+	// (checked after integrity_sink so NativeGuard signature/SHA-256 methods land in integrity_sink).
+	if !isUIBoilerplate && (containsAny(identBlob, "xt_guard", "nativeguard", "decrypt") ||
+		(strings.Contains(identBlob, "<clinit>") && containsAny(identBlob, "guard", "loader", "native", "jni", "shield", "pack", "protect"))) {
+		return "packer_vm", 0.82
+	}
+
+	// 5. Explicit non-UI entry nodes (e.g. meta is_entry=true without ui_render).
+	if layer == LayerEntry && !isUIBoilerplate {
+		if bk, ok := NodeBehavior(n); !ok || bk != BehaviorUIRender {
+			return "entry", 0.75
+		}
+	}
+
+	// Unhighlighted fallback for non-protection business/UI/boilerplate nodes.
+	switch layer {
+	case LayerSink:
+		return "integrity_sink", 0.35
+	case LayerBridge, LayerNative:
+		return "packer_vm", 0.35
+	default:
+		if isUIBoilerplate {
+			return "entry", 0.25
+		}
+		return "entry", 0.30
+	}
 }
 
 func metaInt64Slice(m map[string]any, key string) []int64 {
