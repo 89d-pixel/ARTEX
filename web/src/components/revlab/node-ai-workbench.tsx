@@ -22,9 +22,10 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
-import { locale, t } from "@/i18n";
+import { t } from "@/i18n";
 
 import {
+  type RevlabVerificationPlanMode,
   approveVerificationPlan,
   buildNodeAIContext,
   createResearchEntry,
@@ -72,71 +73,83 @@ function actionDisplayLabel(actionId: string): string {
 }
 
 function egressModeLabel(mode?: string): string {
-  const isZh = locale === "zh-CN";
   switch (mode) {
     case "allow_external":
-      return isZh ? "允许外部模型" : "Allow External";
+      return t("Allow External Models");
     case "local_only":
-      return isZh ? "仅本地模型" : "Local Only";
+      return t("Local Models Only");
     case "redacted_only":
     default:
-      return isZh ? "仅脱敏外发" : "Redacted Only";
+      return t("Redacted Only");
   }
 }
 
-const PLAN_STATUS_LABELS: Record<string, [string, string]> = {
-  draft: ["草稿", "Draft"],
-  pending: ["待审批", "Pending Approval"],
-  pending_approval: ["待审批", "Pending Approval"],
-  approved: ["已批准", "Approved"],
-  rejected: ["已拒绝", "Rejected"],
-  running: ["执行中", "Running"],
-  completed: ["已完成", "Completed"],
-  done: ["已完成", "Completed"],
-  failed: ["失败", "Failed"],
-  error: ["失败", "Failed"],
-};
-
 function planStatusLabel(status: string): string {
-  const pair = PLAN_STATUS_LABELS[status.toLowerCase()];
-  if (!pair) return status;
-  return locale === "zh-CN" ? pair[0] : pair[1];
+  switch (status.toLowerCase()) {
+    case "draft":
+      return t("Draft");
+    case "pending":
+    case "pending_approval":
+      return t("Pending Approval");
+    case "approved":
+      return t("Approved");
+    case "rejected":
+      return t("Rejected");
+    case "running":
+      return t("Running");
+    case "completed":
+    case "done":
+      return t("Completed");
+    case "failed":
+    case "error":
+      return t("Failed");
+    default:
+      return status;
+  }
 }
-
-const VERDICT_LABELS: Record<string, [string, string]> = {
-  "client-trust-flaw": ["客户端信任缺陷", "Client Trust Flaw"],
-  "stability-logic-bug": ["稳定性/逻辑缺陷", "Stability / Logic Bug"],
-  "server-enforced": ["服务端强校验", "Server Enforced"],
-  server_authoritative: ["服务端强校验", "Server Enforced"],
-  "server-authoritative": ["服务端强校验", "Server Enforced"],
-  "protection-triggered": ["触发防护机制", "Protection Triggered"],
-  protection_triggered: ["触发防护机制", "Protection Triggered"],
-  "protection-blocked": ["触发防护机制", "Protection Triggered"],
-  inconclusive: ["结论未定", "Inconclusive"],
-  pass: ["验证通过", "Verified"],
-  verified: ["验证通过", "Verified"],
-};
 
 function verdictLabel(verdict: string): string {
-  const pair = VERDICT_LABELS[verdict.toLowerCase()];
-  if (!pair) return verdict;
-  return locale === "zh-CN" ? pair[0] : pair[1];
+  switch (verdict.toLowerCase()) {
+    case "client-trust-flaw":
+      return t("Client Trust Flaw");
+    case "stability-logic-bug":
+      return t("Stability / Logic Bug");
+    case "server-enforced":
+    case "server_authoritative":
+    case "server-authoritative":
+      return t("Server Enforced");
+    case "protection-triggered":
+    case "protection_triggered":
+    case "protection-blocked":
+      return t("Protection Triggered");
+    case "inconclusive":
+      return t("Inconclusive");
+    case "pass":
+    case "verified":
+      return t("Verified");
+    default:
+      return verdict;
+  }
 }
 
-const RESTORE_STATUS_LABELS: Record<string, [string, string]> = {
-  restored: ["环境已恢复", "Restored"],
-  ok: ["环境已恢复", "Restored"],
-  verified: ["环境已恢复", "Restored"],
-  failed: ["恢复失败", "Restore Failed"],
-  pending: ["待确认恢复", "Restore Pending"],
-  unverified: ["待确认恢复", "Restore Pending"],
-};
-
 function restoreStatusLabel(status: string): string {
-  const isZh = locale === "zh-CN";
-  const pair = RESTORE_STATUS_LABELS[status.toLowerCase()];
-  if (pair) return isZh ? pair[0] : pair[1];
-  return isZh ? `恢复状态：${status}` : `restore=${status}`;
+  switch (status.toLowerCase()) {
+    case "restored":
+    case "ok":
+    case "verified":
+      return t("Restored");
+    case "failed":
+      return t("Restore Failed");
+    case "pending":
+    case "unverified":
+      return t("Restore Pending");
+    case "not_needed":
+    case "not_applicable":
+    case "n/a":
+      return t("No restore needed");
+    default:
+      return t("Restore status: {status}", { status });
+  }
 }
 
 export function NodeAIWorkbench({
@@ -162,7 +175,7 @@ export function NodeAIWorkbench({
   const [planLoading, setPlanLoading] = React.useState(false);
   const [planTitle, setPlanTitle] = React.useState("");
   const [planMode, setPlanMode] = React.useState<"read_only" | "controlled_test">("read_only");
-  const [planKind, setPlanKind] = React.useState("differential_readonly");
+  const [planKind, setPlanKind] = React.useState<RevlabVerificationPlanMode>("differential_readonly");
   const [approvalNote, setApprovalNote] = React.useState("");
   const [trialServerStatus, setTrialServerStatus] = React.useState("403");
   const [trialServerRejected, setTrialServerRejected] = React.useState(true);
@@ -197,13 +210,17 @@ export function NodeAIWorkbench({
       const expectedNode = node.id;
       setContextLoading(true);
       try {
-        const res = await buildNodeAIContext(expectedTarget, {
-          node_id: expectedNode,
-          line_id: activeLine?.id,
-          lens,
-          action,
-          user_prompt: userPrompt || undefined,
-        });
+        const res = await buildNodeAIContext(
+          expectedTarget,
+          {
+            node_id: expectedNode,
+            line_id: activeLine?.id,
+            lens,
+            action,
+            user_prompt: userPrompt || undefined,
+          },
+          businessProjectId,
+        );
         if (!mountedRef.current || seq !== ctxReqSeqRef.current) return;
         if (res.target_id !== expectedTarget || (res.node_id && res.node_id !== expectedNode)) return;
         setAiContext(res);
@@ -217,7 +234,7 @@ export function NodeAIWorkbench({
         }
       }
     },
-    [target.id, node.id, activeLine?.id, lens, selectedAction, promptInput],
+    [target.id, node.id, activeLine?.id, lens, selectedAction, promptInput, businessProjectId],
   );
 
   const refreshPlans = React.useCallback(async () => {
@@ -250,11 +267,11 @@ export function NodeAIWorkbench({
     void refreshPlans();
   }, [target.id, node.id]);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: refresh AI context with latest action/prompt refs when node, line or lens changes.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: refresh AI context with latest action/prompt refs when node, line, lens or project changes.
   React.useEffect(() => {
     setAiContext(null);
     void refreshContext(selectedActionRef.current, promptInputRef.current);
-  }, [target.id, node.id, activeLine?.id, lens]);
+  }, [target.id, node.id, activeLine?.id, lens, businessProjectId]);
 
   const handleSaveNoteToActiveLine = async () => {
     setBusy(true);
@@ -346,13 +363,17 @@ export function NodeAIWorkbench({
     }
     setBusy(true);
     try {
-      const fresh = await buildNodeAIContext(target.id, {
-        node_id: node.id,
-        line_id: activeLine?.id,
-        lens,
-        action: selectedAction,
-        user_prompt: promptInput.trim() || undefined,
-      });
+      const fresh = await buildNodeAIContext(
+        target.id,
+        {
+          node_id: node.id,
+          line_id: activeLine?.id,
+          lens,
+          action: selectedAction,
+          user_prompt: promptInput.trim() || undefined,
+        },
+        businessProjectId,
+      );
       setAiContext(fresh);
       if (onLaunchNodeAITask) {
         onLaunchNodeAITask(fresh.safe_prompt_envelope, `${nodeDisplayName} · ${actionDisplayLabel(selectedAction)}`);
@@ -396,7 +417,7 @@ export function NodeAIWorkbench({
         line_id: activeLine?.id,
         node_id: node.id,
         title: planTitle.trim() || `${nodeDisplayName} verification`,
-        mode: planMode,
+        mode: planKind,
         test_kind: planKind,
         test_matrix: [
           { case_id: "baseline", description: "Normal baseline observation" },
@@ -429,16 +450,35 @@ export function NodeAIWorkbench({
     }
   };
 
+  const handleRejectPlan = async (planId: string) => {
+    setBusy(true);
+    try {
+      await approveVerificationPlan(target.id, planId, {
+        approved_by: "operator",
+        approval_note: approvalNote.trim() || "Rejected in RevLab Node AI Workbench",
+        decision: "reject",
+      });
+      await refreshPlans();
+      toast.info(t("Verification plan rejected"));
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : t("Failed to reject plan"));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleRunCustomTrial = async (plan: RevlabVerificationPlan) => {
     setBusy(true);
     try {
-      const code = Number.parseInt(trialServerStatus, 10) || 200;
+      const parsedCode = Number.parseInt(trialServerStatus, 10);
+      const code = Number.isFinite(parsedCode) ? parsedCode : 200;
+      const isControlled = (plan.mode || "").startsWith("controlled_");
       await runVerificationPlan(target.id, plan.id, {
         restore_verified: trialRestoredOk,
         trials: [
           {
             case_id: `obs-${Date.now().toString(36)}`,
-            client_outcome: trialCrashDetected ? "crash" : plan.mode === "controlled_test" ? "mutated" : "allowed",
+            client_outcome: trialCrashDetected ? "crash" : isControlled ? "mutated" : "allowed",
             server_status: code,
             server_rejected: trialServerRejected,
             stack_matched: trialStackMatched,
@@ -462,12 +502,13 @@ export function NodeAIWorkbench({
   const handleRunPlan = async (plan: RevlabVerificationPlan, simulateServerReject: boolean) => {
     setBusy(true);
     try {
+      const isControlled = (plan.mode || "").startsWith("controlled_");
       await runVerificationPlan(target.id, plan.id, {
         restore_verified: true,
         trials: [
           {
             case_id: "trial-1",
-            client_outcome: plan.mode === "controlled_test" ? "mutated" : "allowed",
+            client_outcome: isControlled ? "mutated" : "allowed",
             server_status: simulateServerReject ? 403 : 200,
             server_rejected: simulateServerReject,
             stack_matched: true,
@@ -733,7 +774,22 @@ export function NodeAIWorkbench({
             <div className="text-[11px] text-muted-foreground">{t("Loading verification plans...")}</div>
           ) : plans.length > 0 ? (
             <div className="space-y-1.5">
-              {plans.map((p) => (
+              {plans.map((p) => {
+                const isControlled = (p.mode || "").startsWith("controlled_");
+                const isPendingApproval = p.status === "pending_approval";
+                const isTerminal = p.status === "completed" || p.status === "done" || p.status === "rejected";
+                const canExecute =
+                  !isTerminal &&
+                  (p.status === "approved" || (p.status === "draft" && (!isControlled || !policy?.require_approval)));
+                const attributionReason = typeof p.attribution?.reason === "string" ? p.attribution.reason.trim() : "";
+                const resultsSummary = typeof p.results?.summary === "string" ? p.results.summary.trim() : "";
+                const resultsError = typeof p.results?.error === "string" ? p.results.error.trim() : "";
+                const resultsMessage = typeof p.results?.message === "string" ? p.results.message.trim() : "";
+                const verdictReasonText =
+                  attributionReason || p.verdict_summary?.trim() || resultsSummary || resultsError || resultsMessage;
+                const primaryReasonText =
+                  verdictReasonText || (p.status === "rejected" ? p.approval_note?.trim() || "" : "");
+                return (
                 <div key={p.id} className="space-y-1.5 rounded border border-border/60 bg-background p-2">
                   <div className="flex flex-wrap items-center justify-between gap-1">
                     <span className="min-w-0 break-words font-medium text-foreground">{p.title}</span>
@@ -755,130 +811,145 @@ export function NodeAIWorkbench({
                       )}
                     </div>
                   </div>
-                  {(p.verdict_summary || (typeof p.results?.summary === "string" ? p.results.summary : "") || p.restore_status) && (
+                  {(primaryReasonText || p.restore_status) && (
                     <div className="break-words text-[10.5px] text-muted-foreground">
-                      {p.verdict_summary || (typeof p.results?.summary === "string" ? p.results.summary : "")}
-                      {p.restore_status ? ` · ${restoreStatusLabel(p.restore_status)}` : ""}
+                      {primaryReasonText}
+                      {p.restore_status
+                        ? `${primaryReasonText ? " · " : ""}${restoreStatusLabel(p.restore_status)}`
+                        : ""}
                     </div>
                   )}
-                  <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                    {p.status !== "approved" && (
-                      <>
-                        <Input
-                          value={approvalNote}
-                          onChange={(e) => setApprovalNote(e.target.value)}
-                          placeholder={t("Approval note...")}
-                          className="h-6 min-w-0 flex-1 text-[10px]"
-                        />
-                        <Button
-                          size="sm"
-                          type="button"
-                          variant="outline"
-                          className="h-6 shrink-0 gap-1 px-2 text-[10px]"
-                          disabled={busy}
-                          onClick={() => handleApprovePlan(p.id)}
-                        >
-                          <CheckCircle2Icon className="size-3" />
-                          {t("Approve")}
-                        </Button>
-                      </>
-                    )}
-                    {p.status === "approved" && (
-                      <div className="w-full space-y-1.5 border-t border-border/50 pt-1.5">
-                        <div className="grid grid-cols-2 gap-1.5 text-[10px]">
+                  {(isPendingApproval || canExecute) && (
+                    <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                      {isPendingApproval && (
+                        <>
                           <Input
-                            value={trialServerStatus}
-                            onChange={(e) => setTrialServerStatus(e.target.value)}
-                            placeholder="HTTP 403/200"
-                            className="h-6 text-[10px]"
+                            value={approvalNote}
+                            onChange={(e) => setApprovalNote(e.target.value)}
+                            placeholder={t("Approval note...")}
+                            className="h-6 min-w-0 flex-1 text-[10px]"
                           />
-                          <Input
-                            value={trialNotes}
-                            onChange={(e) => setTrialNotes(e.target.value)}
-                            placeholder={t("Observation notes...")}
-                            className="h-6 text-[10px]"
-                          />
-                        </div>
-                        <div className="flex flex-wrap gap-x-2 gap-y-1 text-[10px] text-muted-foreground">
-                          <label className="flex items-center gap-1">
-                            <input
-                              type="checkbox"
-                              checked={trialStackMatched}
-                              onChange={(e) => setTrialStackMatched(e.target.checked)}
-                            />
-                            {t("Stack matched (R11)")}
-                          </label>
-                          <label className="flex items-center gap-1">
-                            <input
-                              type="checkbox"
-                              checked={trialServerRejected}
-                              onChange={(e) => setTrialServerRejected(e.target.checked)}
-                            />
-                            {t("Server rejected")}
-                          </label>
-                          <label className="flex items-center gap-1">
-                            <input
-                              type="checkbox"
-                              checked={trialCrashDetected}
-                              onChange={(e) => setTrialCrashDetected(e.target.checked)}
-                            />
-                            {t("Crash")}
-                          </label>
-                          <label className="flex items-center gap-1">
-                            <input
-                              type="checkbox"
-                              checked={trialProtectionTriggered}
-                              onChange={(e) => setTrialProtectionTriggered(e.target.checked)}
-                            />
-                            {t("Protection")}
-                          </label>
-                          <label className="flex items-center gap-1">
-                            <input
-                              type="checkbox"
-                              checked={trialRestoredOk}
-                              onChange={(e) => setTrialRestoredOk(e.target.checked)}
-                            />
-                            {t("Restored OK")}
-                          </label>
-                        </div>
-                        <div className="flex flex-wrap gap-1">
-                          <Button
-                            size="sm"
-                            type="button"
-                            className="h-6 gap-1 px-2 text-[10px]"
-                            disabled={busy}
-                            onClick={() => handleRunCustomTrial(p)}
-                          >
-                            <PlayIcon className="size-3" />
-                            {t("Record & Evaluate Trial")}
-                          </Button>
                           <Button
                             size="sm"
                             type="button"
                             variant="outline"
-                            className="h-6 px-2 text-[10px]"
+                            className="h-6 shrink-0 gap-1 px-2 text-[10px]"
                             disabled={busy}
-                            onClick={() => handleRunPlan(p, true)}
+                            onClick={() => handleApprovePlan(p.id)}
                           >
-                            {t("Eval: Server rejected")}
+                            <CheckCircle2Icon className="size-3" />
+                            {t("Approve")}
                           </Button>
                           <Button
                             size="sm"
                             type="button"
-                            variant="destructive"
-                            className="h-6 gap-1 px-2 text-[10px]"
+                            variant="ghost"
+                            className="h-6 shrink-0 px-2 text-[10px] text-destructive hover:bg-destructive/10 hover:text-destructive"
                             disabled={busy}
-                            onClick={() => handleRunPlan(p, false)}
+                            onClick={() => handleRejectPlan(p.id)}
                           >
-                            <ShieldAlertIcon className="size-3" />
-                            {t("Eval: Server accepted")}
+                            {t("Reject")}
                           </Button>
+                        </>
+                      )}
+                      {canExecute && (
+                        <div className="w-full space-y-1.5 border-t border-border/50 pt-1.5">
+                          <div className="grid grid-cols-2 gap-1.5 text-[10px]">
+                            <Input
+                              value={trialServerStatus}
+                              onChange={(e) => setTrialServerStatus(e.target.value)}
+                              placeholder="HTTP 403/200"
+                              className="h-6 text-[10px]"
+                            />
+                            <Input
+                              value={trialNotes}
+                              onChange={(e) => setTrialNotes(e.target.value)}
+                              placeholder={t("Observation notes...")}
+                              className="h-6 text-[10px]"
+                            />
+                          </div>
+                          <div className="flex flex-wrap gap-x-2 gap-y-1 text-[10px] text-muted-foreground">
+                            <label className="flex items-center gap-1">
+                              <input
+                                type="checkbox"
+                                checked={trialStackMatched}
+                                onChange={(e) => setTrialStackMatched(e.target.checked)}
+                              />
+                              {t("Stack matched (R11)")}
+                            </label>
+                            <label className="flex items-center gap-1">
+                              <input
+                                type="checkbox"
+                                checked={trialServerRejected}
+                                onChange={(e) => setTrialServerRejected(e.target.checked)}
+                              />
+                              {t("Server rejected")}
+                            </label>
+                            <label className="flex items-center gap-1">
+                              <input
+                                type="checkbox"
+                                checked={trialCrashDetected}
+                                onChange={(e) => setTrialCrashDetected(e.target.checked)}
+                              />
+                              {t("Crash")}
+                            </label>
+                            <label className="flex items-center gap-1">
+                              <input
+                                type="checkbox"
+                                checked={trialProtectionTriggered}
+                                onChange={(e) => setTrialProtectionTriggered(e.target.checked)}
+                              />
+                              {t("Protection")}
+                            </label>
+                            <label className="flex items-center gap-1">
+                              <input
+                                type="checkbox"
+                                checked={trialRestoredOk}
+                                onChange={(e) => setTrialRestoredOk(e.target.checked)}
+                              />
+                              {t("Restored OK")}
+                            </label>
+                          </div>
+                          <div className="flex flex-wrap gap-1">
+                            <Button
+                              size="sm"
+                              type="button"
+                              className="h-6 gap-1 px-2 text-[10px]"
+                              disabled={busy}
+                              onClick={() => handleRunCustomTrial(p)}
+                            >
+                              <PlayIcon className="size-3" />
+                              {t("Record & Evaluate Trial")}
+                            </Button>
+                            <Button
+                              size="sm"
+                              type="button"
+                              variant="outline"
+                              className="h-6 px-2 text-[10px]"
+                              disabled={busy}
+                              onClick={() => handleRunPlan(p, true)}
+                            >
+                              {t("Eval: Server rejected")}
+                            </Button>
+                            <Button
+                              size="sm"
+                              type="button"
+                              variant="destructive"
+                              className="h-6 gap-1 px-2 text-[10px]"
+                              disabled={busy}
+                              onClick={() => handleRunPlan(p, false)}
+                            >
+                              <ShieldAlertIcon className="size-3" />
+                              {t("Eval: Server accepted")}
+                            </Button>
+                          </div>
                         </div>
-                      </div>
-                    )}
-                  </div>
+                      )}
+                    </div>
+                  )}
                 </div>
-              ))}
+                );
+              })}
             </div>
           ) : (
             <div className="text-[11px] text-muted-foreground">

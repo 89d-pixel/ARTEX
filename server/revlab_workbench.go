@@ -45,11 +45,34 @@ const (
 
 // ---------- Topic Lens Projection ----------
 
+type revlabTopicProjectionResponse struct {
+	*callgraph.TopicProjection
+	TaskScope *callgraph.SubgraphMeta `json:"task_scope,omitempty"`
+}
+
+func revlabTargetTopicOptions(target revlabstore.TargetRecord, hasTarget bool, reviewed map[string]bool) callgraph.TopicProjectionOptions {
+	opts := callgraph.TopicProjectionOptions{
+		ReviewedSymbols: reviewed,
+	}
+	if hasTarget {
+		opts.TargetIsPacked = target.IsPacked
+		opts.TargetIsObfuscated = target.IsObfuscated
+		opts.ObfuscationTags = target.ObfuscationTags
+		opts.StaticIndicators = revlabNormalizeStringList(target.Meta["static_indicators"])
+	}
+	return opts
+}
+
 // GET /api/revlab/callgraph/{targetId}/topic?lens=feature-trace|decision-flow|protection-map|security-audit
 func (s *Server) revlabCallGraphTopic(w http.ResponseWriter, r *http.Request) {
 	targetID := revlabPathTargetID(r)
 	if err := revlabValidateTargetID(targetID); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	sf, sfActive, err := revlabSubgraphFilterFromQuery(r)
+	if err != nil {
+		writeRevlabAPIErr(w, err)
 		return
 	}
 
@@ -65,12 +88,29 @@ func (s *Server) revlabCallGraphTopic(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
-	g, err := s.revlabLoadCallGraph(ctx, targetID)
+	svc := s.revlabSvc()
+	fullGraph, err := s.revlabLoadCallGraph(ctx, targetID)
 	if err != nil {
 		writeRevlabAPIErr(w, err)
 		return
 	}
-	syms, err := s.revlabSvc().store.ListSymbolMappings(ctx, targetID)
+
+	// Step 1: Filter by task_id / intent_id ONLY (without protection_category)
+	// so the 7-dimension protection_summary reflects the active task scope
+	// instead of collapsing to the single clicked category.
+	taskScopedGraph := fullGraph
+	var taskScope *callgraph.SubgraphMeta
+	if sfActive && (sf.TaskID > 0 || sf.IntentID > 0) {
+		sub, meta := fullGraph.FilterSubgraph(callgraph.SubgraphFilter{
+			TaskID:             sf.TaskID,
+			IntentID:           sf.IntentID,
+			IncludeContextHops: sf.IncludeContextHops,
+		})
+		taskScopedGraph = sub
+		taskScope = &meta
+	}
+
+	syms, err := svc.store.ListSymbolMappings(ctx, targetID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "list symbol mappings: "+err.Error())
 		return
@@ -91,8 +131,47 @@ func (s *Server) revlabCallGraphTopic(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	proj := callgraph.ProjectTopicGraph(g, lens, reviewed)
-	writeJSON(w, http.StatusOK, proj)
+	target, hasTarget, _ := svc.store.GetTargetByID(ctx, targetID)
+	opts := revlabTargetTopicOptions(target, hasTarget, reviewed)
+	// P2-02: An empty task/intent subgraph must NEVER inherit target-level
+	// packing/obfuscation flags or static indicators.
+	if (sf.TaskID > 0 || sf.IntentID > 0) && taskScopedGraph.NodeCount() == 0 {
+		opts.TargetIsPacked = false
+		opts.TargetIsObfuscated = false
+		opts.ObfuscationTags = nil
+		opts.StaticIndicators = nil
+	}
+
+	// Step 2 & 3: Compute scope-level 7-dim protection_summary on taskScopedGraph;
+	// if protection_category is active, narrow returned nodes/edges on
+	// taskScopedGraph while preserving the full scope-level facet counts.
+	var proj *callgraph.TopicProjection
+	if len(sf.ProtectionCategories) > 0 {
+		scopeProj := callgraph.ProjectTopicGraphWithOptions(taskScopedGraph, lens, opts)
+		protSub, protMeta := taskScopedGraph.FilterSubgraph(callgraph.SubgraphFilter{
+			ProtectionCategories: sf.ProtectionCategories,
+			IncludeContextHops:   sf.IncludeContextHops,
+		})
+		combinedMeta := callgraph.SubgraphMeta{
+			TaskID:               sf.TaskID,
+			IntentID:             sf.IntentID,
+			ProtectionCategories: protMeta.ProtectionCategories,
+			MatchedNodes:         protSub.NodeCount(),
+			MatchedEdges:         protSub.EdgeCount(),
+			TotalTargetNodes:     fullGraph.NodeCount(),
+			TotalTargetEdges:     fullGraph.EdgeCount(),
+			UnattributedLegacy:   false,
+		}
+		taskScope = &combinedMeta
+		proj = callgraph.ProjectTopicGraphWithOptions(protSub, lens, opts)
+		proj.ProtectionSummary = scopeProj.ProtectionSummary
+	} else {
+		proj = callgraph.ProjectTopicGraphWithOptions(taskScopedGraph, lens, opts)
+	}
+	writeJSON(w, http.StatusOK, revlabTopicProjectionResponse{
+		TopicProjection: proj,
+		TaskScope:       taskScope,
+	})
 }
 
 // ---------- Multi-Modal Locator Endpoints ----------
@@ -403,6 +482,50 @@ func (s *Server) revlabListStructs(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// revlabUpsertStructCore validates, persists, and records a timeline event for
+// one memory struct / protocol layout. Shared between HTTP POST /structs and
+// the native revlab_struct_upsert agent tool.
+func (s *Server) revlabUpsertStructCore(ctx context.Context, targetID string, rec revlabstore.StructRecord, taskID int64) (revlabstore.StructRecord, error) {
+	target, err := s.revlabFindTarget(ctx, targetID, taskID)
+	if err != nil {
+		return revlabstore.StructRecord{}, err
+	}
+	resolvedTaskID, _ := revlabResolveTaskContext(ctx, taskID, &target)
+	rec.TargetID = target.ID
+	rec.ID = strings.TrimSpace(revlabCleanText(rec.ID, 128))
+	if rec.ID == "" {
+		rec.ID = "struct-" + randomHex(6)
+	}
+	rec.Name = strings.TrimSpace(revlabCleanText(rec.Name, 256))
+	if rec.Name == "" {
+		return revlabstore.StructRecord{}, revlabErrf(http.StatusBadRequest, "struct name is required")
+	}
+	rec.BaseAddr = strings.TrimSpace(revlabCleanText(rec.BaseAddr, 64))
+	rec.ProtocolHint = strings.TrimSpace(revlabCleanText(rec.ProtocolHint, 128))
+	if rec.Fields == nil {
+		rec.Fields = []callgraph.StructField{}
+	}
+
+	saved, err := s.revlabSvc().store.UpsertStruct(ctx, rec)
+	if err != nil {
+		return revlabstore.StructRecord{}, revlabErrf(http.StatusBadRequest, "%s", err.Error())
+	}
+
+	s.revlabEmitEvent(ctx, revlabstore.TimelineEvent{
+		TargetID: target.ID,
+		Kind:     "struct_updated",
+		Title:    fmt.Sprintf("Struct %s saved (%d fields)", saved.Name, len(saved.Fields)),
+		Summary:  firstNonEmpty(saved.ProtocolHint, saved.BaseAddr),
+		Payload: map[string]any{
+			"struct_id":   saved.ID,
+			"struct_name": saved.Name,
+			"field_count": len(saved.Fields),
+			"task_id":     resolvedTaskID,
+		},
+	})
+	return saved, nil
+}
+
 // POST /api/revlab/targets/{id}/structs
 func (s *Server) revlabUpsertStruct(w http.ResponseWriter, r *http.Request) {
 	t, ok := s.revlabLoadTargetOr404(w, r)
@@ -414,40 +537,11 @@ func (s *Server) revlabUpsertStruct(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid struct JSON: "+err.Error())
 		return
 	}
-	rec.TargetID = t.ID
-	rec.ID = strings.TrimSpace(revlabCleanText(rec.ID, 128))
-	if rec.ID == "" {
-		rec.ID = "struct-" + randomHex(6)
-	}
-	rec.Name = strings.TrimSpace(revlabCleanText(rec.Name, 256))
-	if rec.Name == "" {
-		writeErr(w, http.StatusBadRequest, "struct name is required")
-		return
-	}
-	rec.BaseAddr = strings.TrimSpace(revlabCleanText(rec.BaseAddr, 64))
-	rec.ProtocolHint = strings.TrimSpace(revlabCleanText(rec.ProtocolHint, 128))
-	if rec.Fields == nil {
-		rec.Fields = []callgraph.StructField{}
-	}
-
-	saved, err := s.revlabSvc().store.UpsertStruct(r.Context(), rec)
+	saved, err := s.revlabUpsertStructCore(r.Context(), t.ID, rec, revlabTaskHint(r))
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
+		writeRevlabAPIErr(w, err)
 		return
 	}
-
-	s.revlabEmitEvent(r.Context(), revlabstore.TimelineEvent{
-		TargetID: t.ID,
-		Kind:     "struct_updated",
-		Title:    fmt.Sprintf("Struct %s saved (%d fields)", saved.Name, len(saved.Fields)),
-		Summary:  firstNonEmpty(saved.ProtocolHint, saved.BaseAddr),
-		Payload: map[string]any{
-			"struct_id":   saved.ID,
-			"struct_name": saved.Name,
-			"field_count": len(saved.Fields),
-		},
-	})
-
 	writeJSON(w, http.StatusOK, saved)
 }
 
@@ -895,10 +989,14 @@ func revlabScoreTextMatch(qLower string, fields ...string) float64 {
 	return best
 }
 
-// GET /api/revlab/targets/{id}/search?q=...&scope=all|symbols|nodes|structs|research|evidence
+// GET /api/revlab/targets/{id}/search?q=...&scope=all|symbols|nodes|structs|research|evidence&project_id=...
 func (s *Server) revlabTargetSearch(w http.ResponseWriter, r *http.Request) {
 	t, ok := s.revlabLoadTargetOr404(w, r)
 	if !ok {
+		return
+	}
+	projectID := revlabResearchProjectID(r)
+	if !s.revlabRequireProjectTargetBinding(w, r, projectID, t.ID) {
 		return
 	}
 	qRaw := strings.TrimSpace(r.URL.Query().Get("q"))
@@ -917,15 +1015,20 @@ func (s *Server) revlabTargetSearch(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	svc := s.revlabSvc()
 	results := make([]revlabSearchResult, 0)
+	partialErrors := make(map[string]string)
 
 	var g *callgraph.Graph
 	if scope == "all" || scope == "nodes" || scope == "evidence" {
 		loaded, err := svc.store.LoadCallGraph(ctx, t.ID)
 		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "load call graph: "+err.Error())
-			return
+			if scope != "all" {
+				writeErr(w, http.StatusInternalServerError, "load call graph: "+err.Error())
+				return
+			}
+			partialErrors["callgraph"] = err.Error()
+		} else {
+			g = loaded
 		}
-		g = loaded
 	}
 
 	if (scope == "all" || scope == "nodes") && g != nil {
@@ -962,121 +1065,137 @@ func (s *Server) revlabTargetSearch(w http.ResponseWriter, r *http.Request) {
 	if scope == "all" || scope == "symbols" {
 		syms, err := svc.store.ListSymbolMappings(ctx, t.ID)
 		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "list symbols: "+err.Error())
-			return
-		}
-		for _, sym := range syms {
-			score := revlabScoreTextMatch(qLower, sym.SemanticName, sym.OriginalName, sym.SymbolID, sym.Comment)
-			if score <= 0 {
-				continue
+			if scope != "all" {
+				writeErr(w, http.StatusInternalServerError, "list symbols: "+err.Error())
+				return
 			}
-			if sym.Reviewed {
-				score += 8.0
+			partialErrors["symbols"] = err.Error()
+		} else {
+			for _, sym := range syms {
+				score := revlabScoreTextMatch(qLower, sym.SemanticName, sym.OriginalName, sym.SymbolID, sym.Comment)
+				if score <= 0 {
+					continue
+				}
+				if sym.Reviewed {
+					score += 8.0
+				}
+				results = append(results, revlabSearchResult{
+					Kind:     "symbol",
+					ID:       sym.SymbolID,
+					Title:    firstNonEmpty(sym.SemanticName, sym.OriginalName, sym.SymbolID),
+					Subtitle: sym.Comment,
+					Location: sym.OriginalName,
+					Score:    score,
+					Meta: map[string]any{
+						"original_name": sym.OriginalName,
+						"reviewed":      sym.Reviewed,
+						"source":        sym.Source,
+					},
+				})
 			}
-			results = append(results, revlabSearchResult{
-				Kind:     "symbol",
-				ID:       sym.SymbolID,
-				Title:    firstNonEmpty(sym.SemanticName, sym.OriginalName, sym.SymbolID),
-				Subtitle: sym.Comment,
-				Location: sym.OriginalName,
-				Score:    score,
-				Meta: map[string]any{
-					"original_name": sym.OriginalName,
-					"reviewed":      sym.Reviewed,
-					"source":        sym.Source,
-				},
-			})
 		}
 	}
 
 	if scope == "all" || scope == "structs" {
 		structs, err := svc.store.ListStructs(ctx, t.ID)
 		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "list structs: "+err.Error())
-			return
-		}
-		for _, st := range structs {
-			score := revlabScoreTextMatch(qLower, st.Name, st.ProtocolHint, st.BaseAddr, st.ID)
-			if score > 0 {
-				results = append(results, revlabSearchResult{
-					Kind:     "struct",
-					ID:       st.ID,
-					Title:    st.Name,
-					Subtitle: fmt.Sprintf("%d fields %s", len(st.Fields), st.ProtocolHint),
-					Location: st.BaseAddr,
-					Score:    score,
-					Meta: map[string]any{
-						"protocol_hint": st.ProtocolHint,
-						"field_count":   len(st.Fields),
-					},
-				})
+			if scope != "all" {
+				writeErr(w, http.StatusInternalServerError, "list structs: "+err.Error())
+				return
 			}
-			for _, f := range st.Fields {
-				fScore := revlabScoreTextMatch(qLower, f.Name, f.Type, f.Comment)
-				if fScore <= 0 {
-					continue
+			partialErrors["structs"] = err.Error()
+		} else {
+			for _, st := range structs {
+				score := revlabScoreTextMatch(qLower, st.Name, st.ProtocolHint, st.BaseAddr, st.ID)
+				if score > 0 {
+					results = append(results, revlabSearchResult{
+						Kind:     "struct",
+						ID:       st.ID,
+						Title:    st.Name,
+						Subtitle: fmt.Sprintf("%d fields %s", len(st.Fields), st.ProtocolHint),
+						Location: st.BaseAddr,
+						Score:    score,
+						Meta: map[string]any{
+							"protocol_hint": st.ProtocolHint,
+							"field_count":   len(st.Fields),
+						},
+					})
 				}
-				results = append(results, revlabSearchResult{
-					Kind:     "struct_field",
-					ID:       fmt.Sprintf("%s+0x%x", st.ID, f.Offset),
-					Title:    fmt.Sprintf("%s.%s (%s)", st.Name, f.Name, f.Type),
-					Subtitle: f.Comment,
-					Location: fmt.Sprintf("+0x%x", f.Offset),
-					Score:    fScore,
-					Meta: map[string]any{
-						"struct_id": st.ID,
-						"offset":    f.Offset,
-						"type":      f.Type,
-						"verified":  f.Verified,
-					},
-				})
+				for _, f := range st.Fields {
+					fScore := revlabScoreTextMatch(qLower, f.Name, f.Type, f.Comment)
+					if fScore <= 0 {
+						continue
+					}
+					results = append(results, revlabSearchResult{
+						Kind:     "struct_field",
+						ID:       fmt.Sprintf("%s+0x%x", st.ID, f.Offset),
+						Title:    fmt.Sprintf("%s.%s (%s)", st.Name, f.Name, f.Type),
+						Subtitle: f.Comment,
+						Location: fmt.Sprintf("+0x%x", f.Offset),
+						Score:    fScore,
+						Meta: map[string]any{
+							"struct_id": st.ID,
+							"offset":    f.Offset,
+							"type":      f.Type,
+							"verified":  f.Verified,
+						},
+					})
+				}
 			}
 		}
 	}
 
 	if scope == "all" || scope == "research" {
-		lines, err := svc.store.ListResearchLinesByScope(ctx, t.ID, "")
+		lines, err := svc.store.ListResearchLinesByScope(ctx, t.ID, projectID)
 		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "list research lines: "+err.Error())
-			return
-		}
-		for _, l := range lines {
-			score := revlabScoreTextMatch(qLower, l.Title, l.Summary, l.ID)
-			if score <= 0 {
-				continue
+			if scope != "all" {
+				writeErr(w, http.StatusInternalServerError, "list research lines: "+err.Error())
+				return
 			}
-			results = append(results, revlabSearchResult{
-				Kind:     "research_line",
-				ID:       l.ID,
-				Title:    l.Title,
-				Subtitle: l.Summary,
-				Location: l.Status,
-				Score:    score,
-				Meta:     map[string]any{"status": l.Status},
-			})
+			partialErrors["research_lines"] = err.Error()
+		} else {
+			for _, l := range lines {
+				score := revlabScoreTextMatch(qLower, l.Title, l.Summary, l.ID)
+				if score <= 0 {
+					continue
+				}
+				results = append(results, revlabSearchResult{
+					Kind:     "research_line",
+					ID:       l.ID,
+					Title:    l.Title,
+					Subtitle: l.Summary,
+					Location: l.Status,
+					Score:    score,
+					Meta:     map[string]any{"status": l.Status, "project_id": l.ProjectID},
+				})
+			}
 		}
-		entries, err := svc.store.ListResearchEntriesByScope(ctx, t.ID, "")
+		entries, err := svc.store.ListResearchEntriesByScope(ctx, t.ID, projectID)
 		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "list research entries: "+err.Error())
-			return
-		}
-		for _, e := range entries {
-			score := revlabScoreTextMatch(qLower, e.Title, e.Body, e.Source, e.Kind)
-			if score <= 0 {
-				continue
+			if scope != "all" {
+				writeErr(w, http.StatusInternalServerError, "list research entries: "+err.Error())
+				return
 			}
-			results = append(results, revlabSearchResult{
-				Kind:     "research_entry",
-				ID:       e.ID,
-				Title:    e.Title,
-				Subtitle: truncateText(e.Body, 160),
-				Location: e.Source,
-				Score:    score,
-				Meta: map[string]any{
-					"line_id": e.LineID,
-					"kind":    e.Kind,
-				},
-			})
+			partialErrors["research_entries"] = err.Error()
+		} else {
+			for _, e := range entries {
+				score := revlabScoreTextMatch(qLower, e.Title, e.Body, e.Source, e.Kind)
+				if score <= 0 {
+					continue
+				}
+				results = append(results, revlabSearchResult{
+					Kind:     "research_entry",
+					ID:       e.ID,
+					Title:    e.Title,
+					Subtitle: truncateText(e.Body, 160),
+					Location: e.Source,
+					Score:    score,
+					Meta: map[string]any{
+						"line_id": e.LineID,
+						"kind":    e.Kind,
+					},
+				})
+			}
 		}
 	}
 
@@ -1115,8 +1234,28 @@ func (s *Server) revlabTargetSearch(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		timeline, err := svc.store.SearchTimelineEvents(ctx, t.ID, qRaw, revlabMaxSearchResults)
-		if err == nil {
+		if err != nil {
+			partialErrors["timeline"] = err.Error()
+		} else {
+			// Build line_id -> project_id index so timeline events bound to a
+			// research line from a different business project never leak across scopes.
+			var lineProjectByID map[string]string
+			if allLines, lErr := svc.store.ListResearchLines(ctx, t.ID); lErr == nil && len(allLines) > 0 {
+				lineProjectByID = make(map[string]string, len(allLines))
+				for _, l := range allLines {
+					lineProjectByID[l.ID] = strings.TrimSpace(l.ProjectID)
+				}
+			}
 			for _, ev := range timeline {
+				evLineID := firstNonEmpty(strings.TrimSpace(ev.LineID), strings.TrimSpace(revlabMetaString(ev.Payload, "line_id")))
+				if evLineID != "" && lineProjectByID != nil {
+					if ownerProj, known := lineProjectByID[evLineID]; known && ownerProj != projectID {
+						continue
+					}
+				}
+				if evProj := strings.TrimSpace(revlabMetaString(ev.Payload, "project_id")); evProj != "" && evProj != projectID {
+					continue
+				}
 				score := revlabScoreTextMatch(qLower, ev.Title, ev.Summary, ev.Kind, ev.NodeID)
 				if score <= 0 && len(ev.Payload) > 0 {
 					if rawPayload, mErr := json.Marshal(ev.Payload); mErr == nil {
@@ -1153,13 +1292,20 @@ func (s *Server) revlabTargetSearch(w http.ResponseWriter, r *http.Request) {
 		results = results[:revlabMaxSearchResults]
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"target_id": t.ID,
 		"query":     qRaw,
 		"scope":     scope,
 		"total":     total,
 		"results":   results,
-	})
+	}
+	if projectID != "" {
+		resp["project_id"] = projectID
+	}
+	if len(partialErrors) > 0 {
+		resp["partial_errors"] = partialErrors
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func truncateText(s string, maxLen int) string {
@@ -1180,8 +1326,10 @@ type revlabCapabilityRow struct {
 	Platform     string   `json:"platform"`
 	Format       string   `json:"format"`
 	Arch         string   `json:"arch"`
+	Arches       []string `json:"arches,omitempty"`
 	Capability   string   `json:"capability"`
 	Status       string   `json:"status"`
+	Tool         string   `json:"tool,omitempty"`
 	Tools        []string `json:"tools"`
 	MissingTools []string `json:"missing_tools"`
 	Notes        string   `json:"notes,omitempty"`
@@ -1240,6 +1388,10 @@ func synthesizeCapabilitiesFromHost(h revlabstore.HostRecord) revlabHostCapabili
 			r.Status = "available"
 			r.MissingTools = []string{}
 		}
+		sort.Strings(r.Tools)
+		sort.Strings(r.MissingTools)
+		r.Tool = strings.Join(r.Tools, ", ")
+		r.Arches = []string{arch}
 		return r
 	}
 	makeReqRow := func(platform, format, arch, capability string, reqs ...string) revlabCapabilityRow {
@@ -1247,6 +1399,7 @@ func synthesizeCapabilitiesFromHost(h revlabstore.HostRecord) revlabHostCapabili
 			Platform:     platform,
 			Format:       format,
 			Arch:         arch,
+			Arches:       []string{arch},
 			Capability:   capability,
 			Status:       "available",
 			Tools:        []string{},
@@ -1261,15 +1414,18 @@ func synthesizeCapabilitiesFromHost(h revlabstore.HostRecord) revlabHostCapabili
 				r.Status = "unavailable"
 			}
 		}
+		sort.Strings(r.Tools)
+		sort.Strings(r.MissingTools)
+		r.Tool = strings.Join(r.Tools, ", ")
 		return r
 	}
 
 	rows := []revlabCapabilityRow{
-		makeAltRow("android", "apk", "any", "static_analysis", "jadx", "apktool", "androguard"),
-		makeAltRow("android", "so", "arm64", "static_analysis", "ida", "ghidra", "radare2"),
-		makeAltRow("linux", "elf", "x86_64", "static_analysis", "ida", "ghidra", "radare2"),
-		makeAltRow("windows", "pe", "x86_64", "static_analysis", "ida", "ghidra", "radare2"),
-		makeAltRow("macos", "mach-o", "arm64", "static_analysis", "ida", "ghidra", "radare2"),
+		makeAltRow("android", "apk", "any", "static_analysis", "jadx", "apktool", "androguard", "neverd"),
+		makeAltRow("android", "so", "arm64", "static_analysis", "ida", "ghidra", "neverd", "radare2"),
+		makeAltRow("linux", "elf", "x86_64", "static_analysis", "ida", "ghidra", "neverd", "radare2"),
+		makeAltRow("windows", "pe", "x86_64", "static_analysis", "ida", "ghidra", "neverd", "radare2"),
+		makeAltRow("macos", "mach-o", "arm64", "static_analysis", "ida", "ghidra", "neverd", "radare2"),
 		makeAltRow("unity", "il2cpp", "any", "static_analysis", "il2cppdumper", "cpp2il"),
 	}
 	devRow := makeReqRow("android", "device", "any", "device_inventory", "adb")
@@ -1305,6 +1461,7 @@ func (s *Server) revlabCapabilities(w http.ResponseWriter, r *http.Request) {
 	}
 
 	hostResults := make([]revlabHostCapabilities, len(hosts))
+	sem := make(chan struct{}, revlabEmulatorFanout)
 	var wg sync.WaitGroup
 	for i, h := range hosts {
 		hostResults[i] = synthesizeCapabilitiesFromHost(h)
@@ -1314,6 +1471,8 @@ func (s *Server) revlabCapabilities(w http.ResponseWriter, r *http.Request) {
 		wg.Add(1)
 		go func(idx int, rec revlabstore.HostRecord) {
 			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
 			ep, vErr := svc.validateHostdEndpoint(rec.Endpoint)
 			if vErr != nil {
 				return
@@ -1334,8 +1493,10 @@ func (s *Server) revlabCapabilities(w http.ResponseWriter, r *http.Request) {
 			if err := json.Unmarshal(body, &live); err != nil || len(live.Rows) == 0 {
 				return
 			}
+			// Always trust the authoritative stored host record ID rather than
+			// an untrusted self-reported live.HostID from the remote endpoint.
 			hostResults[idx] = revlabHostCapabilities{
-				HostID:   firstNonEmpty(live.HostID, rec.ID),
+				HostID:   rec.ID,
 				HostName: rec.Name,
 				HostOS:   revlab.HostOS(firstNonEmpty(string(live.HostOS), string(rec.OS))),
 				HostArch: revlab.HostArch(firstNonEmpty(string(live.HostArch), string(rec.Arch))),
@@ -1348,7 +1509,9 @@ func (s *Server) revlabCapabilities(w http.ResponseWriter, r *http.Request) {
 	}
 	wg.Wait()
 
-	// Aggregate across hosts into a unified matrix keyed by platform|format|arch|capability.
+	// Aggregate across hosts into a unified matrix keyed by platform|format|arch|capability,
+	// then collapse rows that share identical (platform, format, capability, status, tools, missing_tools, host_ids)
+	// across multiple arches into arches + arch + tool.
 	type aggKey struct {
 		platform, format, arch, capability string
 	}
@@ -1358,47 +1521,64 @@ func (s *Server) revlabCapabilities(w http.ResponseWriter, r *http.Request) {
 
 	for _, hc := range hostResults {
 		for _, row := range hc.Rows {
-			k := aggKey{row.Platform, row.Format, row.Arch, row.Capability}
-			cur, ok := aggMap[k]
-			if !ok {
-				cp := row
-				cp.Tools = append([]string(nil), row.Tools...)
-				cp.MissingTools = append([]string(nil), row.MissingTools...)
-				cp.HostIDs = []string{}
-				aggMap[k] = &cp
-				toolSeen[k] = make(map[string]bool)
-				for _, t := range cp.Tools {
-					toolSeen[k][t] = true
-				}
-				hostSeen[k] = make(map[string]bool)
-				cur = &cp
-			}
-			if capabilityStatusRank(row.Status) > capabilityStatusRank(cur.Status) {
-				cur.Status = row.Status
-				cur.MissingTools = append([]string(nil), row.MissingTools...)
-				cur.Notes = row.Notes
-			}
-			for _, t := range row.Tools {
-				if !toolSeen[k][t] {
-					toolSeen[k][t] = true
-					cur.Tools = append(cur.Tools, t)
+			arches := row.Arches
+			if len(arches) == 0 && row.Arch != "" {
+				for _, part := range strings.Split(row.Arch, "/") {
+					if part = strings.TrimSpace(part); part != "" {
+						arches = append(arches, part)
+					}
 				}
 			}
-			if capabilityStatusRank(row.Status) >= 2 && !hostSeen[k][hc.HostID] {
-				hostSeen[k][hc.HostID] = true
-				cur.HostIDs = append(cur.HostIDs, hc.HostID)
+			if len(arches) == 0 {
+				arches = []string{"any"}
+			}
+			for _, arch := range arches {
+				k := aggKey{row.Platform, row.Format, arch, row.Capability}
+				cur, ok := aggMap[k]
+				if !ok {
+					cp := row
+					cp.Arch = arch
+					cp.Arches = []string{arch}
+					cp.Tools = append([]string(nil), row.Tools...)
+					cp.MissingTools = append([]string(nil), row.MissingTools...)
+					cp.HostIDs = []string{}
+					aggMap[k] = &cp
+					toolSeen[k] = make(map[string]bool)
+					for _, t := range cp.Tools {
+						toolSeen[k][t] = true
+					}
+					hostSeen[k] = make(map[string]bool)
+					cur = &cp
+				}
+				if capabilityStatusRank(row.Status) > capabilityStatusRank(cur.Status) {
+					cur.Status = row.Status
+					cur.MissingTools = append([]string(nil), row.MissingTools...)
+					cur.Notes = row.Notes
+				}
+				for _, t := range row.Tools {
+					if !toolSeen[k][t] {
+						toolSeen[k][t] = true
+						cur.Tools = append(cur.Tools, t)
+					}
+				}
+				if capabilityStatusRank(row.Status) >= 2 && !hostSeen[k][hc.HostID] {
+					hostSeen[k][hc.HostID] = true
+					cur.HostIDs = append(cur.HostIDs, hc.HostID)
+				}
 			}
 		}
 	}
 
-	matrix := make([]revlabCapabilityRow, 0, len(aggMap))
+	rawMatrix := make([]revlabCapabilityRow, 0, len(aggMap))
 	for _, row := range aggMap {
 		sort.Strings(row.Tools)
+		sort.Strings(row.MissingTools)
 		sort.Strings(row.HostIDs)
-		matrix = append(matrix, *row)
+		row.Tool = strings.Join(row.Tools, ", ")
+		rawMatrix = append(rawMatrix, *row)
 	}
-	sort.Slice(matrix, func(i, j int) bool {
-		a, b := matrix[i], matrix[j]
+	sort.Slice(rawMatrix, func(i, j int) bool {
+		a, b := rawMatrix[i], rawMatrix[j]
 		if a.Platform != b.Platform {
 			return a.Platform < b.Platform
 		}
@@ -1410,6 +1590,42 @@ func (s *Server) revlabCapabilities(w http.ResponseWriter, r *http.Request) {
 		}
 		return a.Arch < b.Arch
 	})
+
+	type collapseKey struct {
+		platform, format, capability, status, tools, missing, hosts string
+	}
+	collapseIdx := make(map[collapseKey]int, len(rawMatrix))
+	matrix := make([]revlabCapabilityRow, 0, len(rawMatrix))
+	for _, row := range rawMatrix {
+		ck := collapseKey{
+			platform:   row.Platform,
+			format:     row.Format,
+			capability: row.Capability,
+			status:     row.Status,
+			tools:      strings.Join(row.Tools, ","),
+			missing:    strings.Join(row.MissingTools, ","),
+			hosts:      strings.Join(row.HostIDs, ","),
+		}
+		if idx, exists := collapseIdx[ck]; exists {
+			existing := &matrix[idx]
+			for _, a := range row.Arches {
+				dup := false
+				for _, ea := range existing.Arches {
+					if ea == a {
+						dup = true
+						break
+					}
+				}
+				if !dup {
+					existing.Arches = append(existing.Arches, a)
+				}
+			}
+			existing.Arch = strings.Join(existing.Arches, "/")
+			continue
+		}
+		collapseIdx[ck] = len(matrix)
+		matrix = append(matrix, row)
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"hosts":  hostResults,
@@ -1618,12 +1834,24 @@ func (s *Server) revlabBuildAIContext(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		NodeID     string `json:"node_id"`
 		LineID     string `json:"line_id"`
+		ProjectID  string `json:"project_id"`
 		Lens       string `json:"lens"`
 		Action     string `json:"action"`
 		UserPrompt string `json:"user_prompt"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, revlabMaxAIContextBody)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid ai-context JSON: "+err.Error())
+		return
+	}
+	projectID := strings.TrimSpace(req.ProjectID)
+	if scope := revlabResearchProjectID(r); scope != "" {
+		if projectID != "" && projectID != scope {
+			writeErr(w, http.StatusBadRequest, "conflicting project_id")
+			return
+		}
+		projectID = scope
+	}
+	if !s.revlabRequireProjectTargetBinding(w, r, projectID, t.ID) {
 		return
 	}
 	nodeID := strings.TrimSpace(req.NodeID)
@@ -1704,7 +1932,11 @@ func (s *Server) revlabBuildAIContext(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Collect structs referencing anchorNode or relevant to its pseudocode.
-	allStructs, _ := svc.store.ListStructs(ctx, t.ID)
+	allStructs, err := svc.store.ListStructs(ctx, t.ID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "list structs: "+err.Error())
+		return
+	}
 	matchingStructs := make([]revlabstore.StructRecord, 0)
 	pseudo := revlabMetaString(anchorNode.Meta, "pseudocode")
 	for _, st := range allStructs {
@@ -1731,8 +1963,12 @@ func (s *Server) revlabBuildAIContext(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Collect research entries scoped to active line_id when provided.
-	allEntries, _ := svc.store.ListResearchEntriesByScope(ctx, t.ID, "")
+	// Collect research entries strictly scoped to projectID (and active line_id when provided).
+	allEntries, err := svc.store.ListResearchEntriesByScope(ctx, t.ID, projectID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "list research entries: "+err.Error())
+		return
+	}
 	researchEntries := make([]revlabstore.ResearchEntryRecord, 0)
 	for _, e := range allEntries {
 		if lineID != "" && e.LineID != lineID {
@@ -1747,14 +1983,20 @@ func (s *Server) revlabBuildAIContext(w http.ResponseWriter, r *http.Request) {
 		includedItems = append(includedItems, map[string]any{"kind": "research_entry", "id": e.ID, "line_id": e.LineID})
 	}
 
-	// Recent timeline events (last 20).
-	allTimeline, _ := svc.store.ListTimelineEvents(ctx, t.ID, 0, "", 200)
-	recentTimeline := allTimeline
-	if len(recentTimeline) > 20 {
-		recentTimeline = recentTimeline[len(recentTimeline)-20:]
+	// Recent timeline events (latest 20, ordered ascending by seq).
+	recentTimeline, err := svc.store.ListLatestTimelineEvents(ctx, t.ID, "", 20)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "list latest timeline events: "+err.Error())
+		return
 	}
 	if recentTimeline == nil {
 		recentTimeline = []revlabstore.TimelineEvent{}
+	}
+	if len(recentTimeline) > 0 {
+		includedItems = append(includedItems, map[string]any{
+			"kind":  "timeline",
+			"count": len(recentTimeline),
+		})
 	}
 
 	// Scan all untrusted sample strings for prompt-injection patterns BEFORE redaction.

@@ -332,9 +332,7 @@ func (s *Server) revlabProxyHostToolConfig(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if resp.StatusCode >= 300 {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(resp.StatusCode)
-		_, _ = w.Write(payload)
+		revlabRelay(w, hostID, resp.StatusCode, payload, nil)
 		return
 	}
 	// After updating tool config on hostd, re-probe it so revlab_hosts reflects the new tools immediately.
@@ -344,7 +342,5 @@ func (s *Server) revlabProxyHostToolConfig(w http.ResponseWriter, r *http.Reques
 			_ = probeErr
 		}
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(resp.StatusCode)
-	_, _ = w.Write(payload)
+	revlabRelay(w, hostID, resp.StatusCode, payload, nil)
 }

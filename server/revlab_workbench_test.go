@@ -467,15 +467,34 @@ func TestRevlabWorkbenchVerificationAuthGateAndVerdicts(t *testing.T) {
 		t.Fatalf("expected inconclusive when stack_matched=false (R11), got %s", raw)
 	}
 
-	// Re-approve for a second controlled run with stack_matched=true & server accepted mutated cast -> client-trust-flaw!
+	// Completed plans cannot be re-approved or re-executed (409 Conflict).
 	stRe, rawRe := rs.do(t, http.MethodPost, "/api/revlab/targets/"+tid+"/verifications/"+plan.ID+"/approve", map[string]any{
 		"approved_by":   "qa-lead",
 		"approval_note": "Approved second trial run",
 	})
-	if stRe != http.StatusOK {
-		t.Fatalf("re-approve plan = %d (%s)", stRe, rawRe)
+	if stRe != http.StatusConflict {
+		t.Fatalf("re-approve completed plan = %d (%s), want 409", stRe, rawRe)
 	}
-	st, raw = rs.do(t, http.MethodPost, "/api/revlab/targets/"+tid+"/verifications/"+plan.ID+"/run", map[string]any{
+	// Create and approve a fresh plan for the second controlled run with stack_matched=true -> client-trust-flaw!
+	st, raw = rs.do(t, http.MethodPost, "/api/revlab/targets/"+tid+"/verifications", map[string]any{
+		"node_id":   "native:libgame.so!check_cooldown",
+		"title":     "Skill cooldown server-authority check #2",
+		"test_kind": "controlled_field_test",
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("create second plan = %d (%s)", st, raw)
+	}
+	var plan2 revlabstore.VerificationPlan
+	if err := json.Unmarshal(raw, &plan2); err != nil {
+		t.Fatalf("decode plan2: %v", err)
+	}
+	st, raw = rs.do(t, http.MethodPost, "/api/revlab/targets/"+tid+"/verifications/"+plan2.ID+"/approve", map[string]any{
+		"approval_note": "Approved second trial run",
+	})
+	if st != http.StatusOK {
+		t.Fatalf("approve plan2 = %d (%s)", st, raw)
+	}
+	st, raw = rs.do(t, http.MethodPost, "/api/revlab/targets/"+tid+"/verifications/"+plan2.ID+"/run", map[string]any{
 		"restore_verified": restored,
 		"trials": []map[string]any{
 			{

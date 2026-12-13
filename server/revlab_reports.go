@@ -192,7 +192,11 @@ func (s *Server) revlabRunRegression(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "load flows: "+err.Error())
 		return
 	}
-	entries, err := svc.store.ListResearchEntriesByScope(ctx, t.ID, "")
+	projectID := revlabResearchProjectID(r)
+	if !s.revlabRequireProjectTargetBinding(w, r, projectID, t.ID) {
+		return
+	}
+	entries, err := svc.store.ListResearchEntriesByScope(ctx, t.ID, projectID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "list research entries: "+err.Error())
 		return
@@ -385,7 +389,7 @@ func decodeFlowsFromEntities(ents []revlabstore.EntityRecord) ([]callgraph.Featu
 	return flows, nil
 }
 
-func loadRevlabReportData(ctx context.Context, src revlabReportSource, targetID string) revlabReportData {
+func loadRevlabReportData(ctx context.Context, src revlabReportSource, targetID, projectID string) revlabReportData {
 	// Primary path: single point-in-time snapshot (single RLock in memory,
 	// single REPEATABLE READ READ ONLY tx in PostgreSQL).
 	if snap, err := src.GetReportWorkbenchSnapshot(ctx, targetID); err == nil {
@@ -402,6 +406,20 @@ func loadRevlabReportData(ctx context.Context, src revlabReportSource, targetID 
 		if flowDecodeErr != nil {
 			failedSources = append(failedSources, fmt.Sprintf("flow_entities_decode: %v", flowDecodeErr))
 		}
+		scopedLines := make([]revlabstore.ResearchLineRecord, 0, len(snap.ResearchLines))
+		allowedLines := make(map[string]bool, len(snap.ResearchLines))
+		for _, l := range snap.ResearchLines {
+			if l.ProjectID == projectID {
+				scopedLines = append(scopedLines, l)
+				allowedLines[l.ID] = true
+			}
+		}
+		scopedEntries := make([]revlabstore.ResearchEntryRecord, 0, len(snap.ResearchEntries))
+		for _, e := range snap.ResearchEntries {
+			if allowedLines[e.LineID] {
+				scopedEntries = append(scopedEntries, e)
+			}
+		}
 		return revlabReportData{
 			Target:             snap.Target,
 			Graph:              g,
@@ -409,8 +427,8 @@ func loadRevlabReportData(ctx context.Context, src revlabReportSource, targetID 
 			Symbols:            snap.SymbolMappings,
 			Structs:            snap.Structs,
 			Plans:              snap.VerificationPlans,
-			Lines:              snap.ResearchLines,
-			Entries:            snap.ResearchEntries,
+			Lines:              scopedLines,
+			Entries:            scopedEntries,
 			TotalEvents:        snap.TotalEvents,
 			TimelineByKind:     byKind,
 			LatestTimelineSeq:  snap.LatestTimelineSeq,
@@ -452,9 +470,9 @@ func loadRevlabReportData(ctx context.Context, src revlabReportSource, targetID 
 		recordSourceErr("structs", structErr)
 		plans, planErr := src.ListVerificationPlans(ctx, targetID)
 		recordSourceErr("verifications", planErr)
-		lines, lineErr := src.ListResearchLinesByScope(ctx, targetID, "")
+		lines, lineErr := src.ListResearchLinesByScope(ctx, targetID, projectID)
 		recordSourceErr("research_lines", lineErr)
-		entries, entryErr := src.ListResearchEntriesByScope(ctx, targetID, "")
+		entries, entryErr := src.ListResearchEntriesByScope(ctx, targetID, projectID)
 		recordSourceErr("research_entries", entryErr)
 		totalEvents, timelineByKind, latestTimelineSeq, tlErr := src.TimelineStats(ctx, targetID)
 		recordSourceErr("timeline_stats", tlErr)
@@ -975,9 +993,14 @@ func (s *Server) revlabExportReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	projectID := revlabResearchProjectID(r)
+	if !s.revlabRequireProjectTargetBinding(w, r, projectID, t.ID) {
+		return
+	}
+
 	ctx := r.Context()
 	allowPartial := r.URL.Query().Get("allow_partial") == "1" || strings.EqualFold(r.URL.Query().Get("allow_partial"), "true")
-	data := loadRevlabReportData(ctx, s.revlabReportStore(), t.ID)
+	data := loadRevlabReportData(ctx, s.revlabReportStore(), t.ID, projectID)
 	// P1-02: Use authoritative target metadata captured inside the exact same
 	// atomic snapshot so SHA256, IsPacked, and Label cannot skew across reads.
 	if data.Target != nil {

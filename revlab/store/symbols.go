@@ -35,11 +35,12 @@ func (s *Store) syncSymbolsLocked(targetID string, changes map[string]SymbolMapp
 	if g == nil || len(changes) == 0 {
 		return
 	}
-	nodes := g.Nodes()
+	snap := g.Snapshot()
+	nodes := snap.Nodes
 	changed := false
 	for i := range nodes {
 		n := &nodes[i]
-		m, ok := changes[n.ID]
+		m, ok := changes[callgraph.NormalizeNodeID(n.ID)]
 		if !ok {
 			continue
 		}
@@ -53,7 +54,7 @@ func (s *Store) syncSymbolsLocked(targetID string, changes map[string]SymbolMapp
 	if changed {
 		// MergeStatic fills missing keys only, so rebuild from the exact snapshot.
 		next := callgraph.New(targetID)
-		next.MergeStatic(nodes, g.Edges())
+		next.MergeStatic(nodes, snap.Edges)
 		s.mem.graphs[targetID] = next
 	}
 }
@@ -72,7 +73,8 @@ const syncSymbolNodesSQL = `
 // UpsertSymbolMapping saves a semantic symbol mapping and syncs an existing node.
 func (s *Store) UpsertSymbolMapping(ctx context.Context, m SymbolMappingRecord) (SymbolMappingRecord, error) {
 	m.TargetID = strings.TrimSpace(m.TargetID)
-	m.SymbolID = strings.TrimSpace(m.SymbolID)
+	m.SymbolID = callgraph.NormalizeNodeID(m.SymbolID)
+	m.OriginalName = callgraph.NormalizeJNIDescriptor(strings.TrimSpace(m.OriginalName))
 	if m.TargetID == "" || m.SymbolID == "" || strings.ContainsRune(m.SymbolID, 0) || strings.ContainsRune(m.TargetID, 0) {
 		return SymbolMappingRecord{}, errors.New("symbol mapping requires valid target_id and symbol_id")
 	}
@@ -116,6 +118,7 @@ WITH written AS (
 	if err != nil {
 		return SymbolMappingRecord{}, fmt.Errorf("upsert symbol mapping %s/%s: %w", m.TargetID, m.SymbolID, err)
 	}
+	m.UpdatedAt = m.UpdatedAt.UTC()
 	return m, nil
 }
 
@@ -124,7 +127,7 @@ func (s *Store) ListSymbolMappings(ctx context.Context, targetID string) ([]Symb
 	if s.db == nil {
 		s.mu.RLock()
 		defer s.mu.RUnlock()
-		var out []SymbolMappingRecord
+		out := make([]SymbolMappingRecord, 0)
 		for _, m := range s.mem.symbolMappings {
 			if m.TargetID == targetID {
 				out = append(out, m)
@@ -144,12 +147,13 @@ ORDER BY symbol_id ASC
 		return nil, fmt.Errorf("list symbol mappings: %w", err)
 	}
 	defer rows.Close()
-	var out []SymbolMappingRecord
+	out := make([]SymbolMappingRecord, 0)
 	for rows.Next() {
 		var m SymbolMappingRecord
 		if err := rows.Scan(&m.TargetID, &m.SymbolID, &m.OriginalName, &m.SemanticName, &m.Comment, &m.Reviewed, &m.Source, &m.UpdatedAt); err != nil {
 			return nil, err
 		}
+		m.UpdatedAt = m.UpdatedAt.UTC()
 		out = append(out, m)
 	}
 	return out, rows.Err()
@@ -179,7 +183,9 @@ func (s *Store) InheritSymbolMappings(ctx context.Context, fromTargetID, toTarge
 			if m.TargetID != fromTargetID {
 				continue
 			}
-			prev := s.mem.symbolMappings[symbolMappingKey(toTargetID, m.SymbolID)]
+			normSymID := callgraph.NormalizeNodeID(m.SymbolID)
+			m.SymbolID = normSymID
+			prev := s.mem.symbolMappings[symbolMappingKey(toTargetID, normSymID)]
 			if prev.Reviewed {
 				skippedReviewed++
 				continue
@@ -187,12 +193,12 @@ func (s *Store) InheritSymbolMappings(ctx context.Context, fromTargetID, toTarge
 			if prev.OriginalName != "" {
 				m.OriginalName = prev.OriginalName
 			} else if g := s.mem.graphs[toTargetID]; g != nil {
-				if n, ok := g.Node(m.SymbolID); ok && n.Name != "" {
+				if n, ok := g.Node(normSymID); ok && n.Name != "" {
 					m.OriginalName = n.Name
 				}
 			}
 			m.TargetID, m.Source, m.Reviewed, m.UpdatedAt = toTargetID, "inherited", false, now
-			changes[m.SymbolID] = m
+			changes[normSymID] = m
 		}
 		for id, m := range changes {
 			s.mem.symbolMappings[symbolMappingKey(toTargetID, id)] = m

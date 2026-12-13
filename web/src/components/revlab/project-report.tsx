@@ -22,7 +22,7 @@ import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { t } from "@/i18n";
+import { intlLocale, t } from "@/i18n";
 import { cn, copyText } from "@/lib/utils";
 
 import {
@@ -52,13 +52,23 @@ import type {
   RevlabTarget,
 } from "./types";
 
+export type ProjectReportDiffOverlay = {
+  added: string[];
+  removed: string[];
+  changed: string[];
+  migrated?: Array<{ old_node_id?: string; new_node_id?: string; old_id?: string; new_id?: string; reason?: string }>;
+  label: string;
+};
+
 export interface ProjectReportProps {
   project: RevlabTarget;
+  businessProjectId?: string;
   projectTargets?: RevlabTarget[];
   boundDevice?: RevlabDevice;
   research: RevlabResearchWorkspace | null;
   tasks: RevlabProjectTask[];
-  onViewDiffOnGraph?: (diff: { added: string[]; removed: string[]; changed: string[]; label: string }) => void;
+  onViewDiffOnGraph?: (diff: ProjectReportDiffOverlay) => void;
+  onHighlightDiffOnGraph?: (diff: ProjectReportDiffOverlay) => void;
   refreshVersion?: number;
 }
 
@@ -134,14 +144,101 @@ function localizeRegressionReason(reason: string): string {
 }
 
 type ExportAudienceOption = "consolidated" | "rd" | "security" | "executive" | "ci";
+type ServerAudienceOption = Exclude<ExportAudienceOption, "consolidated">;
 
-const KIND_LABELS: Record<RevlabResearchEntry["kind"], string> = {
-  checkpoint: "检查点",
-  fact: "事实",
-  conflict: "矛盾",
-  hypothesis: "假设",
-  todo: "待办",
-};
+function audienceFormatMeta(audience: ExportAudienceOption): {
+  ext: string;
+  mime: string;
+  isJson: boolean;
+  exportLabel: string;
+} {
+  switch (audience) {
+    case "security":
+      return {
+        ext: "json",
+        mime: "application/json;charset=utf-8",
+        isJson: true,
+        exportLabel: t("Export .json"),
+      };
+    case "ci":
+      return {
+        ext: "sarif.json",
+        mime: "application/json;charset=utf-8",
+        isJson: true,
+        exportLabel: t("Export .sarif.json"),
+      };
+    default:
+      return {
+        ext: "md",
+        mime: "text/markdown;charset=utf-8",
+        isJson: false,
+        exportLabel: t("Export .md"),
+      };
+  }
+}
+
+function formatJsonPreview(raw: string): string {
+  try {
+    return JSON.stringify(JSON.parse(raw), null, 2);
+  } catch {
+    return raw;
+  }
+}
+
+function localizeTaskStatus(status?: string): string {
+  const raw = (status ?? "").trim();
+  switch (raw.toLowerCase()) {
+    case "running":
+    case "in_progress":
+    case "active":
+      return t("Running");
+    case "pending":
+    case "queued":
+    case "created":
+      return t("Pending");
+    case "paused":
+    case "waiting":
+      return t("Paused");
+    case "completed":
+    case "done":
+    case "succeeded":
+    case "success":
+      return t("Completed");
+    case "failed":
+    case "error":
+      return t("Failed");
+    case "cancelled":
+    case "canceled":
+    case "stopped":
+    case "aborted":
+      return t("Cancelled");
+    default:
+      return t("Unknown ({status})", { status: raw || "—" });
+  }
+}
+
+const exportAudienceReportScoped = exportAudienceReport as (
+  targetId: string,
+  audience: ServerAudienceOption,
+  projectId?: string,
+) => Promise<string>;
+
+function researchKindLabel(kind: RevlabResearchEntry["kind"]): string {
+  switch (kind) {
+    case "checkpoint":
+      return t("Checkpoint");
+    case "fact":
+      return t("Fact");
+    case "conflict":
+      return t("Conflict");
+    case "hypothesis":
+      return t("Hypothesis");
+    case "todo":
+      return t("To-do");
+    default:
+      return kind;
+  }
+}
 
 function buildComprehensiveMarkdown(opts: {
   project: RevlabTarget;
@@ -153,56 +250,58 @@ function buildComprehensiveMarkdown(opts: {
   const { project, boundDevice, research, tasks, graphReport } = opts;
   const lines: string[] = [];
 
-  lines.push(`# ARTEX RevLab 综合研究报告 · ${targetLabel(project)}`);
+  lines.push(`# ${t("ARTEX RevLab Comprehensive Research Report")} · ${targetLabel(project)}`);
   lines.push("");
-  lines.push(`> 生成时间：${new Date().toLocaleString("zh-CN")}`);
+  lines.push(`> ${t("Generated at: {time}", { time: new Date().toLocaleString(intlLocale) })}`);
   lines.push("");
-  lines.push("## 1. 项目与样本信息");
+  lines.push(`## 1. ${t("Project & Sample Information")}`);
   lines.push("");
-  lines.push(`- **项目 ID**：\`${project.id}\``);
-  lines.push(`- **样本名称**：${targetLabel(project)}`);
-  lines.push(`- **类型 / 平台**：\`${projectKindLabel(project.kind)}\` / \`${project.platform}\``);
-  if (present(project.package_name)) lines.push(`- **包名 / Bundle ID**：\`${project.package_name}\``);
-  if (project.sha256) lines.push(`- **SHA-256**：\`${project.sha256}\``);
+  lines.push(`- **${t("Project ID")}**: \`${project.id}\``);
+  lines.push(`- **${t("Sample name")}**: ${targetLabel(project)}`);
+  lines.push(`- **${t("Kind / Platform")}**: \`${projectKindLabel(project.kind)}\` / \`${project.platform}\``);
+  if (present(project.package_name)) lines.push(`- **${t("Package / Bundle ID")}**: \`${project.package_name}\``);
+  if (project.sha256) lines.push(`- **SHA-256**: \`${project.sha256}\``);
   const rel = sampleRelPath(project);
-  if (rel) lines.push(`- **工作区路径**：\`${rel}\``);
-  if (project.is_packed) lines.push(`- **加壳特征**：${project.packer || "检测到加壳"}`);
+  if (rel) lines.push(`- **${t("Workspace path")}**: \`${rel}\``);
+  if (project.is_packed) lines.push(`- **${t("Packer")}**: ${project.packer || t("Packed binary detected")}`);
   if (project.obfuscation_level && project.obfuscation_level !== "none") {
-    lines.push(`- **混淆级别**：${project.obfuscation_level}`);
+    lines.push(`- **${t("Obfuscation level")}**: ${project.obfuscation_level}`);
   }
   if (boundDevice) {
-    lines.push(`- **绑定设备**：${boundDevice.name} (\`${boundDevice.id}\`, ${boundDevice.online ? "在线" : "离线"})`);
+    lines.push(
+      `- **${t("Bound device")}**: ${boundDevice.name} (\`${boundDevice.id}\`, ${boundDevice.online ? t("Online") : t("Offline")})`,
+    );
   }
   lines.push("");
 
   const goal = (research?.research_goal ?? project.research_goal ?? "").trim();
-  lines.push("## 2. 研究目标");
+  lines.push(`## 2. ${t("Research Goal")}`);
   lines.push("");
-  lines.push(goal || "_尚未填写研究目标。_");
+  lines.push(goal || `_${t("No research goal specified yet.")}_`);
   lines.push("");
 
-  lines.push("## 3. 研究线与证据结论");
+  lines.push(`## 3. ${t("Research Lines & Evidence Conclusions")}`);
   lines.push("");
   const researchLines = research?.lines ?? [];
   if (researchLines.length === 0) {
-    lines.push("_暂无研究线记录。_");
+    lines.push(`_${t("No research lines recorded yet.")}_`);
     lines.push("");
   } else {
     for (const rl of researchLines) {
-      lines.push(`### ${rl.title}（${rl.entries.length} 条记录）`);
+      lines.push(`### ${rl.title} (${t("{count} entries", { count: rl.entries.length })})`);
       if (rl.summary) {
         lines.push("");
         lines.push(rl.summary);
       }
       lines.push("");
       if (rl.entries.length === 0) {
-        lines.push("_该研究线暂无记录。_");
+        lines.push(`_${t("No entries in this research line yet.")}_`);
         lines.push("");
         continue;
       }
       for (const entry of rl.entries) {
-        const badge = KIND_LABELS[entry.kind] ?? entry.kind;
-        lines.push(`- **[${badge}] ${entry.title || "未命名记录"}**`);
+        const badge = researchKindLabel(entry.kind);
+        lines.push(`- **[${badge}] ${entry.title || t("Untitled entry")}**`);
         if (entry.body) {
           for (const bodyLine of entry.body.split("\n")) {
             lines.push(`  ${bodyLine}`);
@@ -213,20 +312,22 @@ function buildComprehensiveMarkdown(opts: {
           .map((s) => s.trim())
           .filter(Boolean);
         if (sources.length > 0) {
-          lines.push(`  - 证据来源：${sources.map((s) => `\`${s}\``).join("、")}`);
+          lines.push(`  - ${t("Evidence sources")}: ${sources.map((s) => `\`${s}\``).join(", ")}`);
         }
       }
       lines.push("");
     }
   }
 
-  lines.push("## 4. 关联 ARTEX AI 分析任务");
+  lines.push(`## 4. ${t("Linked ARTEX AI Analysis Tasks")}`);
   lines.push("");
   if (tasks.length === 0) {
-    lines.push("_暂无关联 AI 任务。_");
+    lines.push(`_${t("No linked AI tasks yet.")}_`);
     lines.push("");
   } else {
-    lines.push("| 任务 ID | 名称 | 状态 | 目标达成 | 发现数 |");
+    lines.push(
+      `| ${t("Task ID")} | ${t("Name")} | ${t("Status")} | ${t("Goals")} | ${t("Findings")} |`,
+    );
     lines.push("|---|---|---|---|---|");
     for (const task of tasks) {
       const f =
@@ -239,19 +340,22 @@ function buildComprehensiveMarkdown(opts: {
               (task.findings.low ?? 0)
             : 0;
       const g = task.goals_total ? `${task.goals_met ?? 0}/${task.goals_total}` : "—";
+      const statusLabel = localizeTaskStatus(task.status);
       lines.push(
-        `| #${task.id} | ${(task.name || "未命名任务").replace(/\|/g, "\\|")} | ${task.status} | ${g} | ${f} |`,
+        `| #${task.id} | ${(task.name || t("Untitled task")).replace(/\|/g, "\\|")} | ${statusLabel} | ${g} | ${f} |`,
       );
     }
     lines.push("");
   }
 
-  lines.push("## 5. 调用图与行为链路报告");
+  lines.push(`## 5. ${t("Call Graph & Behavior Chains Report")}`);
   lines.push("");
   if (graphReport?.markdown?.trim()) {
     lines.push(graphReport.markdown.trim());
   } else {
-    lines.push("_调用图尚未生成或无节点数据。可在「调用图与行为链路」页签执行静态骨架分析或启动 AI 分析。_");
+    lines.push(
+      `_${t("Call graph has not been generated yet or contains no nodes. Run static skeleton analysis or launch an AI task from the Call Graph tab.")}_`,
+    );
   }
   lines.push("");
 
@@ -293,21 +397,30 @@ const MARKDOWN_COMPONENTS: React.ComponentProps<typeof ReactMarkdown>["component
 
 export function ProjectReport({
   project,
+  businessProjectId,
   projectTargets,
   boundDevice,
   research,
   tasks,
   onViewDiffOnGraph,
+  onHighlightDiffOnGraph,
   refreshVersion = 0,
 }: ProjectReportProps) {
+  const emitDiffOnGraph = onHighlightDiffOnGraph ?? onViewDiffOnGraph;
   const [graphReport, setGraphReport] = React.useState<CallGraphReport | null>(null);
   const [reportError, setReportError] = React.useState<string | null>(null);
   const [loading, setLoading] = React.useState(false);
   const [mode, setMode] = React.useState<"preview" | "source">("preview");
   const [copied, setCopied] = React.useState(false);
   const [selectedAudience, setSelectedAudience] = React.useState<ExportAudienceOption>("rd");
+  const [audienceState, setAudienceState] = React.useState<{ key: string; content: string } | null>(null);
+  const [audienceLoading, setAudienceLoading] = React.useState(false);
+  const [audienceError, setAudienceError] = React.useState<string | null>(null);
   const [exporting, setExporting] = React.useState(false);
   const [sidebarOpen, setSidebarOpen] = React.useState(true);
+
+  const audienceCacheRef = React.useRef<Map<string, string>>(new Map());
+  const audienceReqSeqRef = React.useRef(0);
 
   // Baseline & cross-version regression state
   const targetOptions = React.useMemo(() => {
@@ -337,6 +450,8 @@ export function ProjectReport({
 
   const activeTargetIdRef = React.useRef(project.id);
   activeTargetIdRef.current = project.id;
+  const activeBusinessProjectIdRef = React.useRef(businessProjectId ?? "");
+  activeBusinessProjectIdRef.current = businessProjectId ?? "";
   const activeBaselineTargetIdRef = React.useRef(baselineTargetId);
   activeBaselineTargetIdRef.current = baselineTargetId;
   const activeBaselineIdRef = React.useRef(selectedBaselineId);
@@ -457,6 +572,11 @@ export function ProjectReport({
     void loadBaselinesForTarget(project.id);
   }, [project.id, invalidateRegression, loadBaselinesForTarget]);
 
+  // Reset stale regression whenever businessProjectId changes so stale evidence from another project never shows.
+  React.useEffect(() => {
+    invalidateRegression(project.id, activeBaselineIdRef.current, activeBaselineTargetIdRef.current);
+  }, [businessProjectId, project.id, invalidateRegression]);
+
   // Reload report & baselines cleanly when parent bumps refreshVersion
   const prevRefreshVersionRef = React.useRef(refreshVersion);
   React.useEffect(() => {
@@ -543,6 +663,7 @@ export function ProjectReport({
   const handleRunRegression = async () => {
     if (!selectedBaselineId) return;
     const reqTargetId = project.id;
+    const reqBusinessProjectId = businessProjectId ?? "";
     const reqBaselineId = selectedBaselineId;
     const reqBaselineTargetId = baselineTargetId || project.id;
     const reqSeq = ++regressionReqSeqRef.current;
@@ -551,8 +672,14 @@ export function ProjectReport({
 
     setRunningRegression(true);
     try {
-      const res = await runRegressionAgainstBaseline(reqTargetId, reqBaselineId, reqBaselineTargetId);
+      const res = await runRegressionAgainstBaseline(
+        reqTargetId,
+        reqBaselineId,
+        reqBaselineTargetId,
+        reqBusinessProjectId || undefined,
+      );
       const isCurrent =
+        reqBusinessProjectId === activeBusinessProjectIdRef.current &&
         regressionGuardRef.current.isCurrent(token) &&
         isRegressionResultCurrent(
           reqSeq,
@@ -583,55 +710,139 @@ export function ProjectReport({
     }
   };
 
-  const markdown = React.useMemo(
+  const audienceCacheKey = React.useMemo(
+    () => `${project.id}::${businessProjectId ?? ""}::${selectedAudience}::${refreshVersion}`,
+    [project.id, businessProjectId, selectedAudience, refreshVersion],
+  );
+  const activeAudienceKeyRef = React.useRef(audienceCacheKey);
+  activeAudienceKeyRef.current = audienceCacheKey;
+
+  const loadAudienceReport = React.useCallback(
+    async (audience: ServerAudienceOption, opts?: { force?: boolean }) => {
+      const cacheKey = `${project.id}::${businessProjectId ?? ""}::${audience}::${refreshVersion}`;
+      if (!opts?.force) {
+        const cached = audienceCacheRef.current.get(cacheKey);
+        if (cached !== undefined) {
+          setAudienceState({ key: cacheKey, content: cached });
+          setAudienceError(null);
+          setAudienceLoading(false);
+          return cached;
+        }
+      }
+      const reqSeq = ++audienceReqSeqRef.current;
+      const reqTargetId = project.id;
+      setAudienceLoading(true);
+      setAudienceError(null);
+      try {
+        const content = await exportAudienceReportScoped(reqTargetId, audience, businessProjectId);
+        audienceCacheRef.current.set(cacheKey, content);
+        if (
+          audienceReqSeqRef.current !== reqSeq ||
+          activeTargetIdRef.current !== reqTargetId ||
+          activeAudienceKeyRef.current !== cacheKey
+        ) {
+          return content;
+        }
+        setAudienceState({ key: cacheKey, content });
+        setAudienceError(null);
+        return content;
+      } catch (e) {
+        if (
+          audienceReqSeqRef.current === reqSeq &&
+          activeTargetIdRef.current === reqTargetId &&
+          activeAudienceKeyRef.current === cacheKey
+        ) {
+          setAudienceError(e instanceof Error ? e.message : t("Export failed"));
+        }
+        throw e;
+      } finally {
+        if (
+          audienceReqSeqRef.current === reqSeq &&
+          activeTargetIdRef.current === reqTargetId &&
+          activeAudienceKeyRef.current === cacheKey
+        ) {
+          setAudienceLoading(false);
+        }
+      }
+    },
+    [project.id, businessProjectId, refreshVersion],
+  );
+
+  React.useEffect(() => {
+    if (selectedAudience === "consolidated") {
+      setAudienceLoading(false);
+      setAudienceError(null);
+      return;
+    }
+    void loadAudienceReport(selectedAudience).catch(() => {
+      /* surfaced via audienceError banner */
+    });
+  }, [selectedAudience, loadAudienceReport]);
+
+  const consolidatedMarkdown = React.useMemo(
     () => buildComprehensiveMarkdown({ project, boundDevice, research, tasks, graphReport }),
     [project, boundDevice, research, tasks, graphReport],
   );
 
-  const copyMarkdown = async () => {
-    const ok = await copyText(markdown);
+  const audienceMeta = audienceFormatMeta(selectedAudience);
+  const currentAudienceContent =
+    selectedAudience === "consolidated"
+      ? consolidatedMarkdown
+      : audienceState?.key === audienceCacheKey
+        ? audienceState.content
+        : "";
+  const activeReportLoading =
+    selectedAudience === "consolidated" ? loading && !graphReport : audienceLoading && !currentAudienceContent;
+  const activeReportError = selectedAudience === "consolidated" ? reportError : audienceError;
+
+  const refreshActiveReport = React.useCallback(() => {
+    if (selectedAudience === "consolidated") {
+      void loadGraphReport();
+      return;
+    }
+    audienceCacheRef.current.delete(audienceCacheKey);
+    void loadAudienceReport(selectedAudience, { force: true }).catch(() => {
+      /* surfaced via audienceError banner */
+    });
+  }, [selectedAudience, audienceCacheKey, loadGraphReport, loadAudienceReport]);
+
+  const copyActiveReport = async () => {
+    if (!currentAudienceContent) return;
+    const ok = await copyText(currentAudienceContent);
     if (ok) {
       setCopied(true);
-      toast.success(t("Copied consolidated Markdown report"));
+      toast.success(t("Copied report to clipboard"));
       setTimeout(() => setCopied(false), 1800);
     } else {
       toast.error(t("Failed to write clipboard; switch to source view to copy manually"));
     }
   };
 
-  const downloadMarkdown = () => {
-    const blob = new Blob([markdown], { type: "text/markdown;charset=utf-8" });
+  const triggerDownload = (content: string, filename: string, mime: string) => {
+    const blob = new Blob([content], { type: mime });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `revlab-report-${project.id}.md`;
+    a.download = filename;
     document.body.appendChild(a);
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 10_000);
-    toast.success(t("Started consolidated report download"));
   };
 
   const handlePrimaryExport = async () => {
     if (selectedAudience === "consolidated") {
-      downloadMarkdown();
+      triggerDownload(consolidatedMarkdown, `revlab-report-${project.id}.md`, "text/markdown;charset=utf-8");
+      toast.success(t("Started consolidated report download"));
       return;
     }
     const audience = selectedAudience;
+    const meta = audienceFormatMeta(audience);
     setExporting(true);
     try {
-      const content = await exportAudienceReport(project.id, audience);
-      const ext = audience === "security" ? "json" : audience === "ci" ? "sarif.json" : "md";
-      const mime = ext.endsWith("json") ? "application/json;charset=utf-8" : "text/markdown;charset=utf-8";
-      const blob = new Blob([content], { type: mime });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `revlab-${project.id}-${audience}.${ext}`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 10_000);
+      const content =
+        currentAudienceContent || (await loadAudienceReport(audience));
+      triggerDownload(content, `revlab-${project.id}-${audience}.${meta.ext}`, meta.mime);
       toast.success(t("Exported {audience} report", { audience: audience.toUpperCase() }));
     } catch (e) {
       toast.error(e instanceof Error ? e.message : t("Export failed"));
@@ -665,7 +876,7 @@ export function ProjectReport({
               mode === "source" ? "bg-background text-foreground shadow-xs" : "text-muted-foreground",
             )}
           >
-            {t("Markdown source")}
+            {audienceMeta.isJson ? t("Raw source") : t("Markdown source")}
           </button>
         </div>
 
@@ -674,20 +885,23 @@ export function ProjectReport({
             size="icon"
             variant="outline"
             className="size-8 shrink-0"
-            disabled={loading}
-            onClick={() => void loadGraphReport()}
-            title={t("Refresh call graph report")}
-            aria-label={t("Refresh call graph report")}
+            disabled={selectedAudience === "consolidated" ? loading : audienceLoading}
+            onClick={refreshActiveReport}
+            title={t("Refresh report")}
+            aria-label={t("Refresh report")}
           >
-            <RefreshCwIcon className={cn("size-3.5", loading && "animate-spin")} />
+            <RefreshCwIcon
+              className={cn("size-3.5", (selectedAudience === "consolidated" ? loading : audienceLoading) && "animate-spin")}
+            />
           </Button>
           <Button
             size="icon"
             variant="outline"
             className="size-8 shrink-0"
-            onClick={() => void copyMarkdown()}
-            title={t("Copy Markdown")}
-            aria-label={t("Copy Markdown")}
+            disabled={!currentAudienceContent || activeReportLoading}
+            onClick={() => void copyActiveReport()}
+            title={t("Copy report")}
+            aria-label={t("Copy report")}
           >
             {copied ? <CheckIcon className="size-3.5 text-emerald-500" /> : <CopyIcon className="size-3.5" />}
           </Button>
@@ -701,11 +915,16 @@ export function ProjectReport({
             <option value="security">{t("Security Evidence (.json)")}</option>
             <option value="executive">{t("Executive Redacted")}</option>
             <option value="ci">{t("CI SARIF 2.1.0")}</option>
-            <option value="consolidated">{t("Export .md")}</option>
+            <option value="consolidated">{t("Consolidated Workbench (.md)")}</option>
           </select>
-          <Button size="sm" className="h-8 shrink-0 gap-1.5 text-xs" disabled={exporting} onClick={() => void handlePrimaryExport()}>
+          <Button
+            size="sm"
+            className="h-8 shrink-0 gap-1.5 text-xs"
+            disabled={exporting || activeReportLoading}
+            onClick={() => void handlePrimaryExport()}
+          >
             {exporting ? <Loader2Icon className="size-3.5 animate-spin" /> : <DownloadIcon className="size-3.5" />}
-            {t("Export .md")}
+            {audienceMeta.exportLabel}
           </Button>
         </div>
       </div>
@@ -714,7 +933,7 @@ export function ProjectReport({
       <div className="flex min-w-0 max-w-full flex-col gap-3 xl:flex-row xl:items-start">
         {/* Main Report Column */}
         <div className="min-w-0 flex-1 space-y-3 overflow-hidden rounded-xl border bg-card p-4 sm:p-5">
-          {reportError && (
+          {activeReportError && (
             <div
               role="alert"
               className="flex min-w-0 items-center justify-between gap-2 rounded-lg border border-red-500/40 bg-red-500/5 px-3 py-2 text-xs text-red-600 dark:text-red-400"
@@ -722,40 +941,66 @@ export function ProjectReport({
               <span className="flex min-w-0 items-center gap-1.5">
                 <AlertTriangleIcon className="size-3.5 shrink-0" />
                 <span className="min-w-0 break-words">
-                  {t("Call graph report failed to load: {error}", { error: reportError })}
+                  {selectedAudience === "consolidated"
+                    ? t("Call graph report failed to load: {error}", { error: activeReportError })
+                    : t("Audience report failed to load: {error}", { error: activeReportError })}
                 </span>
               </span>
               <Button
                 size="sm"
                 variant="outline"
                 className="h-7 shrink-0 gap-1 text-xs"
-                disabled={loading}
-                onClick={() => void loadGraphReport()}
+                disabled={selectedAudience === "consolidated" ? loading : audienceLoading}
+                onClick={refreshActiveReport}
               >
-                <RefreshCwIcon className={cn("size-3", loading && "animate-spin")} />
+                <RefreshCwIcon
+                  className={cn(
+                    "size-3",
+                    (selectedAudience === "consolidated" ? loading : audienceLoading) && "animate-spin",
+                  )}
+                />
                 {t("Retry")}
               </Button>
             </div>
           )}
-          {loading && !graphReport ? (
+          {activeReportLoading ? (
             <div className="flex min-h-[260px] items-center justify-center gap-2 text-sm text-muted-foreground">
               <Loader2Icon className="size-4 animate-spin" />
-              {t("Consolidating call graph and research evidence...")}
+              {selectedAudience === "consolidated"
+                ? t("Consolidating call graph and research evidence...")
+                : t("Loading audience report...")}
             </div>
           ) : mode === "source" ? (
             <pre className="max-h-[70vh] max-w-full overflow-auto rounded-lg bg-muted/40 p-4 font-mono text-xs leading-relaxed whitespace-pre-wrap break-words">
-              {markdown}
+              {currentAudienceContent}
             </pre>
+          ) : audienceMeta.isJson ? (
+            <div className="min-w-0 space-y-2">
+              <div className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+                <FileTextIcon className="size-3.5 shrink-0" />
+                <span className="min-w-0 break-words">
+                  {t("Structured JSON output matching the exact exported file")}
+                </span>
+                <Badge variant="outline" className="ml-auto shrink-0 font-mono text-[10px]">
+                  .{audienceMeta.ext}
+                </Badge>
+              </div>
+              <pre className="max-h-[70vh] max-w-full overflow-auto rounded-lg border border-border/50 bg-muted/40 p-4 font-mono text-xs leading-relaxed whitespace-pre-wrap break-words">
+                {formatJsonPreview(currentAudienceContent)}
+              </pre>
+            </div>
           ) : (
             <article className="prose prose-sm dark:prose-invert min-w-0 max-w-full break-words [&_a]:break-all [&_li]:break-words">
               <div className="mb-3 flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
                 <FileTextIcon className="size-3.5 shrink-0" />
                 <span className="min-w-0 break-words">
-                  {t("Consolidates sample metadata, research goal, thread evidence, linked AI tasks, and call graph report")}
+                  {selectedAudience === "consolidated"
+                    ? t("Consolidates sample metadata, research goal, thread evidence, linked AI tasks, and call graph report")
+                    : t("Server-generated audience report matching the exact exported file")}
                 </span>
               </div>
               <ReactMarkdown remarkPlugins={[remarkGfm]} components={MARKDOWN_COMPONENTS}>
-                {markdown}
+                {currentAudienceContent}
               </ReactMarkdown>
             </article>
           )}
@@ -905,16 +1150,17 @@ export function ProjectReport({
                       {regression.stale_entries.length} {t("stale evidence")}
                     </Badge>
                   </div>
-                  {onViewDiffOnGraph && (
+                  {emitDiffOnGraph && (
                     <Button
                       size="sm"
                       variant="outline"
                       className="h-7 w-full px-2 text-[11px]"
                       onClick={() =>
-                        onViewDiffOnGraph({
+                        emitDiffOnGraph({
                           added: regression.diff.added_nodes ?? [],
                           removed: regression.diff.removed_nodes ?? [],
                           changed: regression.diff.changed_nodes ?? [],
+                          migrated: regression.diff.migrated_nodes ?? [],
                           label: resolvedRegressionLabel || regression.baseline_label || regression.baseline_id,
                         })
                       }

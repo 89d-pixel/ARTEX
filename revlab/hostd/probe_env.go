@@ -238,7 +238,7 @@ func (e probeEnv) ghidraHeadless(script string, globs []string, extraDirs ...str
 	return findExecutable([]string{script}, extraDirs...)
 }
 
-// idaFromEnv resolves REVLAB_IDA_PATH, which may name the idat binary itself,
+// idaFromEnv resolves REVLAB_IDA_PATH, which may name the idat/ida binary itself,
 // an IDA install directory, or a macOS "IDA Professional x.y.app" bundle.
 func idaFromEnv() string {
 	return probeEnv(nil).idaFromEnv()
@@ -249,20 +249,48 @@ func (e probeEnv) idaFromEnv() string {
 	if p == "" {
 		return ""
 	}
-	if fileExists(p) {
-		return p
-	}
-	if !dirExists(p) {
-		return ""
-	}
-	return idatIn(p)
+	return resolveIDAPathCandidate(p)
 }
 
-// idatIn finds the headless IDA binary inside an install dir or .app bundle.
+// resolveIDAPathCandidate expands an IDA binary, install directory, or .app
+// bundle into a usable headless IDA executable. If given a GUI binary
+// (ida/ida64), it prefers a sibling headless idat/idat64 when present.
+func resolveIDAPathCandidate(raw string) string {
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		return ""
+	}
+	if dirExists(p) {
+		return idatIn(p)
+	}
+	if !fileExists(p) {
+		return ""
+	}
+	base := strings.ToLower(filepath.Base(p))
+	dir := filepath.Dir(p)
+	switch base {
+	case "ida", "ida64":
+		for _, sib := range []string{"idat", "idat64"} {
+			if cand := filepath.Join(dir, sib); fileExists(cand) {
+				return cand
+			}
+		}
+	case "ida.exe", "ida64.exe":
+		for _, sib := range []string{"idat.exe", "idat64.exe"} {
+			if cand := filepath.Join(dir, sib); fileExists(cand) {
+				return cand
+			}
+		}
+	}
+	return p
+}
+
+// idatIn finds the headless IDA binary inside an install dir or .app bundle
+// (preferring idat/idat64, falling back to ida/ida64 which run headless with TVHEADLESS=1).
 func idatIn(dir string) string {
-	names := []string{"idat", "idat64"}
+	names := []string{"idat", "idat64", "ida", "ida64"}
 	if runtime.GOOS == "windows" {
-		names = []string{"idat.exe", "idat64.exe"}
+		names = []string{"idat.exe", "idat64.exe", "ida.exe", "ida64.exe"}
 	}
 	for _, sub := range []string{"", filepath.Join("Contents", "MacOS")} {
 		for _, n := range names {

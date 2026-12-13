@@ -288,7 +288,7 @@ func (s *Server) revlabListTargetCodeFiles(t revlabstore.TargetRecord) ([]revlab
 		items = append(items, revlabCodeFileItem{Path: rel, Name: path.Base(rel), Kind: kind, Category: classifyCodeFileCategory(rel), Size: size})
 		return true
 	}
-	if root, err := revlabOpenCodeDir(svc.dataDir, "revlab/decompiled/"+t.ID); err == nil {
+	if root, err := revlabOpenCodeDir(svc.baseDataDir(), "revlab/decompiled/"+t.ID); err == nil {
 		defer root.Close()
 		_ = fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
 			if err != nil || d.IsDir() || !d.Type().IsRegular() || !revlabCodePathOK(rel) {
@@ -628,7 +628,7 @@ func (s *Server) revlabCodeFile(w http.ResponseWriter, r *http.Request) {
 		var size int64
 		rawSample := false
 		if kind == "workspace" {
-			f, n, err := revlabOpenCodeFile(svc.dataDir, "revlab/decompiled/"+t.ID+"/"+rel)
+			f, n, err := revlabOpenCodeFile(svc.baseDataDir(), "revlab/decompiled/"+t.ID+"/"+rel)
 			if err != nil {
 				writeErr(w, http.StatusNotFound, "workspace file not found")
 				return

@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/Autumn-27/artex/revlab/callgraph"
 	revlabstore "github.com/Autumn-27/artex/revlab/store"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -20,19 +21,25 @@ import (
 // revlabAgentToolKeys are the tool keys appended to platformToolKeys.
 var revlabAgentToolKeys = []string{
 	"revlab_callgraph_analyze_static",
+	"revlab_callgraph_summary",
 	"revlab_callgraph_upsert",
 	"revlab_callgraph_paths",
 	"revlab_research_append",
 	"revlab_symbols_query",
+	"revlab_struct_upsert",
+	"revlab_structs_query",
 }
 
 func (s *Server) revlabAgentTools() []actool.CoreTool {
 	return []actool.CoreTool{
 		s.toolRevlabCallGraphAnalyzeStatic(),
+		s.toolRevlabCallGraphSummary(),
 		s.toolRevlabCallGraphUpsert(),
 		s.toolRevlabCallGraphPaths(),
 		s.toolRevlabResearchAppend(),
 		s.toolRevlabSymbolsQuery(),
+		s.toolRevlabStructUpsert(),
+		s.toolRevlabStructsQuery(),
 	}
 }
 
@@ -62,17 +69,132 @@ func (s *Server) toolRevlabCallGraphAnalyzeStatic() actool.CoreTool {
 		}, "target_id"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
-				TargetID string `json:"target_id"`
-				TaskID   int64  `json:"task_id"`
+				TargetID string          `json:"target_id"`
+				TaskID   revlabFlexInt64 `json:"task_id"`
 			}
 			if err := json.Unmarshal(in, &a); err != nil {
 				return actool.Errorf("invalid arguments: " + err.Error()), nil
 			}
-			out, err := s.revlabAnalyzeStatic(ctx, strings.TrimSpace(a.TargetID), false, a.TaskID)
+			taskID, _ := revlabResolveTaskContext(ctx, int64(a.TaskID), nil)
+			out, err := s.revlabAnalyzeStatic(ctx, strings.TrimSpace(a.TargetID), false, taskID)
 			if err != nil {
 				return revlabToolErr(err)
 			}
 			return jsonResult(revlabStaticSummary(out))
+		})
+}
+
+func (s *Server) toolRevlabCallGraphSummary() actool.CoreTool {
+	return roTool("revlab_callgraph_summary",
+		"Read a compact summary of an existing RevLab call graph (node/edge/sink/flow counts, entry points, modules, indicators, and 7-category protection posture) without dumping every node or re-parsing the binary.\n"+
+			"Call this first before revlab_callgraph_analyze_static; only run analyze_static if already_analyzed is false or total_nodes is 0.",
+		objSchema(map[string]any{
+			"target_id":           revlabToolTargetParam,
+			"task_id":             revlabIntParam("optional ARTEX task id to scope the summary to one task's attributed subgraph"),
+			"intent_id":           revlabIntParam("optional ARTEX intent id to scope the summary"),
+			"protection_category": strParam("optional comma-separated protection categories to filter by (e.g. anti_debug,frida_detection,ollvm_obfuscation)"),
+		}, "target_id"),
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			var a struct {
+				TargetID           string          `json:"target_id"`
+				TaskID             revlabFlexInt64 `json:"task_id"`
+				IntentID           revlabFlexInt64 `json:"intent_id"`
+				ProtectionCategory string          `json:"protection_category"`
+			}
+			if err := json.Unmarshal(in, &a); err != nil {
+				return actool.Errorf("invalid arguments: " + err.Error()), nil
+			}
+			targetID := strings.TrimSpace(a.TargetID)
+			target, err := s.revlabFindTarget(ctx, targetID, int64(a.TaskID))
+			if err != nil {
+				return revlabToolErr(err)
+			}
+			fullGraph, err := s.revlabLoadCallGraph(ctx, target.ID)
+			if err != nil {
+				return revlabToolErr(err)
+			}
+			flows, err := s.revlabLoadFlows(ctx, target.ID)
+			if err != nil {
+				return revlabToolErr(err)
+			}
+			sf := callgraph.SubgraphFilter{
+				TaskID:   max(int64(a.TaskID), 0),
+				IntentID: max(int64(a.IntentID), 0),
+			}
+			if raw := strings.TrimSpace(a.ProtectionCategory); raw != "" {
+				for _, part := range strings.Split(raw, ",") {
+					if c := strings.ToLower(strings.TrimSpace(part)); c != "" {
+						sf.ProtectionCategories = append(sf.ProtectionCategories, c)
+					}
+				}
+			}
+
+			taskScopedGraph := fullGraph
+			var taskScope *callgraph.SubgraphMeta
+			if sf.TaskID > 0 || sf.IntentID > 0 {
+				sub, meta := fullGraph.FilterSubgraph(callgraph.SubgraphFilter{
+					TaskID:   sf.TaskID,
+					IntentID: sf.IntentID,
+				})
+				taskScopedGraph = sub
+				taskScope = &meta
+			}
+			viewGraph := taskScopedGraph
+			if len(sf.ProtectionCategories) > 0 {
+				protSub, protMeta := taskScopedGraph.FilterSubgraph(callgraph.SubgraphFilter{
+					ProtectionCategories: sf.ProtectionCategories,
+				})
+				viewGraph = protSub
+				combined := callgraph.SubgraphMeta{
+					TaskID:               sf.TaskID,
+					IntentID:             sf.IntentID,
+					ProtectionCategories: protMeta.ProtectionCategories,
+					MatchedNodes:         protSub.NodeCount(),
+					MatchedEdges:         protSub.EdgeCount(),
+					TotalTargetNodes:     fullGraph.NodeCount(),
+					TotalTargetEdges:     fullGraph.EdgeCount(),
+					UnattributedLegacy:   false,
+				}
+				taskScope = &combined
+			}
+			if sf.TaskID > 0 || sf.IntentID > 0 || len(sf.ProtectionCategories) > 0 {
+				flows = callgraph.FilterFlowsForSubgraph(flows, sf, viewGraph)
+			}
+			view := revlabBuildCallGraphView(viewGraph, flows, revlabGraphFilter{})
+			view.TargetLabel = target.Label
+			view.Modules = revlabNormalizeStringList(target.Meta["static_modules"])
+			view.Indicators = revlabNormalizeStringList(target.Meta["static_indicators"])
+
+			syms, _ := s.revlabSvc().store.ListSymbolMappings(ctx, target.ID)
+			reviewed := make(map[string]bool, len(syms))
+			for _, sym := range syms {
+				if sym.Reviewed {
+					reviewed[sym.SymbolID] = true
+				}
+			}
+			opts := revlabTargetTopicOptions(target, true, reviewed)
+			if (sf.TaskID > 0 || sf.IntentID > 0) && taskScopedGraph.NodeCount() == 0 {
+				opts.TargetIsPacked = false
+				opts.TargetIsObfuscated = false
+				opts.ObfuscationTags = nil
+				opts.StaticIndicators = nil
+			}
+			proj := callgraph.ProjectTopicGraphWithOptions(taskScopedGraph, callgraph.LensProtectionMap, opts)
+
+			staticCached := revlabIsStaticAnalysisCached(&target, fullGraph)
+			hasGraph := fullGraph.NodeCount() > 0
+			summary := revlabStaticSummary(&revlabStaticOutcome{
+				View:            view,
+				AlreadyAnalyzed: staticCached,
+				Cached:          staticCached,
+			})
+			summary["static_cached"] = staticCached
+			summary["has_graph"] = hasGraph
+			summary["protection_summary"] = proj.ProtectionSummary
+			if taskScope != nil {
+				summary["task_scope"] = taskScope
+			}
+			return jsonResult(summary)
 		})
 }
 
@@ -107,6 +229,8 @@ func revlabStaticSummary(out *revlabStaticOutcome) map[string]any {
 	return map[string]any{
 		"target_id":        out.View.TargetID,
 		"target_label":     out.View.TargetLabel,
+		"already_analyzed": out.AlreadyAnalyzed,
+		"cached":           out.Cached,
 		"nodes_added":      out.NodesAdded,
 		"edges_added":      out.EdgesAdded,
 		"stats":            out.View.Stats,
@@ -115,7 +239,7 @@ func revlabStaticSummary(out *revlabStaticOutcome) map[string]any {
 		"sink_categories":  sinkCategories,
 		"entry_nodes":      entries,
 		"flows":            flows,
-		"next_step_advice": "Pick an entry and call revlab_callgraph_paths (mode sinks) to see which sinks it reaches; decompile hot nodes and write results back with revlab_callgraph_upsert.",
+		"next_step_advice": "Pick an entry and call revlab_callgraph_paths (mode sinks) to see which sinks it reaches; decompile hot nodes and write results back with revlab_callgraph_upsert, and persist discovered protocol/header layouts via revlab_struct_upsert.",
 	}
 }
 
@@ -194,8 +318,8 @@ func (s *Server) toolRevlabCallGraphUpsert() actool.CoreTool {
 		}, "target_id"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
-				TargetID string `json:"target_id"`
-				TaskID   int64  `json:"task_id"`
+				TargetID string          `json:"target_id"`
+				TaskID   revlabFlexInt64 `json:"task_id"`
 				revlabUpsertRequest
 			}
 			if err := json.Unmarshal(in, &a); err != nil {
@@ -203,7 +327,12 @@ func (s *Server) toolRevlabCallGraphUpsert() actool.CoreTool {
 			}
 			// Agents may not wipe a graph: replace is an operator-only HTTP option.
 			a.Replace = false
-			res, err := s.revlabUpsertCallGraph(ctx, strings.TrimSpace(a.TargetID), a.revlabUpsertRequest, a.TaskID)
+			explicitTaskID := int64(a.TaskID)
+			if explicitTaskID <= 0 {
+				explicitTaskID = int64(a.revlabUpsertRequest.TaskID)
+			}
+			taskID, _ := revlabResolveTaskContext(ctx, explicitTaskID, nil)
+			res, err := s.revlabUpsertCallGraph(ctx, strings.TrimSpace(a.TargetID), a.revlabUpsertRequest, taskID)
 			if err != nil {
 				return revlabToolErr(err)
 			}
@@ -306,7 +435,7 @@ func (s *Server) toolRevlabResearchAppend() actool.CoreTool {
 				Title     string          `json:"title"`
 				Body      string          `json:"body"`
 				Source    string          `json:"source"`
-				TaskID    int64           `json:"task_id"`
+				TaskID    revlabFlexInt64 `json:"task_id"`
 			}
 			if err := json.Unmarshal(in, &a); err != nil {
 				return actool.Errorf("invalid arguments: " + err.Error()), nil
@@ -315,11 +444,16 @@ func (s *Server) toolRevlabResearchAppend() actool.CoreTool {
 			if err := revlabValidateTargetID(targetID); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
+			title := revlabCleanText(strings.TrimSpace(a.Title), revlabMaxResearchTitleBytes)
+			if title == "" {
+				return actool.Errorf("title is required and cannot be empty"), nil
+			}
 			st, err := s.revlabStore()
 			if err != nil {
 				return actool.Errorf("revlab storage unavailable: " + err.Error()), nil
 			}
-			if _, ok, err := st.GetTargetByID(ctx, targetID); err != nil {
+			target, ok, err := st.GetTargetByID(ctx, targetID)
+			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			} else if !ok {
 				return actool.Errorf(fmt.Sprintf("revlab target %q not found", targetID)), nil
@@ -339,13 +473,17 @@ func (s *Server) toolRevlabResearchAppend() actool.CoreTool {
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
+			if projectID != "" {
+				if err := revlabVerifyProjectTargetBinding(ctx, st, projectID, targetID); err != nil {
+					return actool.Errorf(err.Error()), nil
+				}
+			}
 			lines, err := st.ListResearchLinesByScope(ctx, targetID, projectID)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
 			lineID := ""
 			for _, l := range lines {
-				// An empty query scope includes project lines as well as generic ones.
 				if l.ProjectID == projectID && l.Title == lineTitle {
 					lineID = l.ID
 					break
@@ -364,20 +502,141 @@ func (s *Server) toolRevlabResearchAppend() actool.CoreTool {
 				}
 				lineID = created.ID
 			}
+			taskID, _ := revlabResolveTaskContext(ctx, int64(a.TaskID), &target)
 			rec, err := st.UpsertResearchEntry(ctx, revlabstore.ResearchEntryRecord{
 				ID:       revlabNewResearchID("rent"),
 				TargetID: targetID,
 				LineID:   lineID,
 				Kind:     kind,
-				Title:    revlabCleanText(strings.TrimSpace(a.Title), revlabMaxResearchTitleBytes),
+				Title:    title,
 				Body:     revlabCleanText(strings.TrimSpace(a.Body), revlabMaxResearchTextBytes),
 				Source:   revlabCleanText(strings.TrimSpace(a.Source), revlabMaxResearchSourceBytes),
-				TaskID:   max(a.TaskID, 0),
+				TaskID:   max(taskID, 0),
 			})
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
 			return jsonResult(rec)
+		})
+}
+
+func (s *Server) toolRevlabStructUpsert() actool.CoreTool {
+	fieldItem := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"offset":    revlabIntParam("byte offset from struct start (e.g. 0, 4, 8)"),
+			"name":      strParam("field name, e.g. magic, version, payload_len"),
+			"type":      strParam("u8|u16|u32|u64|i8|i16|i32|i64|f32|f64|bool|ptr|cstr|bytes|protobuf|tlv"),
+			"size":      revlabIntParam("byte size (required for bytes/cstr/protobuf/tlv; optional for fixed-width primitives)"),
+			"endian":    strParam("little | big (default little)"),
+			"comment":   strParam("analyst explanation or meaning"),
+			"verified":  map[string]any{"type": "boolean"},
+			"node_refs": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+		},
+		"required": []any{"name", "type"},
+	}
+	return wrTool("revlab_struct_upsert",
+		"Create or update a ReClass-style binary struct or wire protocol layout for a RevLab target so it appears live in the Structs/Protocol workbench.\n"+
+			"Optionally supply sample_hex to immediately decode and verify the layout against captured bytes (returns decoded_preview, c_header, python_struct, and warnings).",
+		objSchema(map[string]any{
+			"target_id":     revlabToolTargetParam,
+			"id":            strParam("optional stable struct id; omit to auto-generate"),
+			"name":          strParam("struct or protocol name, e.g. PacketHeader, LoginTLVFrame"),
+			"base_addr":     strParam("optional base address or RVA, e.g. 0x7f120000"),
+			"protocol_hint": strParam("optional protocol hint, e.g. custom_tlv, protobuf, aes_gcm_header"),
+			"fields":        map[string]any{"type": "array", "items": fieldItem},
+			"sample_hex":    strParam("optional hex bytes sample (spaces/0x allowed) to decode and validate the struct layout"),
+			"task_id":       revlabIntParam("optional ARTEX task id producing this struct"),
+		}, "target_id", "name"),
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			var a struct {
+				TargetID     string                  `json:"target_id"`
+				ID           string                  `json:"id"`
+				Name         string                  `json:"name"`
+				BaseAddr     string                  `json:"base_addr"`
+				ProtocolHint string                  `json:"protocol_hint"`
+				Fields       []callgraph.StructField `json:"fields"`
+				SampleHex    string                  `json:"sample_hex"`
+				TaskID       revlabFlexInt64         `json:"task_id"`
+			}
+			if err := json.Unmarshal(in, &a); err != nil {
+				return actool.Errorf("invalid arguments: " + err.Error()), nil
+			}
+			taskID, _ := revlabResolveTaskContext(ctx, int64(a.TaskID), nil)
+			saved, err := s.revlabUpsertStructCore(ctx, strings.TrimSpace(a.TargetID), revlabstore.StructRecord{
+				ID:           a.ID,
+				Name:         a.Name,
+				BaseAddr:     a.BaseAddr,
+				ProtocolHint: a.ProtocolHint,
+				Fields:       a.Fields,
+			}, taskID)
+			if err != nil {
+				return revlabToolErr(err)
+			}
+			def := saved.ToStructDef()
+			out := map[string]any{
+				"ok":            true,
+				"struct":        saved,
+				"c_header":      callgraph.ExportCHeader(def),
+				"python_struct": callgraph.ExportPythonStruct(def),
+			}
+			if hexSample := strings.TrimSpace(a.SampleHex); hexSample != "" {
+				var warnings []string
+				decoded, decErr := callgraph.DecodeHexBytes(def, hexSample)
+				if decErr != nil {
+					warnings = append(warnings, decErr.Error())
+				} else {
+					out["decoded_preview"] = decoded
+					for _, df := range decoded {
+						if df.Warning != "" {
+							warnings = append(warnings, fmt.Sprintf("%s (+0x%x): %s", df.Name, df.Offset, df.Warning))
+						}
+					}
+				}
+				if len(warnings) > 0 {
+					out["warnings"] = warnings
+				}
+			}
+			return jsonResult(out)
+		})
+}
+
+func (s *Server) toolRevlabStructsQuery() actool.CoreTool {
+	return roTool("revlab_structs_query",
+		"List persisted ReClass-style binary structs and protocol layouts for a RevLab target.",
+		objSchema(map[string]any{
+			"target_id": revlabToolTargetParam,
+			"name":      strParam("optional case-insensitive name substring filter"),
+		}, "target_id"),
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			var a struct {
+				TargetID string `json:"target_id"`
+				Name     string `json:"name"`
+			}
+			if err := json.Unmarshal(in, &a); err != nil {
+				return actool.Errorf("invalid arguments: " + err.Error()), nil
+			}
+			targetID := strings.TrimSpace(a.TargetID)
+			if err := revlabValidateTargetID(targetID); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			st, err := s.revlabStore()
+			if err != nil {
+				return actool.Errorf("revlab storage unavailable: " + err.Error()), nil
+			}
+			list, err := st.ListStructs(ctx, targetID)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			q := strings.ToLower(strings.TrimSpace(a.Name))
+			out := make([]revlabstore.StructRecord, 0, len(list))
+			for _, rec := range list {
+				if q != "" && !strings.Contains(strings.ToLower(rec.Name), q) && !strings.Contains(strings.ToLower(rec.ProtocolHint), q) {
+					continue
+				}
+				out = append(out, rec)
+			}
+			return jsonResult(map[string]any{"target_id": targetID, "count": len(out), "structs": out})
 		})
 }
 

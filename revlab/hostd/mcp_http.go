@@ -13,9 +13,11 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const (
@@ -25,7 +27,10 @@ const (
 
 var (
 	supportedMCPProtocols = []string{"2025-11-25", "2025-06-18", "2024-11-05"}
-	reSafeFlagArg         = regexp.MustCompile(`^[A-Za-z0-9._:/@+-]{1,128}$`)
+	reSafeFlagArg         = regexp.MustCompile(`^[A-Za-z0-9._:/@+][A-Za-z0-9._:/@+-]{0,127}$`)
+	reSafeFuncSelector    = regexp.MustCompile(`^[A-Za-z0-9_.:/@+$][A-Za-z0-9_.:/@+$+-]{0,255}$`)
+	reNonNegOffset        = regexp.MustCompile(`^(?:0[xX][0-9a-fA-F]{1,16}|[0-9]{1,20})$`)
+	reDecimalPID          = regexp.MustCompile(`^[1-9][0-9]{0,9}$`)
 	reLLDBForbidden       = regexp.MustCompile(`(?i)\b(script|platform\s+shell|command\s+script|process\s+launch\s+--shell)\b`)
 )
 
@@ -261,21 +266,21 @@ func (s *Server) mcpToolCatalog() []MCPTool {
 		},
 		{
 			Name:        "revlab_ida_analyze",
-			Description: "Run read-only headless analysis via an operator-configured licensed IDA Pro binary (set REVLAB_IDA_PATH). Exports functions, JNI/exports, and strings.",
+			Description: "Run read-only headless IDA Pro analysis (auto-discovers licensed idat/idat64 or uses tools.json override / REVLAB_IDA_PATH). Exports functions, JNI/exports, strings, and static call edges.",
 			Annotations: ro,
 			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"task_id", "rel_path"},
 				"properties": map[string]any{
-					"task_id":  map[string]any{"type": "string"},
+					"task_id": map[string]any{"type": "string"},
 					"rel_path": map[string]any{"type": "string"},
-					"script":   map[string]any{"type": "string", "description": "Optional workspace-relative IDAPython read-only export script."},
+					"script":  map[string]any{"type": "string", "description": "Optional workspace-relative IDAPython read-only export script (defaults to built-in callgraph exporter)."},
 				},
 			},
 		},
 		{
 			Name:        "revlab_ghidra_analyze",
-			Description: "Run read-only host-native Ghidra analyzeHeadless on a workspace binary.",
+			Description: "Run read-only host-native Ghidra analyzeHeadless with embedded callgraph/symbol/string exporter on a workspace binary.",
 			Annotations: ro,
 			InputSchema: map[string]any{
 				"type":     "object",
@@ -328,7 +333,7 @@ func (s *Server) mcpToolCatalog() []MCPTool {
 		},
 		{
 			Name:        "revlab_emulate_unicorn",
-			Description: "Run bounded offline ARM64/x64 Unicorn emulation on a workspace binary slice using the host Python reverse environment. Read-only.",
+			Description: "Run bounded offline multi-arch (arm64/arm/x86_64/x86) Unicorn emulation on a workspace binary slice using the host Python reverse environment. Read-only.",
 			Annotations: ro,
 			InputSchema: map[string]any{
 				"type":     "object",
@@ -336,9 +341,25 @@ func (s *Server) mcpToolCatalog() []MCPTool {
 				"properties": map[string]any{
 					"task_id":  map[string]any{"type": "string"},
 					"rel_path": map[string]any{"type": "string"},
-					"offset":   map[string]any{"type": "string", "description": "Hex or decimal entry offset (e.g. 0x0)."},
-					"stop":     map[string]any{"type": "string", "description": "Optional stop offset (0 = return via LR)."},
+					"arch":     map[string]any{"type": "string", "enum": []string{"arm64", "arm", "x86_64", "x86"}, "description": "Target CPU architecture (default: arm64)."},
+					"offset":   map[string]any{"type": "string", "description": "Non-negative hex or decimal entry offset (e.g. 0x0)."},
+					"stop":     map[string]any{"type": "string", "description": "Optional non-negative stop offset (0 = return via sentinel)."},
 					"vectors":  map[string]any{"type": "string", "description": "JSON array of register input maps."},
+				},
+			},
+		},
+		{
+			Name:        "revlab_custom_tool_run",
+			Description: "Run an operator-registered read-only custom CLI tool from tools.json custom_tools on a workspace artifact.",
+			Annotations: ro,
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"tool_id", "task_id", "rel_path"},
+				"properties": map[string]any{
+					"tool_id":    map[string]any{"type": "string", "description": "Registered custom tool ID from tools.json custom_tools."},
+					"task_id":    map[string]any{"type": "string"},
+					"rel_path":   map[string]any{"type": "string"},
+					"extra_args": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional safe CLI flags passed before the artifact path."},
 				},
 			},
 		},
@@ -431,6 +452,8 @@ func (s *Server) dispatchMCPTool(ctx context.Context, name string, rawArgs json.
 		return s.toolDeobfRun(ctx, rawArgs)
 	case "revlab_emulate_unicorn":
 		return s.toolEmulateUnicorn(ctx, rawArgs)
+	case "revlab_custom_tool_run":
+		return s.toolCustomToolRun(ctx, rawArgs)
 	case "revlab_device_read":
 		return s.toolDeviceRead(ctx, rawArgs)
 	case "revlab_device_exec":
@@ -503,7 +526,104 @@ func (s *Server) toolStaticTriage(ctx context.Context, rawArgs json.RawMessage) 
 			out["upx_packed"] = res.ExitCode == 0
 		}
 	}
+	if yaraMatches, yaraErr := s.runEmbeddedYARA(ctx, full); yaraErr == nil {
+		out["yara_matches"] = yaraMatches
+	}
 	return mcpJSONResult(out)
+}
+
+// resolveIDABinary locates a headless IDA binary with 3-tier priority:
+//  1. tools.json overrides["ida"]
+//  2. REVLAB_IDA_PATH (tools.json env, then process environment)
+//  3. Auto-probed ida / ida_app / live standard install locations
+func (s *Server) resolveIDABinary() (binPath, source string, err error) {
+	snap := s.Snapshot()
+
+	// Tier 1: tools.json overrides["ida"] (snapshot config, then disk fallback).
+	override := strings.TrimSpace(snap.config.Overrides["ida"])
+	if override == "" {
+		if cfgPath, cErr := toolsConfigPath(s.cfg); cErr == nil {
+			if tc, lErr := loadToolConfig(cfgPath); lErr == nil {
+				override = strings.TrimSpace(tc.Overrides["ida"])
+			}
+		}
+	}
+	if override != "" {
+		if resolved := resolveIDAPathCandidate(override); resolved != "" {
+			return resolved, "override", nil
+		}
+		if s.cfg.CommandRunner != nil && fileExists(override) {
+			return override, "override", nil
+		}
+		return "", "override", fmt.Errorf("configured tools.json overrides.ida %q does not contain a usable idat/ida binary", override)
+	}
+
+	// Tier 2: REVLAB_IDA_PATH (tools.json env first, then process env).
+	envPath := strings.TrimSpace(snap.config.Env[envIDAPath])
+	if envPath == "" {
+		envPath = envValue(envIDAPath)
+	}
+	if envPath != "" {
+		if resolved := resolveIDAPathCandidate(envPath); resolved != "" {
+			return resolved, "env", nil
+		}
+		return "", "env", fmt.Errorf("configured REVLAB_IDA_PATH %q does not contain a usable idat/ida binary", envPath)
+	}
+
+	// Tier 3: Auto-probed tool paths + live fallback.
+	if probed := strings.TrimSpace(snap.ToolPaths["ida"]); probed != "" {
+		if resolved := resolveIDAPathCandidate(probed); resolved != "" {
+			return resolved, "auto_probe", nil
+		}
+		if s.cfg.CommandRunner != nil {
+			return probed, "auto_probe", nil
+		}
+	}
+	if appPath := strings.TrimSpace(snap.ToolPaths["ida_app"]); appPath != "" {
+		if resolved := idatIn(appPath); resolved != "" {
+			return resolved, "auto_probe", nil
+		}
+	}
+	if s.cfg.Prober == nil {
+		if live := findLiveIDABinary(); live != "" {
+			return live, "auto_probe", nil
+		}
+	}
+	return "", "", nil
+}
+
+func findLiveIDABinary() string {
+	home, _ := os.UserHomeDir()
+	var globs []string
+	switch runtime.GOOS {
+	case "darwin":
+		globs = []string{
+			"/Applications/IDA Professional*.app",
+			"/Applications/IDA*.app",
+			filepath.Join(home, "Applications", "IDA*.app"),
+		}
+	case "linux":
+		globs = []string{"/opt/ida*", filepath.Join(home, "ida*")}
+	case "windows":
+		pf := os.Getenv("ProgramFiles")
+		if pf != "" {
+			globs = append(globs, filepath.Join(pf, "IDA Professional*"), filepath.Join(pf, "IDA*"))
+		}
+		globs = append(globs, `C:\IDA*`)
+	}
+	for _, dir := range newestGlobDirs(globs...) {
+		if idat := idatIn(dir); idat != "" {
+			return idat
+		}
+	}
+	return ""
+}
+
+func formatIDAScriptFlag(scriptPath string) string {
+	if strings.ContainsRune(scriptPath, ' ') {
+		return fmt.Sprintf(`-S"%s"`, scriptPath)
+	}
+	return "-S" + scriptPath
 }
 
 func (s *Server) toolIDAAnalyze(ctx context.Context, rawArgs json.RawMessage) MCPToolCallResult {
@@ -519,42 +639,68 @@ func (s *Server) toolIDAAnalyze(ctx context.Context, rawArgs json.RawMessage) MC
 	if err != nil {
 		return mcpErrorResult(err.Error())
 	}
-	// Require explicit operator opt-in via REVLAB_IDA_PATH for licensed IDA binaries.
-	idaBin := strings.TrimSpace(os.Getenv("REVLAB_IDA_PATH"))
+	idaBin, source, err := s.resolveIDABinary()
+	if err != nil {
+		return mcpErrorResult(err.Error())
+	}
 	if idaBin == "" {
 		return mcpJSONResult(map[string]any{
 			"status":   "unconfigured",
-			"message":  "Set REVLAB_IDA_PATH to your licensed idat/idat64 binary to enable headless IDA batch analysis, or use revlab_ghidra_analyze / revlab_deobf_run.",
+			"message":  "No licensed IDA Pro binary detected. Install IDA Pro or configure tools.json overrides.ida / REVLAB_IDA_PATH, or use revlab_neverd_analyze / revlab_ghidra_analyze.",
 			"artifact": a.RelPath,
 		})
 	}
-	if _, err := os.Stat(idaBin); err != nil {
-		return mcpErrorResult("configured REVLAB_IDA_PATH does not exist: " + err.Error())
-	}
 
-	outJSON := full + ".ida-export.json"
-	args := []string{"-A"}
+	tmpDir, err := os.MkdirTemp("", "revlab-ida-*")
+	if err != nil {
+		return mcpErrorResult("create temp ida workdir: " + err.Error())
+	}
+	defer os.RemoveAll(tmpDir)
+
+	idbPath := filepath.Join(tmpDir, "analysis.i64")
+	outJSON := filepath.Join(tmpDir, "export.json")
+
+	var scriptPath string
 	if strings.TrimSpace(a.Script) != "" {
-		scriptPath, err := s.resolveTaskArtifact(a.TaskID, a.Script)
+		scriptPath, err = s.resolveTaskArtifact(a.TaskID, a.Script)
 		if err != nil {
 			return mcpErrorResult("invalid script path: " + err.Error())
 		}
-		args = append(args, fmt.Sprintf("-S%s %s", scriptPath, outJSON))
+	} else {
+		scriptPath = filepath.Join(tmpDir, "batch_export_callgraph.py")
+		if err := os.WriteFile(scriptPath, []byte(embeddedIDABatchExportScript), 0o600); err != nil {
+			return mcpErrorResult("write embedded IDA export script: " + err.Error())
+		}
 	}
-	args = append(args, full)
 
-	res, err := s.runTool(ctx, ToolExecRequest{Binary: idaBin, Args: args, Timeout: s.cfg.CommandTimeout})
+	args := []string{"-A", "-o" + idbPath, formatIDAScriptFlag(scriptPath), full}
+	timeout := s.cfg.CommandTimeout
+	if timeout < 120*time.Second {
+		timeout = 120 * time.Second
+	}
+	res, err := s.runTool(ctx, ToolExecRequest{
+		Binary:  idaBin,
+		Args:    args,
+		Env:     []string{"TVHEADLESS=1", "REVLAB_IDA_OUT=" + outJSON},
+		Timeout: timeout,
+	})
 	if err != nil {
 		return mcpErrorResult("ida batch failed: " + err.Error())
 	}
 	payload := map[string]any{
-		"exit_code":   res.ExitCode,
-		"duration_ms": res.DurationMs,
-		"stdout":      truncateStr(res.Stdout, 8192),
-		"stderr":      truncateStr(res.Stderr, 4096),
+		"resolved_ida_path": idaBin,
+		"source":            source,
+		"exit_code":         res.ExitCode,
+		"duration_ms":       res.DurationMs,
+		"stdout":            truncateStr(res.Stdout, 8192),
+		"stderr":            truncateStr(res.Stderr, 4096),
 	}
 	if raw, err := os.ReadFile(outJSON); err == nil {
 		payload["export_json"] = truncateStr(string(raw), 32768)
+		var parsed map[string]any
+		if json.Unmarshal(raw, &parsed) == nil {
+			payload["export"] = parsed
+		}
 	}
 	return mcpJSONResult(payload)
 }
@@ -573,7 +719,7 @@ func (s *Server) toolGhidraAnalyze(ctx context.Context, rawArgs json.RawMessage)
 	}
 	ghidraBin := s.toolPath("ghidra")
 	if ghidraBin == "" {
-		return mcpErrorResult("host-native analyzeHeadless not detected; use the built-in ghidra_* sidecar tools instead")
+		return mcpErrorResult("host-native analyzeHeadless not detected; use the built-in ghidra_* sidecar tools or revlab_neverd_analyze instead")
 	}
 	projDir, err := os.MkdirTemp("", "revlab-ghidra-*")
 	if err != nil {
@@ -581,20 +727,50 @@ func (s *Server) toolGhidraAnalyze(ctx context.Context, rawArgs json.RawMessage)
 	}
 	defer os.RemoveAll(projDir)
 
+	scriptDir := filepath.Join(projDir, "scripts")
+	if err := os.MkdirAll(scriptDir, 0o700); err != nil {
+		return mcpErrorResult("create ghidra script dir: " + err.Error())
+	}
+	const postScriptName = "revlab_ghidra_export.py"
+	if err := os.WriteFile(filepath.Join(scriptDir, postScriptName), []byte(embeddedGhidraPostScript), 0o600); err != nil {
+		return mcpErrorResult("write embedded ghidra postScript: " + err.Error())
+	}
+	outJSON := filepath.Join(projDir, "ghidra_export.json")
+
+	timeout := s.cfg.CommandTimeout
+	if timeout < 180*time.Second {
+		timeout = 180 * time.Second
+	}
 	res, err := s.runTool(ctx, ToolExecRequest{
-		Binary:  ghidraBin,
-		Args:    []string{projDir, "revlab_proj", "-import", full, "-readOnly", "-deleteProject"},
-		Timeout: s.cfg.CommandTimeout,
+		Binary: ghidraBin,
+		Args: []string{
+			projDir, "revlab_proj",
+			"-import", full,
+			"-readOnly",
+			"-deleteProject",
+			"-scriptPath", scriptDir,
+			"-postScript", postScriptName,
+		},
+		Env:     []string{"REVLAB_GHIDRA_OUT=" + outJSON},
+		Timeout: timeout,
 	})
 	if err != nil {
 		return mcpErrorResult("ghidra analyzeHeadless failed: " + err.Error())
 	}
-	return mcpJSONResult(map[string]any{
+	payload := map[string]any{
 		"exit_code":   res.ExitCode,
 		"duration_ms": res.DurationMs,
-		"stdout":      truncateStr(res.Stdout, 16384),
+		"stdout":      truncateStr(res.Stdout, 8192),
 		"stderr":      truncateStr(res.Stderr, 4096),
-	})
+	}
+	if raw, err := os.ReadFile(outJSON); err == nil {
+		payload["export_json"] = truncateStr(string(raw), 32768)
+		var parsed map[string]any
+		if json.Unmarshal(raw, &parsed) == nil {
+			payload["export"] = parsed
+		}
+	}
+	return mcpJSONResult(payload)
 }
 
 var neverdAllowedActions = map[string]bool{
@@ -632,7 +808,7 @@ func (s *Server) toolNeverDAnalyze(ctx context.Context, rawArgs json.RawMessage)
 	}
 	fn := strings.TrimSpace(a.Func)
 	if fn != "" {
-		if strings.HasPrefix(fn, "-") || !reSafeFlagArg.MatchString(fn) {
+		if strings.HasPrefix(fn, "-") || !reSafeFuncSelector.MatchString(fn) {
 			return mcpErrorResult("invalid func selector")
 		}
 	}
@@ -802,6 +978,41 @@ func collectNeverDMobileArtifacts(taskDir, outAbsDir string) []string {
 	return libs
 }
 
+func (s *Server) runEmbeddedYARA(ctx context.Context, targetPath string) ([]string, error) {
+	yaraBin := s.toolPath("yara")
+	if yaraBin == "" {
+		return nil, errors.New("yara not detected on host")
+	}
+	tmpDir, err := os.MkdirTemp("", "revlab-yara-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(tmpDir)
+	rulesPath := filepath.Join(tmpDir, "obf_packers.yar")
+	if err := os.WriteFile(rulesPath, []byte(embeddedYARARules), 0o600); err != nil {
+		return nil, err
+	}
+	res, err := s.runTool(ctx, ToolExecRequest{
+		Binary:  yaraBin,
+		Args:    []string{"-w", rulesPath, targetPath},
+		Timeout: 20 * time.Second,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if res.ExitCode != 0 {
+		return nil, fmt.Errorf("yara exited %d: %s", res.ExitCode, firstLine(res.Stderr, res.Stdout))
+	}
+	matches := make([]string, 0)
+	for _, line := range strings.Split(strings.ReplaceAll(res.Stdout, "\r\n", "\n"), "\n") {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) > 0 {
+			matches = append(matches, fields[0])
+		}
+	}
+	return matches, nil
+}
+
 func (s *Server) toolDeobfRun(ctx context.Context, rawArgs json.RawMessage) MCPToolCallResult {
 	var a struct {
 		TaskID  string `json:"task_id"`
@@ -811,30 +1022,89 @@ func (s *Server) toolDeobfRun(ctx context.Context, rawArgs json.RawMessage) MCPT
 	if err := json.Unmarshal(rawArgs, &a); err != nil {
 		return mcpErrorResult("invalid arguments: " + err.Error())
 	}
+	engine := strings.ToLower(strings.TrimSpace(a.Engine))
+	if engine == "" {
+		engine = "auto"
+	}
+	switch engine {
+	case "auto", "r2", "yara", "sandbox_hint":
+	default:
+		return mcpErrorResult(fmt.Sprintf("unsupported deobf engine %q (want auto, r2, yara, or sandbox_hint)", a.Engine))
+	}
 	full, err := s.resolveTaskArtifact(a.TaskID, a.RelPath)
 	if err != nil {
 		return mcpErrorResult(err.Error())
 	}
 	out := map[string]any{
 		"artifact": a.RelPath,
-		"engine":   a.Engine,
+		"engine":   engine,
 		"sandbox_recommended_tools": []string{
 			"revlab_static_deobf_mba",
 			"revlab_static_deobf_dex_js",
 			"revlab_static_deobf_symbolic",
 		},
 	}
-	if r2 := s.toolPath("r2"); r2 != "" && (a.Engine == "" || a.Engine == "auto" || a.Engine == "r2") {
-		res, err := s.runTool(ctx, ToolExecRequest{
-			Binary:  r2,
-			Args:    []string{"-q", "-c", "aa;aflj", full},
-			Timeout: 30 * time.Second,
-		})
-		if err == nil {
-			out["r2_exit_code"] = res.ExitCode
-			out["r2_functions_json"] = truncateStr(res.Stdout, 16384)
+
+	r2Bin := firstNonEmpty(s.toolPath("radare2"), s.toolPath("r2"))
+	yaraBin := s.toolPath("yara")
+	ranAny := false
+
+	if engine == "r2" || engine == "auto" {
+		if r2Bin == "" {
+			if engine == "r2" {
+				return mcpErrorResult("radare2/r2 not detected on host")
+			}
+		} else {
+			res, r2Err := s.runTool(ctx, ToolExecRequest{
+				Binary:  r2Bin,
+				Args:    []string{"-q", "-c", "aa;aflj", full},
+				Timeout: 30 * time.Second,
+			})
+			if r2Err != nil {
+				if engine == "r2" {
+					return mcpErrorResult(fmt.Sprintf("radare2 execution failed: %v (%s)", r2Err, firstLine(res.Stderr, res.Stdout)))
+				}
+				out["r2_error"] = fmt.Sprintf("%v (%s)", r2Err, firstLine(res.Stderr, res.Stdout))
+			} else if res.ExitCode != 0 {
+				if engine == "r2" {
+					return mcpErrorResult(fmt.Sprintf("radare2 exited %d: %s", res.ExitCode, firstLine(res.Stderr, res.Stdout)))
+				}
+				out["r2_exit_code"] = res.ExitCode
+				out["r2_stderr"] = truncateStr(res.Stderr, 4096)
+			} else {
+				ranAny = true
+				out["r2_exit_code"] = res.ExitCode
+				out["r2_functions_json"] = truncateStr(res.Stdout, 16384)
+				if strings.TrimSpace(res.Stderr) != "" {
+					out["r2_stderr"] = truncateStr(res.Stderr, 2048)
+				}
+			}
 		}
 	}
+
+	if engine == "yara" || engine == "auto" {
+		if yaraBin == "" {
+			if engine == "yara" {
+				return mcpErrorResult("yara not detected on host")
+			}
+		} else {
+			matches, yErr := s.runEmbeddedYARA(ctx, full)
+			if yErr != nil {
+				if engine == "yara" {
+					return mcpErrorResult("yara scan failed: " + yErr.Error())
+				}
+				out["yara_error"] = yErr.Error()
+			} else {
+				ranAny = true
+				out["yara_matches"] = matches
+			}
+		}
+	}
+
+	if engine == "auto" && !ranAny && r2Bin == "" && yaraBin == "" {
+		return mcpErrorResult("neither radare2/r2 nor yara detected on host; use revlab-static sandbox tools (revlab_static_deobf_mba, revlab_static_deobf_dex_js, revlab_static_deobf_symbolic) or pass engine='sandbox_hint'")
+	}
+
 	return mcpJSONResult(out)
 }
 
@@ -842,6 +1112,7 @@ func (s *Server) toolEmulateUnicorn(ctx context.Context, rawArgs json.RawMessage
 	var a struct {
 		TaskID  string `json:"task_id"`
 		RelPath string `json:"rel_path"`
+		Arch    string `json:"arch"`
 		Offset  string `json:"offset"`
 		Stop    string `json:"stop"`
 		Vectors string `json:"vectors"`
@@ -853,26 +1124,37 @@ func (s *Server) toolEmulateUnicorn(ctx context.Context, rawArgs json.RawMessage
 	if err != nil {
 		return mcpErrorResult(err.Error())
 	}
-	snap := s.Snapshot()
-	if snap.PythonPath == "" || !snap.PythonModules["unicorn"] {
+	arch, err := normalizeUnicornArch(a.Arch)
+	if err != nil {
+		return mcpErrorResult(err.Error())
+	}
+	pyPath := s.resolveUnicornPython()
+	if pyPath == "" {
 		return mcpErrorResult("host Python with unicorn module not detected")
 	}
-	scriptPath := filepath.Join("revlab", "scripts", "emulate", "unicorn_arm64_template.py")
-	if _, err := os.Stat(scriptPath); err != nil {
-		return mcpErrorResult("unicorn template script not found: " + err.Error())
+
+	tmpDir, err := os.MkdirTemp("", "revlab-unicorn-mcp-*")
+	if err != nil {
+		return mcpErrorResult("create temp unicorn dir: " + err.Error())
 	}
-	args := []string{scriptPath, "--binary", full}
+	defer os.RemoveAll(tmpDir)
+	scriptPath := filepath.Join(tmpDir, "unicorn_runner.py")
+	if err := os.WriteFile(scriptPath, []byte(embeddedUnicornRunnerScript), 0o600); err != nil {
+		return mcpErrorResult("write embedded unicorn script: " + err.Error())
+	}
+
+	args := []string{scriptPath, "--binary", full, "--arch", arch}
 	if a.Offset != "" {
-		if !reSafeFlagArg.MatchString(a.Offset) {
-			return mcpErrorResult("invalid offset format")
+		if !reNonNegOffset.MatchString(strings.TrimSpace(a.Offset)) {
+			return mcpErrorResult("invalid offset format: expected non-negative hex or decimal integer")
 		}
-		args = append(args, "--offset", a.Offset)
+		args = append(args, "--offset", strings.TrimSpace(a.Offset))
 	}
 	if a.Stop != "" {
-		if !reSafeFlagArg.MatchString(a.Stop) {
-			return mcpErrorResult("invalid stop offset format")
+		if !reNonNegOffset.MatchString(strings.TrimSpace(a.Stop)) {
+			return mcpErrorResult("invalid stop offset format: expected non-negative hex or decimal integer")
 		}
-		args = append(args, "--stop", a.Stop)
+		args = append(args, "--stop", strings.TrimSpace(a.Stop))
 	}
 	if strings.TrimSpace(a.Vectors) != "" {
 		if !json.Valid([]byte(a.Vectors)) {
@@ -880,14 +1162,94 @@ func (s *Server) toolEmulateUnicorn(ctx context.Context, rawArgs json.RawMessage
 		}
 		args = append(args, "--vectors", a.Vectors)
 	}
-	res, err := s.runTool(ctx, ToolExecRequest{Binary: snap.PythonPath, Args: args, Timeout: 20 * time.Second})
+	res, err := s.runTool(ctx, ToolExecRequest{Binary: pyPath, Args: args, Timeout: 20 * time.Second})
 	if err != nil {
 		return mcpErrorResult("unicorn emulation failed: " + err.Error())
 	}
 	return mcpJSONResult(map[string]any{
+		"arch":      arch,
 		"exit_code": res.ExitCode,
 		"stdout":    truncateStr(res.Stdout, 16384),
 		"stderr":    truncateStr(res.Stderr, 4096),
+	})
+}
+
+func validateCustomToolArg(arg string) error {
+	if arg == "" || len(arg) > 128 {
+		return errors.New("extra_args entries must be 1..128 chars")
+	}
+	if strings.IndexFunc(arg, unicode.IsControl) >= 0 {
+		return errors.New("extra_args contains control character")
+	}
+	if strings.ContainsAny(arg, ";&|<>`$\"'*?!{}()") {
+		return fmt.Errorf("extra_args %q contains unsafe shell metacharacters", arg)
+	}
+	return nil
+}
+
+func (s *Server) toolCustomToolRun(ctx context.Context, rawArgs json.RawMessage) MCPToolCallResult {
+	var a struct {
+		ToolID    string   `json:"tool_id"`
+		TaskID    string   `json:"task_id"`
+		RelPath   string   `json:"rel_path"`
+		ExtraArgs []string `json:"extra_args"`
+	}
+	if err := json.Unmarshal(rawArgs, &a); err != nil {
+		return mcpErrorResult("invalid arguments: " + err.Error())
+	}
+	toolID := strings.TrimSpace(a.ToolID)
+	if !toolIDPattern.MatchString(toolID) {
+		return mcpErrorResult("invalid tool_id")
+	}
+	if len(a.ExtraArgs) > 16 {
+		return mcpErrorResult("extra_args exceeds maximum of 16 entries")
+	}
+	for _, arg := range a.ExtraArgs {
+		if err := validateCustomToolArg(arg); err != nil {
+			return mcpErrorResult(err.Error())
+		}
+	}
+	full, err := s.resolveTaskArtifact(a.TaskID, a.RelPath)
+	if err != nil {
+		return mcpErrorResult(err.Error())
+	}
+
+	snap := s.Snapshot()
+	var matched *CustomToolSpec
+	for i := range snap.CustomTools {
+		if snap.CustomTools[i].ID == toolID {
+			matched = &snap.CustomTools[i]
+			break
+		}
+	}
+	if matched == nil {
+		return mcpErrorResult(fmt.Sprintf("custom tool %q is not registered in tools.json custom_tools", toolID))
+	}
+	if !matched.ReadOnly {
+		return mcpErrorResult(fmt.Sprintf("custom tool %q is not marked read_only and cannot run via revlab_custom_tool_run", toolID))
+	}
+	if !matched.Available || matched.ResolvedPath == "" {
+		return mcpErrorResult(fmt.Sprintf("custom tool %q is unavailable: %s", toolID, firstNonEmpty(matched.Error, "not resolved")))
+	}
+
+	args := make([]string, 0, len(a.ExtraArgs)+1)
+	args = append(args, a.ExtraArgs...)
+	args = append(args, full)
+
+	res, err := s.runTool(ctx, ToolExecRequest{
+		Binary:  matched.ResolvedPath,
+		Args:    args,
+		Timeout: s.cfg.CommandTimeout,
+	})
+	if err != nil {
+		return mcpErrorResult(fmt.Sprintf("custom tool %q execution failed: %v", toolID, err))
+	}
+	return mcpJSONResult(map[string]any{
+		"tool_id":     toolID,
+		"exit_code":   res.ExitCode,
+		"duration_ms": res.DurationMs,
+		"stdout":      truncateStr(res.Stdout, 32768),
+		"stderr":      truncateStr(res.Stderr, 4096),
 	})
 }
 
@@ -968,7 +1330,9 @@ func (s *Server) toolDeviceExec(ctx context.Context, rawArgs json.RawMessage) MC
 			if err := validateActivityName(a.Activity); err != nil {
 				return mcpErrorResult(err.Error())
 			}
-			argv = []string{"-s", a.DeviceID, "shell", "am", "start", "-n", a.Package + "/" + a.Activity}
+			// Single-quote component so Android's /system/bin/sh does not expand '$' in inner class activities.
+			component := "'" + a.Package + "/" + a.Activity + "'"
+			argv = []string{"-s", a.DeviceID, "shell", "am", "start", "-n", component}
 		} else {
 			argv = []string{"-s", a.DeviceID, "shell", "monkey", "-p", a.Package, "-c", "android.intent.category.LAUNCHER", "1"}
 		}
@@ -1031,17 +1395,22 @@ func (s *Server) toolFridaRun(ctx context.Context, rawArgs json.RawMessage) MCPT
 	if a.TimeoutSec > 0 && a.TimeoutSec <= 60 {
 		timeout = time.Duration(a.TimeoutSec) * time.Second
 	}
+	targetFlag := "-N"
+	if reDecimalPID.MatchString(a.Target) {
+		targetFlag = "-p"
+	}
 	res, err := s.runTool(ctx, ToolExecRequest{
 		Binary:  fridaBin,
-		Args:    []string{"-D", a.DeviceID, "-n", a.Target, "-l", scriptPath, "-q"},
+		Args:    []string{"-D", a.DeviceID, targetFlag, a.Target, "-l", scriptPath, "-q"},
 		Timeout: timeout,
 	})
-	if err != nil {
+	if err != nil && !errors.Is(err, context.DeadlineExceeded) {
 		return mcpErrorResult("frida run failed: " + err.Error())
 	}
+	timedOut := res.TimedOut || errors.Is(err, context.DeadlineExceeded)
 	return mcpJSONResult(map[string]any{
 		"exit_code":        res.ExitCode,
-		"timed_out":        res.TimedOut,
+		"timed_out":        timedOut,
 		"frida_started":    ensureRes.Started,
 		"frida_server_pid": ensureRes.PID,
 		"stdout":           truncateStr(res.Stdout, 16384),

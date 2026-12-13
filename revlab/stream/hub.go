@@ -17,6 +17,7 @@
 package stream
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -122,7 +123,8 @@ func SplitDeviceKey(key string) (hostID, deviceID string) {
 }
 
 type subscriber struct {
-	ch chan []byte
+	ch       chan []byte
+	frameCap int
 }
 
 type device struct {
@@ -133,6 +135,9 @@ type device struct {
 	// lockGen invalidates expiry timers armed for an earlier TakeControl.
 	lockGen   uint64
 	lockTimer *time.Timer
+	// stateGen increments whenever the device stream is stopped so in-flight
+	// frames marshalling outside h.mu can never resurrect a stopped stream.
+	stateGen uint64
 
 	subs map[*subscriber]struct{}
 
@@ -234,37 +239,87 @@ func marshalStatus(st ControlState) []byte {
 	return b
 }
 
+func isStatusPayload(ev []byte) bool {
+	return bytes.HasPrefix(ev, []byte(`{"type":"status"`)) || bytes.HasPrefix(ev, []byte(`{"type":"error"`))
+}
+
 // fanoutLocked delivers ev to every subscriber without blocking.
 //
-// When a subscriber's buffer is full the OLDEST queued event is dropped to make
-// room. Every event is a full snapshot (a whole frame or the whole control
-// state), so the newest one always supersedes what was dropped — this is the
-// "latest frame wins" backpressure: the producer never waits on a viewer.
-func (h *Hub) fanoutLocked(d *device, ev []byte, skip *subscriber) {
+// Status events and video frames are managed in separate logical lanes:
+// high-FPS video frames drop only older video frames when a subscriber's ring
+// is full and NEVER evict a pending status event. When a newer status event
+// arrives while full, it replaces any older queued status snapshot and keeps
+// the newest frames intact.
+func (h *Hub) fanoutLocked(d *device, ev []byte, isStatus bool, skip *subscriber) {
 	for s := range d.subs {
 		if s == skip {
 			continue
 		}
+		// Fast path: room available in channel without eviction.
 		select {
 		case s.ch <- ev:
 			continue
 		default:
 		}
-		select {
-		case <-s.ch:
-		default:
+
+		// Slow consumer path: drain currently buffered items non-blockingly,
+		// preserve the latest status separately from the bounded video-frame
+		// ring, and re-enqueue so frames NEVER evict status events.
+		var latestStatus []byte
+		frames := make([][]byte, 0, s.frameCap+1)
+	drain:
+		for {
+			select {
+			case queued := <-s.ch:
+				if isStatusPayload(queued) {
+					latestStatus = queued
+				} else {
+					frames = append(frames, queued)
+				}
+			default:
+				break drain
+			}
 		}
-		select {
-		case s.ch <- ev:
-		default:
-			// The consumer refilled the slot between our two selects; the event
-			// it is about to read is just as fresh, so dropping this one is fine.
+
+		if isStatus {
+			latestStatus = ev
+			if len(frames) > s.frameCap {
+				frames = frames[len(frames)-s.frameCap:]
+			}
+		} else {
+			frames = append(frames, ev)
+			if len(frames) > s.frameCap {
+				frames = frames[len(frames)-s.frameCap:]
+			}
+		}
+
+		if latestStatus != nil {
+			select {
+			case s.ch <- latestStatus:
+			default:
+			}
+		}
+		for _, fr := range frames {
+			select {
+			case s.ch <- fr:
+			default:
+			}
 		}
 	}
 }
 
 func (h *Hub) broadcastStatusLocked(d *device, now time.Time) {
-	h.fanoutLocked(d, marshalStatus(h.snapshotLocked(d, now)), nil)
+	h.fanoutLocked(d, marshalStatus(h.snapshotLocked(d, now)), true, nil)
+}
+
+func (h *Hub) reapDeviceIfIdleLocked(key string, d *device) {
+	if len(d.subs) > 0 {
+		return
+	}
+	d.lastFrame = nil
+	if d.state.Holder != HolderOperator && d.lockTimer == nil {
+		delete(h.devices, key)
+	}
 }
 
 // Subscribe registers a live-view client for key. The channel first receives
@@ -274,7 +329,17 @@ func (h *Hub) Subscribe(key string) (<-chan []byte, func(), error) {
 	if key == "" {
 		return nil, nil, ErrEmptyKey
 	}
-	s := &subscriber{ch: make(chan []byte, h.cfg.SubscriberBuffer)}
+	frameCap := h.cfg.SubscriberBuffer
+	if frameCap < 1 {
+		frameCap = 1
+	}
+	// Allocate 1 dedicated slot for the status lane + frameCap slots for the
+	// video-frame ring so a pending status event can always coexist with full
+	// frame buffering.
+	s := &subscriber{
+		ch:       make(chan []byte, frameCap+1),
+		frameCap: frameCap,
+	}
 
 	h.mu.Lock()
 	if h.closed {
@@ -286,15 +351,15 @@ func (h *Hub) Subscribe(key string) (<-chan []byte, func(), error) {
 	h.expireIfDueLocked(d, now)
 	d.subs[s] = struct{}{}
 	// Status first so the UI knows dimensions/holder before painting a frame.
-	// The channel is new and private, so with buffer ≥2 neither send can
-	// block; with buffer 1 the frame is skipped and arrives with the next publish.
+	// The channel is new and private with capacity frameCap+1 >= 2, so neither
+	// initial send can block.
 	status := marshalStatus(h.snapshotLocked(d, now))
 	s.ch <- status
-	if d.lastFrame != nil && cap(s.ch) > 1 {
+	if d.lastFrame != nil {
 		s.ch <- d.lastFrame
 	}
 	// Existing viewers see the subscriber count change.
-	h.fanoutLocked(d, status, s)
+	h.fanoutLocked(d, status, true, s)
 	h.mu.Unlock()
 
 	var once sync.Once
@@ -306,7 +371,11 @@ func (h *Hub) Subscribe(key string) (<-chan []byte, func(), error) {
 				if _, still := dd.subs[s]; still {
 					delete(dd.subs, s)
 					close(s.ch)
-					h.broadcastStatusLocked(dd, h.cfg.Now())
+					if len(dd.subs) > 0 {
+						h.broadcastStatusLocked(dd, h.cfg.Now())
+					} else {
+						h.reapDeviceIfIdleLocked(key, dd)
+					}
 				}
 			}
 		})
@@ -329,6 +398,7 @@ func (h *Hub) PublishFrame(key string, f FrameEvent) error {
 		return ErrClosed
 	}
 	d := h.deviceLocked(key)
+	gen := d.stateGen
 	d.seq++
 	f.Seq = d.seq
 	f.Type = "frame"
@@ -350,38 +420,43 @@ func (h *Hub) PublishFrame(key string, f FrameEvent) error {
 	if h.closed {
 		return ErrClosed
 	}
-	d = h.deviceLocked(key)
-	h.expireIfDueLocked(d, now)
-	if f.Seq < d.lastSeq {
+	cur, ok := h.devices[key]
+	if !ok || cur != d || cur.stateGen != gen {
+		// Device was stopped or reaped while this frame was marshalling; drop
+		// the stale frame so it never resurrects a stopped stream.
+		return nil
+	}
+	h.expireIfDueLocked(cur, now)
+	if f.Seq < cur.lastSeq {
 		// A concurrent publisher already delivered a newer frame; showing this
 		// one now would make the screen jump backwards.
 		return nil
 	}
-	d.lastSeq = f.Seq
-	d.lastFrame = ev
+	cur.lastSeq = f.Seq
+	cur.lastFrame = ev
 
 	statusChanged := false
-	if !d.state.Running {
-		d.state.Running = true
+	if !cur.state.Running {
+		cur.state.Running = true
 		statusChanged = true
 	}
-	if f.Width > 0 && f.Height > 0 && (f.Width != d.state.Width || f.Height != d.state.Height) {
-		d.state.Width, d.state.Height = f.Width, f.Height
+	if f.Width > 0 && f.Height > 0 && (f.Width != cur.state.Width || f.Height != cur.state.Height) {
+		cur.state.Width, cur.state.Height = f.Width, f.Height
 		statusChanged = true
 	}
-	if d.fpsWindowStart.IsZero() {
-		d.fpsWindowStart = now
+	if cur.fpsWindowStart.IsZero() {
+		cur.fpsWindowStart = now
 	}
-	d.fpsCount++
-	if elapsed := now.Sub(d.fpsWindowStart); elapsed >= fpsWindow {
-		d.state.FPS = float64(int(float64(d.fpsCount)/elapsed.Seconds()*10+0.5)) / 10
-		d.fpsWindowStart = now
-		d.fpsCount = 0
+	cur.fpsCount++
+	if elapsed := now.Sub(cur.fpsWindowStart); elapsed >= fpsWindow {
+		cur.state.FPS = float64(int(float64(cur.fpsCount)/elapsed.Seconds()*10+0.5)) / 10
+		cur.fpsWindowStart = now
+		cur.fpsCount = 0
 	}
 	if statusChanged {
-		h.broadcastStatusLocked(d, now)
+		h.broadcastStatusLocked(cur, now)
 	}
-	h.fanoutLocked(d, ev, nil)
+	h.fanoutLocked(cur, ev, false, nil)
 	return nil
 }
 
@@ -429,6 +504,9 @@ func (h *Hub) expire(key string, gen uint64) {
 		return
 	}
 	h.expireIfDueLocked(d, h.cfg.Now())
+	if !d.state.Running {
+		h.reapDeviceIfIdleLocked(key, d)
+	}
 }
 
 // ReleaseControl hands the device back to the agent. Releasing a device that
@@ -448,7 +526,11 @@ func (h *Hub) ReleaseControl(key string) (ControlState, error) {
 		h.releaseLocked(d)
 		h.broadcastStatusLocked(d, now)
 	}
-	return h.snapshotLocked(d, now), nil
+	snap := h.snapshotLocked(d, now)
+	if !d.state.Running {
+		h.reapDeviceIfIdleLocked(key, d)
+	}
+	return snap, nil
 }
 
 // IsOperatorControlling reports whether a human currently holds key. An
@@ -507,7 +589,9 @@ func (h *Hub) UpdateState(key string, fn func(*ControlState)) (ControlState, err
 	d.state.Holder = holder
 	d.state.HostID, d.state.DeviceID = hostID, deviceID
 	if !d.state.Running {
-		// A stopped device has no current picture; don't replay a stale frame.
+		// A stopped device has no current picture; don't replay a stale frame
+		// and bump stateGen so in-flight frames cannot resurrect Running=true.
+		d.stateGen++
 		d.lastFrame = nil
 		d.state.FPS = 0
 		d.fpsWindowStart, d.fpsCount = time.Time{}, 0

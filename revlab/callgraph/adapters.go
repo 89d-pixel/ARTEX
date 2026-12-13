@@ -112,7 +112,7 @@ func ImportUnityIL2CPP(g *Graph, scriptJSON []byte) (*AdapterImportResult, error
 		})
 	}
 
-	methodByAddr := make(map[string]string, len(payload.ScriptMethod))
+	methodNameCounts := make(map[string]int, len(payload.ScriptMethod))
 	for _, m := range payload.ScriptMethod {
 		name := strings.TrimSpace(m.Name)
 		addr := string(m.Address)
@@ -122,8 +122,39 @@ func ImportUnityIL2CPP(g *Graph, scriptJSON []byte) (*AdapterImportResult, error
 		if name == "" {
 			name = "il2cpp_method_" + addr
 		}
+		methodNameCounts[sanitizeIDToken(name)]++
+	}
+
+	methodByAddr := make(map[string]string, len(payload.ScriptMethod))
+	seenMethodIDs := make(map[string]int, len(payload.ScriptMethod))
+	for idx, m := range payload.ScriptMethod {
+		name := strings.TrimSpace(m.Name)
+		addr := string(m.Address)
+		if name == "" && addr == "" {
+			continue
+		}
+		if name == "" {
+			name = "il2cpp_method_" + addr
+		}
+		normAddr := normalizeHexAddr(addr)
 		pkg := il2cppNamespace(name)
-		csID := "il2cpp:" + sanitizeIDToken(name)
+		baseTok := sanitizeIDToken(name)
+		csID := "il2cpp:" + baseTok
+		if methodNameCounts[baseTok] > 1 {
+			disambig := normAddr
+			if disambig == "" || disambig == "0x0" {
+				if sig := strings.TrimSpace(m.Signature); sig != "" {
+					disambig = sanitizeIDToken(sig)
+				} else {
+					disambig = fmt.Sprintf("ov%d", idx)
+				}
+			}
+			csID = csID + "@" + disambig
+		}
+		seenMethodIDs[csID]++
+		if seenMethodIDs[csID] > 1 {
+			csID = fmt.Sprintf("%s#%d", csID, seenMethodIDs[csID])
+		}
 		csNode := Node{
 			ID:   csID,
 			Name: name,
@@ -142,14 +173,14 @@ func ImportUnityIL2CPP(g *Graph, scriptJSON []byte) (*AdapterImportResult, error
 		nodes = append(nodes, csNode)
 		res.SymbolsImported++
 
-		if addr != "" {
-			nativeID := fmt.Sprintf("native:il2cpp!%s", addr)
+		if normAddr != "" && normAddr != "0x0" {
+			nativeID := fmt.Sprintf("native:il2cpp!%s", normAddr)
 			nativeNode := Node{
 				ID:   nativeID,
 				Name: name,
 				Lang: LangNative,
 				Pkg:  "libil2cpp.so",
-				Addr: addr,
+				Addr: normAddr,
 				Meta: map[string]any{
 					"layer":     string(LayerNative),
 					"source":    "adapter",
@@ -159,14 +190,15 @@ func ImportUnityIL2CPP(g *Graph, scriptJSON []byte) (*AdapterImportResult, error
 			}
 			nodes = append(nodes, nativeNode)
 			edges = append(edges,
-				Edge{SrcID: csID, DstID: nativeID, Kind: EdgeJNI, SampleArgs: "il2cpp_rva=" + addr},
+				Edge{SrcID: csID, DstID: nativeID, Kind: EdgeJNI, SampleArgs: "il2cpp_rva=" + normAddr},
 				Edge{SrcID: nativeID, DstID: il2cppModuleID, Kind: EdgeStatic},
 			)
-			methodByAddr[normalizeHexAddr(addr)] = nativeID
+			methodByAddr[normAddr] = nativeID
 		}
 	}
 
 	// Metadata method thunks -> native RVA bridges.
+	metaNameCounts := make(map[string]int, len(payload.ScriptMetadataMethod))
 	for _, mm := range payload.ScriptMetadataMethod {
 		name := strings.TrimSpace(mm.Name)
 		addr := string(mm.Address)
@@ -177,7 +209,29 @@ func ImportUnityIL2CPP(g *Graph, scriptJSON []byte) (*AdapterImportResult, error
 		if name == "" {
 			name = "meta_" + firstNonEmpty(addr, targetAddr)
 		}
-		bridgeID := "bridge:il2cpp!" + sanitizeIDToken(name)
+		metaNameCounts[sanitizeIDToken(name)]++
+	}
+	seenBridgeIDs := make(map[string]int, len(payload.ScriptMetadataMethod))
+	for idx, mm := range payload.ScriptMetadataMethod {
+		name := strings.TrimSpace(mm.Name)
+		addr := string(mm.Address)
+		targetAddr := string(mm.MethodAddress)
+		if name == "" && targetAddr == "" {
+			continue
+		}
+		if name == "" {
+			name = "meta_" + firstNonEmpty(addr, targetAddr)
+		}
+		baseTok := sanitizeIDToken(name)
+		bridgeID := "bridge:il2cpp!" + baseTok
+		if metaNameCounts[baseTok] > 1 {
+			disambig := firstNonEmpty(normalizeHexAddr(addr), normalizeHexAddr(targetAddr), fmt.Sprintf("ov%d", idx))
+			bridgeID = bridgeID + "@" + disambig
+		}
+		seenBridgeIDs[bridgeID]++
+		if seenBridgeIDs[bridgeID] > 1 {
+			bridgeID = fmt.Sprintf("%s#%d", bridgeID, seenBridgeIDs[bridgeID])
+		}
 		nodes = append(nodes, Node{
 			ID:   bridgeID,
 			Name: name,
@@ -193,24 +247,24 @@ func ImportUnityIL2CPP(g *Graph, scriptJSON []byte) (*AdapterImportResult, error
 		})
 		res.SymbolsImported++
 
-		if norm := normalizeHexAddr(targetAddr); norm != "" {
+		if norm := normalizeHexAddr(targetAddr); norm != "" && norm != "0x0" {
 			if targetID, ok := methodByAddr[norm]; ok {
-				edges = append(edges, Edge{SrcID: bridgeID, DstID: targetID, Kind: EdgeJNI, SampleArgs: "metadata_method=" + targetAddr})
+				edges = append(edges, Edge{SrcID: bridgeID, DstID: targetID, Kind: EdgeJNI, SampleArgs: "metadata_method=" + norm})
 			} else {
-				nativeID := "native:il2cpp!" + targetAddr
+				nativeID := "native:il2cpp!" + norm
 				nodes = append(nodes, Node{
 					ID:   nativeID,
 					Name: name,
 					Lang: LangNative,
 					Pkg:  "libil2cpp.so",
-					Addr: targetAddr,
+					Addr: norm,
 					Meta: map[string]any{
 						"layer":   string(LayerNative),
 						"source":  "adapter",
 						"adapter": "unity_il2cpp",
 					},
 				})
-				edges = append(edges, Edge{SrcID: bridgeID, DstID: nativeID, Kind: EdgeJNI, SampleArgs: "metadata_method=" + targetAddr})
+				edges = append(edges, Edge{SrcID: bridgeID, DstID: nativeID, Kind: EdgeJNI, SampleArgs: "metadata_method=" + norm})
 			}
 		}
 	}
@@ -229,7 +283,11 @@ func ImportUnityIL2CPP(g *Graph, scriptJSON []byte) (*AdapterImportResult, error
 			}
 		}
 	}
-	for bk, evs := range stringEvidence {
+	for _, bk := range AllBehaviorKinds() {
+		evs := stringEvidence[bk]
+		if len(evs) == 0 {
+			continue
+		}
 		sinkID := "sink:" + string(bk)
 		bm := behaviorCatalog[bk]
 		nodes = append(nodes, Node{
@@ -406,7 +464,7 @@ func ImportUnrealSDK(g *Graph, sdkJSON []byte) (*AdapterImportResult, error) {
 		}
 		clsID := "class:ue:" + sanitizeIDToken(clsName)
 		role := "UObject"
-		if cls.IsActor || strings.HasPrefix(clsName, "A") {
+		if cls.IsActor || isUnrealActorPrefix(clsName) || isUnrealActorPrefix(strings.TrimSpace(cls.Super)) {
 			role = "AActor"
 		}
 		nodes = append(nodes, Node{
@@ -459,6 +517,10 @@ func ImportUnrealSDK(g *Graph, sdkJSON []byte) (*AdapterImportResult, error) {
 
 	res.NodesAdded, res.EdgesAdded = g.Merge(nodes, edges)
 	return res, nil
+}
+
+func isUnrealActorPrefix(name string) bool {
+	return len(name) >= 2 && name[0] == 'A' && name[1] >= 'A' && name[1] <= 'Z'
 }
 
 func isUnrealServerRPC(name string, flags []string) bool {
@@ -773,87 +835,153 @@ func ExportToolBridge(g *Graph, tool string, symbols []BridgeSymbol) (*ToolBridg
 
 func renderToolBridgeScript(b *ToolBridgeBundle) string {
 	var sb strings.Builder
+	safeTargetID := stripControlChars(b.TargetID)
 	switch b.Tool {
 	case "ida":
 		sb.WriteString("# ARTEX RevLab -> IDA Pro Sync Script\n")
 		sb.WriteString("import idc\nimport ida_name\nimport ida_funcs\n\n")
-		fmt.Fprintf(&sb, "TARGET_ID = %q\n\n", b.TargetID)
+		fmt.Fprintf(&sb, "TARGET_ID = %s\n\n", pyStringLiteral(safeTargetID))
 		sb.WriteString("def apply_revlab_symbols():\n")
-		if len(b.Symbols) == 0 && len(b.Bookmarks) == 0 {
-			sb.WriteString("    pass\n")
-		}
+		emitted := false
 		for _, s := range b.Symbols {
+			semIdent := sanitizeCIdent(stripControlChars(s.SemanticName))
+			comment := stripControlChars(s.Comment)
+			origName := stripControlChars(s.OriginalName)
 			if s.Addr != "" {
-				fmt.Fprintf(&sb, "    ea = %s\n", pythonAddrExpr(s.Addr))
-				if s.SemanticName != "" {
-					fmt.Fprintf(&sb, "    idc.set_name(ea, %q, ida_name.SN_NOWARN | ida_name.SN_NOCHECK)\n", sanitizeCIdent(s.SemanticName))
+				addrExpr := pythonAddrExpr(s.Addr)
+				if addrExpr == "" {
+					fmt.Fprintf(&sb, "    # skipped invalid address for symbol %s\n", stripControlChars(firstNonEmpty(s.OriginalName, s.ID, s.SemanticName)))
+					continue
 				}
-				if s.Comment != "" {
-					fmt.Fprintf(&sb, "    idc.set_func_cmt(ea, %q, 0)\n", s.Comment)
+				emitted = true
+				fmt.Fprintf(&sb, "    ea = %s\n", addrExpr)
+				if semIdent != "" {
+					fmt.Fprintf(&sb, "    idc.set_name(ea, %s, ida_name.SN_NOWARN | ida_name.SN_NOCHECK)\n", pyStringLiteral(semIdent))
 				}
-			} else if s.OriginalName != "" && s.SemanticName != "" {
-				fmt.Fprintf(&sb, "    ea = idc.get_name_ea_simple(%q)\n", s.OriginalName)
-				fmt.Fprintf(&sb, "    if ea != idc.BADADDR:\n        idc.set_name(ea, %q, ida_name.SN_NOWARN | ida_name.SN_NOCHECK)\n", sanitizeCIdent(s.SemanticName))
+				if comment != "" {
+					fmt.Fprintf(&sb, "    idc.set_func_cmt(ea, %s, 0)\n", pyStringLiteral(comment))
+				}
+			} else if origName != "" && semIdent != "" {
+				emitted = true
+				fmt.Fprintf(&sb, "    ea = idc.get_name_ea_simple(%s)\n", pyStringLiteral(origName))
+				fmt.Fprintf(&sb, "    if ea != idc.BADADDR:\n        idc.set_name(ea, %s, ida_name.SN_NOWARN | ida_name.SN_NOCHECK)\n", pyStringLiteral(semIdent))
 			}
 		}
 		for _, bm := range b.Bookmarks {
-			fmt.Fprintf(&sb, "    idc.set_cmt(%s, %q, 0)\n", pythonAddrExpr(bm.Addr), fmt.Sprintf("[RevLab:%s] %s %s", bm.Category, bm.Label, bm.Comment))
+			addrExpr := pythonAddrExpr(bm.Addr)
+			if addrExpr == "" {
+				fmt.Fprintf(&sb, "    # skipped invalid bookmark address for %s\n", stripControlChars(bm.Label))
+				continue
+			}
+			emitted = true
+			text := stripControlChars(fmt.Sprintf("[RevLab:%s] %s %s", bm.Category, bm.Label, bm.Comment))
+			fmt.Fprintf(&sb, "    idc.set_cmt(%s, %s, 0)\n", addrExpr, pyStringLiteral(text))
+		}
+		if !emitted {
+			sb.WriteString("    pass\n")
 		}
 		sb.WriteString("\nif __name__ == '__main__':\n    apply_revlab_symbols()\n")
 
 	case "ghidra":
 		sb.WriteString("# ARTEX RevLab -> Ghidra Sync Script (Jython/PyGhidra)\n")
 		sb.WriteString("from ghidra.program.model.symbol import SourceType\n\n")
-		fmt.Fprintf(&sb, "# Target: %s\n", b.TargetID)
+		fmt.Fprintf(&sb, "# Target: %s\n", safeTargetID)
 		sb.WriteString("sym_table = currentProgram.getSymbolTable()\n")
 		sb.WriteString("bm_mgr = currentProgram.getBookmarkManager()\n\n")
 		for _, s := range b.Symbols {
 			if s.Addr != "" {
-				fmt.Fprintf(&sb, "addr = toAddr(%q)\n", s.Addr)
-				if s.SemanticName != "" {
-					fmt.Fprintf(&sb, "sym_table.createLabel(addr, %q, SourceType.USER_DEFINED)\n", sanitizeCIdent(s.SemanticName))
+				addrExpr := pythonAddrExpr(s.Addr)
+				if addrExpr == "" {
+					fmt.Fprintf(&sb, "# skipped invalid address for symbol %s\n", stripControlChars(firstNonEmpty(s.OriginalName, s.ID, s.SemanticName)))
+					continue
 				}
-				if s.Comment != "" {
-					fmt.Fprintf(&sb, "setPlateComment(addr, %q)\n", s.Comment)
+				fmt.Fprintf(&sb, "addr = toAddr(%s)\n", pyStringLiteral(addrExpr))
+				if semIdent := sanitizeCIdent(stripControlChars(s.SemanticName)); semIdent != "" {
+					fmt.Fprintf(&sb, "sym_table.createLabel(addr, %s, SourceType.USER_DEFINED)\n", pyStringLiteral(semIdent))
+				}
+				if comment := stripControlChars(s.Comment); comment != "" {
+					fmt.Fprintf(&sb, "setPlateComment(addr, %s)\n", pyStringLiteral(comment))
 				}
 			}
 		}
 		for _, bm := range b.Bookmarks {
-			fmt.Fprintf(&sb, "bm_mgr.setBookmark(toAddr(%q), 'Analysis', %q, %q)\n", bm.Addr, firstNonEmpty(bm.Category, "RevLab"), firstNonEmpty(bm.Comment, bm.Label))
+			addrExpr := pythonAddrExpr(bm.Addr)
+			if addrExpr == "" {
+				fmt.Fprintf(&sb, "# skipped invalid bookmark address for %s\n", stripControlChars(bm.Label))
+				continue
+			}
+			cat := stripControlChars(firstNonEmpty(bm.Category, "RevLab"))
+			desc := stripControlChars(firstNonEmpty(bm.Comment, bm.Label))
+			fmt.Fprintf(&sb, "bm_mgr.setBookmark(toAddr(%s), 'Analysis', %s, %s)\n",
+				pyStringLiteral(addrExpr), pyStringLiteral(cat), pyStringLiteral(desc))
 		}
 
 	case "jadx":
 		sb.WriteString("# ARTEX RevLab -> JADX Rename Mapping (.jobf compatible)\n")
-		fmt.Fprintf(&sb, "# Target: %s\n", b.TargetID)
+		fmt.Fprintf(&sb, "# Target: %s\n", safeTargetID)
 		for _, s := range b.Symbols {
-			orig := firstNonEmpty(s.OriginalName, s.ID)
-			if orig != "" && s.SemanticName != "" {
-				fmt.Fprintf(&sb, "m %s = %s\n", orig, sanitizeCIdent(s.SemanticName))
+			orig := stripControlChars(firstNonEmpty(s.OriginalName, s.ID))
+			semIdent := sanitizeCIdent(stripControlChars(s.SemanticName))
+			if orig != "" && semIdent != "" {
+				fmt.Fprintf(&sb, "m %s = %s\n", orig, semIdent)
 			}
-			if s.Comment != "" {
-				fmt.Fprintf(&sb, "# comment %s: %s\n", orig, strings.ReplaceAll(s.Comment, "\n", " "))
+			if comment := stripControlChars(s.Comment); comment != "" {
+				fmt.Fprintf(&sb, "# comment %s: %s\n", orig, comment)
 			}
 		}
 	}
 	return sb.String()
 }
 
+// stripControlChars removes CR/LF/NUL/control characters and Unicode line
+// separators so untrusted metadata can never break out of single-line comments
+// or mapping lines.
+func stripControlChars(s string) string {
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch {
+		case r == '\r' || r == '\n' || r == '\t' || r == '\u2028' || r == '\u2029':
+			b.WriteByte(' ')
+		case r < 0x20 || r == 0x7f:
+			continue
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// pyStringLiteral safely quotes a string as a Python string literal with all
+// control characters and quotes escaped.
+func pyStringLiteral(s string) string {
+	return strconv.Quote(stripControlChars(s))
+}
+
 func pythonAddrExpr(addr string) string {
-	norm := normalizeHexAddr(addr)
-	if norm != "" {
+	if norm := normalizeHexAddr(addr); norm != "" {
 		return norm
 	}
-	return fmt.Sprintf("int(%q, 0)", addr)
+	trimmed := strings.TrimSpace(addr)
+	if trimmed != "" {
+		if v, err := strconv.ParseUint(trimmed, 10, 64); err == nil {
+			return fmt.Sprintf("0x%x", v)
+		}
+	}
+	return ""
 }
 
 func bridgeSymbolKey(s BridgeSymbol) string {
-	if id := strings.TrimSpace(s.ID); id != "" {
+	if id := NormalizeNodeID(s.ID); id != "" {
 		return "id:" + id
 	}
 	if addr := normalizeHexAddr(s.Addr); addr != "" {
 		return "addr:" + addr
 	}
-	return "name:" + strings.TrimSpace(s.OriginalName)
+	return "name:" + NormalizeJNIDescriptor(strings.TrimSpace(s.OriginalName))
 }
 
 // PreviewToolBridgeImport compares incoming symbols against existing mappings
@@ -876,19 +1004,19 @@ func PreviewToolBridgeImport(existing []BridgeSymbol, incoming ToolBridgeBundle)
 	// Build multi-key lookup into existing symbols (ID, normalized Addr, OriginalName).
 	byKey := make(map[string]BridgeSymbol, len(existing)*2)
 	for _, ex := range existing {
-		if id := strings.TrimSpace(ex.ID); id != "" {
+		if id := NormalizeNodeID(ex.ID); id != "" {
 			byKey["id:"+id] = ex
 		}
 		if addr := normalizeHexAddr(ex.Addr); addr != "" {
 			byKey["addr:"+addr] = ex
 		}
-		if orig := strings.TrimSpace(ex.OriginalName); orig != "" {
+		if orig := NormalizeJNIDescriptor(strings.TrimSpace(ex.OriginalName)); orig != "" {
 			byKey["name:"+orig] = ex
 		}
 	}
 
 	findExisting := func(inc BridgeSymbol) (BridgeSymbol, string, bool) {
-		if id := strings.TrimSpace(inc.ID); id != "" {
+		if id := NormalizeNodeID(inc.ID); id != "" {
 			if ex, ok := byKey["id:"+id]; ok {
 				return ex, "id:" + id, true
 			}
@@ -898,7 +1026,7 @@ func PreviewToolBridgeImport(existing []BridgeSymbol, incoming ToolBridgeBundle)
 				return ex, "addr:" + addr, true
 			}
 		}
-		if orig := strings.TrimSpace(inc.OriginalName); orig != "" {
+		if orig := NormalizeJNIDescriptor(strings.TrimSpace(inc.OriginalName)); orig != "" {
 			if ex, ok := byKey["name:"+orig]; ok {
 				return ex, "name:" + orig, true
 			}

@@ -11,9 +11,9 @@ import (
 	"github.com/Autumn-27/artex/revlab"
 )
 
-func TestCapabilityMatrixEvidence(t *testing.T) {
+func TestCapabilityMatrixEvidenceAndCollapse(t *testing.T) {
 	snap := ProbeResult{
-		Host:          revlab.HostNode{Tools: []string{"adb", "frida", "jadx", "ida"}},
+		Host:          revlab.HostNode{Tools: []string{"adb", "frida", "aapt2", "neverd", "ghidra", "radare2", "ida"}},
 		ToolErrors:    map[string]string{"ida": "not found"},
 		PythonPath:    "/local/python",
 		PythonModules: map[string]bool{"frida": false, "unicorn": true},
@@ -24,42 +24,75 @@ func TestCapabilityMatrixEvidence(t *testing.T) {
 	if !m.ProbedAt.Equal(snap.ProbedAt) {
 		t.Fatal("lost probe timestamp")
 	}
-	seen := map[string]bool{}
+	seen := map[string]CapabilityRow{}
 	for _, r := range m.Rows {
-		key := strings.Join([]string{r.Platform, r.Format, r.Arch, r.Capability}, "/")
-		if seen[key] || r.Tools == nil || r.MissingTools == nil {
-			t.Fatalf("duplicate or incomplete row: %+v", r)
+		key := strings.Join([]string{r.Platform, r.Format, r.Capability}, "/")
+		if _, dup := seen[key]; dup {
+			t.Fatalf("expected collapsed single row per (platform,format,capability), got duplicate: %+v", r)
 		}
-		seen[key] = true
-		want := "unavailable"
+		if r.Tools == nil || r.MissingTools == nil {
+			t.Fatalf("incomplete row: %+v", r)
+		}
+		// Ensure non-hostd tools like il2cppdumper/jadx are not listed.
+		for _, tool := range append(append([]string{}, r.Tools...), r.MissingTools...) {
+			if tool == "il2cppdumper" || tool == "cpp2il" || tool == "jadx" || tool == "androguard" {
+				t.Fatalf("row %s lists tool %q not executed by hostd: %+v", key, tool, r)
+			}
+		}
+		seen[key] = r
 		switch r.Capability {
 		case "device_inventory":
-			want = "verified"
+			if r.Status != "verified" {
+				t.Errorf("%s = %s, want verified", key, r.Status)
+			}
 		case "unicorn_emulation":
-			want = "preview_only"
+			if r.Status != "available" {
+				t.Errorf("%s = %s, want available", key, r.Status)
+			}
+			if r.Arch != "arm64/arm/x86_64/x86" || !slices.Equal(r.Arches, []string{"arm64", "arm", "x86_64", "x86"}) {
+				t.Errorf("unicorn arches not collapsed: arch=%q arches=%v", r.Arch, r.Arches)
+			}
+			if r.Tool != "unicorn" {
+				t.Errorf("unicorn tool = %q, want unicorn", r.Tool)
+			}
 		case "frida_attach":
-			if !slices.Equal(r.MissingTools, []string{"frida_python"}) {
+			if r.Status != "unavailable" || !slices.Equal(r.MissingTools, []string{"frida_python"}) {
 				t.Errorf("CLI mistaken for Python support: %+v", r)
 			}
+		case "frida_spawn":
+			if r.Status != "unavailable" {
+				t.Errorf("%s = %s, want unavailable", key, r.Status)
+			}
 		case "static_analysis":
-			if r.Format == "apk" || r.Format == "dex" {
-				want = "available"
+			if r.Status != "available" {
+				t.Errorf("%s = %s, want available", key, r.Status)
 			}
 		}
-		if r.Status != want {
-			t.Errorf("%s = %s, want %s", key, r.Status, want)
-		}
 	}
-	for _, key := range []string{
-		"android/apk/any/static_analysis", "android/dex/dalvik/static_analysis", "android/so/arm/static_analysis",
-		"ios/ipa/arm64/static_analysis", "ios/mach-o/arm64/static_analysis", "windows/pe/x86/static_analysis",
-		"windows/dll/x86_64/static_analysis", "linux/elf/arm64/static_analysis", "macos/mach-o/x86_64/static_analysis",
-		"unity/il2cpp/any/static_analysis", "offline/raw/arm/unicorn_emulation", "android/device/any/device_inventory",
-		"android/java/any/frida_attach", "android/native/any/frida_spawn",
-	} {
-		if !seen[key] {
-			t.Errorf("missing row %s", key)
-		}
+
+	// Verify collapsed native static rows include neverd, exclude errored ida, and collapse arches.
+	soRow, ok := seen["android/so/static_analysis"]
+	if !ok {
+		t.Fatalf("missing android/so/static_analysis row")
+	}
+	if soRow.Arch != "arm64/arm/x86_64/x86" || !slices.Equal(soRow.Arches, []string{"arm64", "arm", "x86_64", "x86"}) {
+		t.Fatalf("android/so arches = %q / %v, want collapsed 4 arches", soRow.Arch, soRow.Arches)
+	}
+	if !slices.Equal(soRow.Tools, []string{"ghidra", "neverd", "radare2"}) || soRow.Tool != "ghidra, neverd, radare2" {
+		t.Fatalf("android/so tools = %v (%q), want [ghidra neverd radare2]", soRow.Tools, soRow.Tool)
+	}
+
+	peRow := seen["windows/pe/static_analysis"]
+	if peRow.Arch != "arm64/x86_64/x86" || !slices.Equal(peRow.Arches, []string{"arm64", "x86_64", "x86"}) {
+		t.Fatalf("windows/pe arches = %q / %v, want arm64/x86_64/x86", peRow.Arch, peRow.Arches)
+	}
+	macRow := seen["macos/mach-o/static_analysis"]
+	if macRow.Arch != "arm64/x86_64" || !slices.Equal(macRow.Arches, []string{"arm64", "x86_64"}) {
+		t.Fatalf("macos/mach-o arches = %q / %v, want arm64/x86_64", macRow.Arch, macRow.Arches)
+	}
+	apkRow := seen["android/apk/static_analysis"]
+	if !slices.Equal(apkRow.Tools, []string{"aapt2", "neverd"}) || apkRow.Tool != "aapt2, neverd" {
+		t.Fatalf("android/apk tools = %v (%q), want [aapt2 neverd]", apkRow.Tools, apkRow.Tool)
 	}
 }
 

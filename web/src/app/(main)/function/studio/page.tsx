@@ -5,35 +5,62 @@ import { Suspense, useEffect, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 
-import { ArrowRightIcon, BinaryIcon } from "lucide-react";
+import { AlertTriangleIcon, ArrowRightIcon, BinaryIcon, RefreshCwIcon } from "lucide-react";
 
 import { listTargets } from "@/components/revlab/api";
 import { targetLabel } from "@/components/revlab/device-meta";
 import { Studio } from "@/components/studio/studio";
 import { Button } from "@/components/ui/button";
+import { t } from "@/i18n";
+
+type TargetLookupState =
+  | { id: string; status: "loading" }
+  | { id: string; status: "resolved"; name: string }
+  | { id: string; status: "not_found" }
+  | { id: string; status: "error"; error: string };
 
 function ResearchStudio() {
-  const id = useSearchParams().get("target");
-  const [selection, setSelection] = useState<{ id: string; name?: string }>();
+  const rawId = useSearchParams().get("target");
+  const id = rawId?.trim() || null;
+  const [lookup, setLookup] = useState<TargetLookupState | undefined>();
+  const [retryNonce, setRetryNonce] = useState(0);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: retryNonce is an explicit retry trigger
   useEffect(() => {
-    if (!id) return;
+    if (!id) {
+      setLookup(undefined);
+      return;
+    }
     let disposed = false;
+    setLookup({ id, status: "loading" });
     void listTargets()
       .then((targets) => {
+        if (disposed) return;
         const target = targets.find((item) => item.id === id);
-        if (!disposed) setSelection({ id, name: target && targetLabel(target) });
+        if (target) {
+          setLookup({ id, status: "resolved", name: targetLabel(target) });
+        } else {
+          setLookup({ id, status: "not_found" });
+        }
       })
-      .catch(() => {
-        if (!disposed) setSelection({ id });
+      .catch((err: unknown) => {
+        if (disposed) return;
+        const message = err instanceof Error && err.message.trim() ? err.message : t("Network or service unavailable");
+        setLookup({ id, status: "error", error: message });
       });
     return () => {
       disposed = true;
     };
-  }, [id]);
-  const selected = selection?.id === id ? selection : undefined;
-  const revlabHref = selected?.name
-    ? `/function/revlab?view=workspace&project=${encodeURIComponent(selected.id)}&sub=research`
+  }, [id, retryNonce]);
+
+  const currentLookup = id && lookup?.id === id ? lookup : undefined;
+  const resolvedName = currentLookup?.status === "resolved" ? currentLookup.name : undefined;
+  const revlabHref = id
+    ? `/function/revlab?target=${encodeURIComponent(id)}&view=workspace&project=${encodeURIComponent(id)}&sub=research`
     : "/function/revlab";
+  let backLabel = t("Open RevLab Reverse Workbench");
+  if (resolvedName) backLabel = t("Back to “{name}” Workbench", { name: resolvedName });
+  else if (id) backLabel = t("Back to sample {id} Workbench", { id });
 
   return (
     <div className="flex min-w-0 flex-1 flex-col gap-2">
@@ -41,22 +68,61 @@ function ResearchStudio() {
         <div className="flex min-w-0 items-center gap-2 text-muted-foreground">
           <BinaryIcon className="size-4 shrink-0 text-indigo-500" />
           <span className="truncate">
-            离线研究笔记草稿本（导出 JSON 后可在 RevLab 项目的「研究线与证据目录」一键导入服务端持久化）
+            {t(
+              "Offline research scratchpad (export JSON and import it into RevLab Research Lines for server persistence)",
+            )}
           </span>
         </div>
         <Button asChild size="sm" variant="outline" className="h-7 shrink-0 text-xs">
           <Link href={revlabHref}>
-            {selected?.name ? `回到「${selected.name}」主工作台` : "进入 RevLab 逆向主工作台"}
+            {backLabel}
             <ArrowRightIcon className="size-3.5" />
           </Link>
         </Button>
       </div>
-      {selected && !selected.name && (
-        <p role="status" className="text-sm text-amber-700 dark:text-amber-400">
-          无法确认样本，当前笔记不会自动关联。
-        </p>
+      {currentLookup?.status === "error" && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300"
+        >
+          <span className="flex min-w-0 items-center gap-1.5">
+            <AlertTriangleIcon className="size-3.5 shrink-0" />
+            <span className="min-w-0 break-words">
+              {t(
+                "Failed to fetch sample name ({error}). The workbench link still points to sample {id}; notes will not auto-bind.",
+                { error: currentLookup.error, id: id ?? "" },
+              )}
+            </span>
+          </span>
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-6 shrink-0 gap-1 px-2 text-[11px]"
+            onClick={() => setRetryNonce((n) => n + 1)}
+          >
+            <RefreshCwIcon className="size-3" />
+            {t("Retry sample lookup")}
+          </Button>
+        </div>
       )}
-      <Studio targetId={selected?.name ? selected.id : undefined} targetName={selected?.name} />
+      {currentLookup?.status === "not_found" && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300"
+        >
+          <span>{t("Could not verify sample ({id}); notes will not auto-bind.", { id: id ?? "" })}</span>
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-6 shrink-0 gap-1 px-2 text-[11px]"
+            onClick={() => setRetryNonce((n) => n + 1)}
+          >
+            <RefreshCwIcon className="size-3" />
+            {t("Re-check")}
+          </Button>
+        </div>
+      )}
+      <Studio targetId={resolvedName && id ? id : undefined} targetName={resolvedName} />
     </div>
   );
 }

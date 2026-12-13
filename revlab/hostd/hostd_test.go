@@ -614,16 +614,17 @@ func TestProbeRevlabStaticImage(t *testing.T) {
 	}
 	var gotArgv []string
 	var gotTimeout time.Duration
-	hit := func(_ context.Context, req ToolExecRequest) (ToolExecResult, error) {
+	hitHeavy := func(_ context.Context, req ToolExecRequest) (ToolExecResult, error) {
 		gotArgv = append([]string{req.Binary}, req.Args...)
 		gotTimeout = req.Timeout
-		return ToolExecResult{Stdout: "sha256:3f1c0ffee\n"}, nil
+		return ToolExecResult{Stdout: "sha256:3f1c0ffee|1\n"}, nil
 	}
 	acc := newAcc()
-	if !probeRevlabStaticImage(context.Background(), acc, "/usr/local/bin/docker", hit) {
-		t.Fatal("image present but not reported")
+	if !probeRevlabStaticImage(context.Background(), acc, "/usr/local/bin/docker", hitHeavy) {
+		t.Fatal("heavy image present but not reported")
 	}
-	if strings.Join(gotArgv, " ") != "/usr/local/bin/docker image inspect --format {{.Id}} artex-mcp-revlab-static:local" || gotTimeout != 3*time.Second {
+	wantArgv := `/usr/local/bin/docker image inspect --format {{.Id}}|{{index .Config.Labels "org.artex.revlab.heavy"}} artex-mcp-revlab-static:local`
+	if strings.Join(gotArgv, " ") != wantArgv || gotTimeout != 3*time.Second {
 		t.Fatalf("argv = %q timeout = %v", gotArgv, gotTimeout)
 	}
 	if _, ok := acc.tools["angr"]; !ok || acc.paths["revlab-static-docker"] != "docker://artex-mcp-revlab-static:local" {
@@ -636,6 +637,26 @@ func TestProbeRevlabStaticImage(t *testing.T) {
 	for _, c := range rep.Checks {
 		if c.ID == "revlab-static-docker" && (c.Status != revlab.CheckOK || c.DetectedPath != "docker://artex-mcp-revlab-static:local") {
 			t.Fatalf("revlab-static-docker check = %+v", c)
+		}
+	}
+
+	// Light image (heavy=0 or unlabeled) must NOT mark angr ready.
+	for name, out := range map[string]string{
+		"light image heavy=0": "sha256:3f1c0ffee|0\n",
+		"unlabeled image":     "sha256:3f1c0ffee|<no value>\n",
+	} {
+		lightAcc := newAcc()
+		runLight := func(_ context.Context, _ ToolExecRequest) (ToolExecResult, error) {
+			return ToolExecResult{Stdout: out}, nil
+		}
+		if probeRevlabStaticImage(context.Background(), lightAcc, "/usr/bin/docker", runLight) {
+			t.Errorf("%s: should not report angr ready", name)
+		}
+		if _, ok := lightAcc.tools["angr"]; ok {
+			t.Errorf("%s: angr should not be in tools", name)
+		}
+		if lightAcc.paths["revlab-static-docker"] != "docker://artex-mcp-revlab-static:local" {
+			t.Errorf("%s: expected revlab-static-docker path recorded", name)
 		}
 	}
 
@@ -655,7 +676,7 @@ func TestProbeRevlabStaticImage(t *testing.T) {
 			t.Errorf("%s: reported image", name)
 		}
 	}
-	if probeRevlabStaticImage(context.Background(), newAcc(), "", hit) {
+	if probeRevlabStaticImage(context.Background(), newAcc(), "", hitHeavy) {
 		t.Fatal("no docker CLI must not report the image")
 	}
 }

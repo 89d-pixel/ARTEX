@@ -17,6 +17,8 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -84,6 +86,10 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	if parentPID := parseParentPID(os.Getenv("REVLAB_PARENT_PID")); parentPID > 1 {
+		go watchParentPID(ctx, stop, parentPID)
+	}
 
 	if u := strings.TrimSpace(*registerURL); u != "" {
 		if strings.TrimSpace(*registerToken) == "" {
@@ -233,4 +239,56 @@ func splitList(raw string) []string {
 		}
 	}
 	return out
+}
+
+func parseParentPID(raw string) int {
+	pid, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || pid <= 1 {
+		return 0
+	}
+	return pid
+}
+
+// watchParentPID exits revlab-hostd if the launching desktop process dies
+// unexpectedly (e.g. SIGKILL / crash), avoiding orphaned hostd processes holding
+// the listen port.
+func watchParentPID(ctx context.Context, stop context.CancelFunc, parentPID int) {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if !isParentProcessAlive(parentPID) {
+				log.Printf("[revlab-hostd] parent process (pid=%d) is gone; shutting down", parentPID)
+				stop()
+				return
+			}
+		}
+	}
+}
+
+func isParentProcessAlive(parentPID int) bool {
+	if runtime.GOOS != "windows" {
+		if os.Getppid() == 1 {
+			return false
+		}
+		proc, err := os.FindProcess(parentPID)
+		if err != nil {
+			return false
+		}
+		err = proc.Signal(syscall.Signal(0))
+		if err != nil && !errors.Is(err, syscall.EPERM) {
+			return false
+		}
+		return true
+	}
+	// On Windows, os.FindProcess calls OpenProcess and fails once the PID exits.
+	proc, err := os.FindProcess(parentPID)
+	if err != nil {
+		return false
+	}
+	_ = proc.Release()
+	return true
 }

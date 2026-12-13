@@ -102,6 +102,7 @@ import type {
   DoctorReport,
   RevlabBusinessProject,
   RevlabDevice,
+  RevlabDiffOverlay,
   RevlabHost,
   RevlabIDELayoutPreset,
   RevlabProjectTask,
@@ -127,7 +128,7 @@ import {
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { useQueryState } from "@/hooks/use-query-state";
-import { intlLocale, locale, t } from "@/i18n";
+import { intlLocale, t } from "@/i18n";
 import { MOCK } from "@/lib/mock/enabled";
 import { updateQuery } from "@/lib/navigation";
 import { cn } from "@/lib/utils";
@@ -148,6 +149,7 @@ type WorkspaceSub = (typeof SUBS)[number];
 
 const LS_LAST_PROJECT = "revlab:last_project_id";
 const LS_LAST_SUB = "revlab:project_sub";
+const LS_LAST_BP = "revlab:last_business_project_id";
 // Device bindings for servers without PATCH /targets/{id}; the server copy wins once it exists.
 const LS_LOCAL_BINDINGS = "revlab:project_devices";
 
@@ -247,6 +249,7 @@ export default function RevlabPage() {
   const [viewParam] = useQueryState("view", "projects", VIEWS);
   const [projectParam] = useQueryState("project", "");
   const [subParam] = useQueryState("sub", "overview", SUBS);
+  const [bpParam] = useQueryState("bp", "");
   const view = viewParam as View;
   const sub = subParam as WorkspaceSub;
 
@@ -255,7 +258,7 @@ export default function RevlabPage() {
   const [devicesDirect, setDevicesDirect] = React.useState<RevlabDevice[]>([]);
   const [rawTargets, setRawTargets] = React.useState<RevlabTarget[]>([]);
   const [businessProjects, setBusinessProjects] = React.useState<RevlabBusinessProject[]>([]);
-  const [activeBusinessProjectId, setActiveBusinessProjectId] = React.useState<string | null>(null);
+  const [activeBusinessProjectId, setActiveBusinessProjectId] = React.useState<string | null>(bpParam || null);
   const [attachToBusinessProjectId, setAttachToBusinessProjectId] = React.useState<string | null>(null);
   const [tools, setTools] = React.useState<RevlabTool[]>([]);
   const [loaded, setLoaded] = React.useState(false);
@@ -280,11 +283,62 @@ export default function RevlabPage() {
   // A poll that started before a delete may still return the deleted target.
   const deletedIds = React.useRef(new Set<string>());
   const dragDepth = React.useRef(0);
+  // P1-09: Per-resource monotonic request-seq guards so older overlapping 15s polls
+  // NEVER clobber fresher manual refresh data.
+  const loadSeqRef = React.useRef<Record<LoadKey, number>>({
+    status: 0,
+    hosts: 0,
+    devices: 0,
+    targets: 0,
+    catalog: 0,
+  });
+  const loadCallSeqRef = React.useRef(0);
+  const doctorSeqRef = React.useRef(0);
+  const bpInitialMountRef = React.useRef(true);
 
+  const selectBusinessProject = React.useCallback((nextId: string | null) => {
+    const normalized = nextId?.trim() || null;
+    setActiveBusinessProjectId(normalized);
+    lsSet(LS_LAST_BP, normalized);
+    updateQuery({ bp: normalized }, "replace");
+  }, []);
+
+  // Restore local preferences and LS_LAST_BP ONLY on initial mount (not on browser Back).
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentionally runs once on initial mount.
   React.useEffect(() => {
     setLastProjectId(lsGet(LS_LAST_PROJECT));
     setLocalBindings(readLocalBindings());
+    if (!bpParam) {
+      const savedBp = lsGet(LS_LAST_BP);
+      if (savedBp) setActiveBusinessProjectId(savedBp);
+    }
+    bpInitialMountRef.current = false;
   }, []);
+
+  React.useEffect(() => {
+    if (bpParam) {
+      setActiveBusinessProjectId(bpParam);
+      lsSet(LS_LAST_BP, bpParam);
+    } else if (!bpInitialMountRef.current) {
+      setActiveBusinessProjectId(null);
+    }
+  }, [bpParam]);
+
+  // Clear deleted/invalid ?bp= or stored business project ID once businessProjects have loaded.
+  React.useEffect(() => {
+    if (!loaded || errors.targets || !activeBusinessProjectId) return;
+    if (!businessProjects.some((bp) => bp.id === activeBusinessProjectId)) {
+      selectBusinessProject(null);
+    }
+  }, [loaded, errors.targets, activeBusinessProjectId, businessProjects, selectBusinessProject]);
+
+  // If the user opened /function/revlab?view=projects&project=<bpId> directly, adopt it as business project.
+  React.useEffect(() => {
+    if (!loaded || bpParam || view !== "projects" || !projectParam) return;
+    if (businessProjects.some((bp) => bp.id === projectParam)) {
+      selectBusinessProject(projectParam);
+    }
+  }, [loaded, bpParam, view, projectParam, businessProjects, selectBusinessProject]);
 
   // /revlab/devices does not report proxy state, so a successful proxy toggle is
   // remembered here; otherwise the next poll would flip the card back to "Direct".
@@ -312,59 +366,108 @@ export default function RevlabPage() {
   // The "current project" pill stays visible on infrastructure tabs.
   const currentProject = projects.find((p) => p.id === (projectParam || lastProjectId));
 
-  const load = React.useCallback(async (opts?: { withCatalog?: boolean }) => {
+  const load = React.useCallback(async (opts?: { withCatalog?: boolean }): Promise<boolean> => {
     if (MOCK) {
       setLoaded(true);
-      return;
+      return true;
     }
+    const callSeq = ++loadCallSeqRef.current;
     setRefreshing(true);
     const fresh: { hosts?: RevlabHost[] } = {};
-    const jobs: Array<[LoadKey, () => Promise<void>]> = [
-      ["status", async () => setStatus(await getStatus())],
+    const seqs: Partial<Record<LoadKey, number>> = {
+      status: ++loadSeqRef.current.status,
+      hosts: ++loadSeqRef.current.hosts,
+      devices: ++loadSeqRef.current.devices,
+      targets: ++loadSeqRef.current.targets,
+    };
+    const jobs: Array<[LoadKey, number, () => Promise<void>]> = [
       [
-        "hosts",
+        "status",
+        seqs.status as number,
         async () => {
-          fresh.hosts = await listHosts();
-          setHosts(fresh.hosts);
+          const next = await getStatus();
+          if (seqs.status === loadSeqRef.current.status) setStatus(next);
         },
       ],
-      ["devices", async () => setDevicesDirect(await listDevices())],
+      [
+        "hosts",
+        seqs.hosts as number,
+        async () => {
+          const next = await listHosts();
+          if (seqs.hosts === loadSeqRef.current.hosts) {
+            fresh.hosts = next;
+            setHosts(next);
+          }
+        },
+      ],
+      [
+        "devices",
+        seqs.devices as number,
+        async () => {
+          const next = await listDevices();
+          if (seqs.devices === loadSeqRef.current.devices) setDevicesDirect(next);
+        },
+      ],
       [
         "targets",
+        seqs.targets as number,
         async () => {
           const list = await listTargets();
+          if (seqs.targets !== loadSeqRef.current.targets) return;
           setRawTargets(list.filter((x) => !deletedIds.current.has(x.id)));
           try {
-            setBusinessProjects(await listBusinessProjects());
+            const bps = await listBusinessProjects();
+            if (seqs.targets === loadSeqRef.current.targets) setBusinessProjects(bps);
           } catch (e) {
             if (!isMissingRouteError(e)) throw e;
           }
         },
       ],
     ];
-    if (opts?.withCatalog) jobs.push(["catalog", async () => setTools(await listCatalog())]);
-    const results = await Promise.allSettled(jobs.map(([, fn]) => fn()));
+    if (opts?.withCatalog) {
+      const catSeq = ++loadSeqRef.current.catalog;
+      seqs.catalog = catSeq;
+      jobs.push([
+        "catalog",
+        catSeq,
+        async () => {
+          const next = await listCatalog();
+          if (catSeq === loadSeqRef.current.catalog) setTools(next);
+        },
+      ]);
+    }
+    const results = await Promise.allSettled(jobs.map(([, , fn]) => fn()));
     // The doctor badge needs a host that is online: an offline host's report marks
     // everything missing. Silent on failure (older servers have no /doctor).
     const badgeHost = fresh.hosts?.find((h) => h.online);
     if (badgeHost) {
+      const docSeq = ++doctorSeqRef.current;
       getDoctorReport({ hostId: badgeHost.id })
-        .then(setDoctor)
-        .catch(() => setDoctor(null));
+        .then((rep) => {
+          if (docSeq === doctorSeqRef.current) setDoctor(rep);
+        })
+        .catch(() => {
+          if (docSeq === doctorSeqRef.current) setDoctor(null);
+        });
     } else if (fresh.hosts) {
+      doctorSeqRef.current += 1;
       setDoctor(null);
     }
     setErrors((prev) => {
       const next = { ...prev };
       results.forEach((r, i) => {
-        const key = jobs[i][0];
+        const [key, seq] = jobs[i];
+        if (seq !== loadSeqRef.current[key]) return;
         if (r.status === "rejected") next[key] = errText(r.reason);
         else delete next[key];
       });
       return next;
     });
     setLoaded(true);
-    setRefreshing(false);
+    if (callSeq === loadCallSeqRef.current) {
+      setRefreshing(false);
+    }
+    return results.every((r) => r.status === "fulfilled");
   }, []);
 
   React.useEffect(() => {
@@ -415,6 +518,19 @@ export default function RevlabPage() {
     restored.current = true;
     const params = new URLSearchParams(window.location.search);
     if (params.has("view")) return;
+    const urlProject = params.get("project")?.trim();
+    const urlSub = params.get("sub")?.trim();
+    if (urlProject && projects.some((p) => p.id === urlProject)) {
+      const storedSub = lsGet(LS_LAST_SUB);
+      const targetSub =
+        urlSub && SUBS.includes(urlSub as WorkspaceSub)
+          ? (urlSub as WorkspaceSub)
+          : SUBS.includes(storedSub as WorkspaceSub)
+            ? (storedSub as WorkspaceSub)
+            : "overview";
+      go({ view: "workspace", project: urlProject, sub: targetSub }, "replace");
+      return;
+    }
     const last = lsGet(LS_LAST_PROJECT);
     const lastExists = !!last && projects.some((p) => p.id === last);
     const legacy = legacyTabView(params.get("tab"));
@@ -423,7 +539,12 @@ export default function RevlabPage() {
     } else if (lastExists && last) {
       const storedSub = lsGet(LS_LAST_SUB);
       const restoredSub =
-        legacy?.sub ?? (SUBS.includes(storedSub as WorkspaceSub) ? (storedSub as WorkspaceSub) : "overview");
+        legacy?.sub ??
+        (urlSub && SUBS.includes(urlSub as WorkspaceSub)
+          ? (urlSub as WorkspaceSub)
+          : SUBS.includes(storedSub as WorkspaceSub)
+            ? (storedSub as WorkspaceSub)
+            : "overview");
       go({ view: "workspace", project: last, sub: restoredSub }, "replace");
     } else {
       go({ view: "projects" }, "replace");
@@ -913,10 +1034,10 @@ export default function RevlabPage() {
             devices={devices}
             loading={!loaded}
             activeBusinessProjectId={activeBusinessProjectId}
-            onSelectBusinessProject={setActiveBusinessProjectId}
+            onSelectBusinessProject={selectBusinessProject}
             onProjectsChange={setBusinessProjects}
             onOpenTarget={(targetId, nextSub, bpId) => {
-              if (bpId) setActiveBusinessProjectId(bpId);
+              if (bpId) selectBusinessProject(bpId);
               openProject(targetId, nextSub);
             }}
             onUploadToProject={(bpId, source) => openSampleSheet(source, bpId)}
@@ -959,7 +1080,7 @@ export default function RevlabPage() {
             tasksReloadKey={tasksReloadKey}
             onBack={() => go({ view: "projects" })}
             onNavigateView={(nextView) => go({ view: nextView })}
-            onRefreshAll={() => void load({ withCatalog: true })}
+            onRefreshAll={() => load({ withCatalog: true })}
             onSwitchProject={(id) => openProject(id, sub)}
             onBindDevice={(d) => {
               setScreenOverrideKey(null);
@@ -993,7 +1114,9 @@ export default function RevlabPage() {
           loading={!loaded}
           refreshing={refreshing}
           proxyAddr={proxyAddr}
-          onRefresh={() => load()}
+          onRefresh={async () => {
+            await load();
+          }}
           onOpenScreen={openScreen}
           onDeviceUpdated={upsertDevice}
           onRequestUpload={() => openSampleSheet("upload")}
@@ -1035,7 +1158,15 @@ export default function RevlabPage() {
         />
       )}
 
-      {view === "toolkit" && <ToolkitPanel tools={tools} hosts={hosts} loading={!loaded} />}
+      {view === "toolkit" && (
+        <ToolkitPanel
+          tools={tools}
+          hosts={hosts}
+          loading={!loaded}
+          error={errors.catalog}
+          onRetry={() => void load({ withCatalog: true })}
+        />
+      )}
 
       <Sheet open={uploadOpen} onOpenChange={setUploadOpen}>
         <SheetContent
@@ -1065,7 +1196,9 @@ export default function RevlabPage() {
               })()}
               onSampleAdded={onSampleAdded}
               onAppLaunched={onAppLaunched}
-              onRefreshDevices={() => load()}
+              onRefreshDevices={async () => {
+                await load();
+              }}
               onOpenDeviceCenter={() => {
                 setUploadOpen(false);
                 go({ view: "devices" });
@@ -1129,42 +1262,94 @@ function useProjectTasks(project: RevlabTarget, reloadKey: number) {
   const [tasks, setTasks] = React.useState<RevlabProjectTask[]>([]);
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState<string | null>(null);
-  const [tick, setTick] = React.useState(0);
-  // Only the identity fields matter for the fallback path; avoid refetching on every 15s target poll.
   const ref = React.useRef(project);
   ref.current = project;
+  const reqSeqRef = React.useRef(0);
+  const mountedRef = React.useRef(true);
   const serverRunning = isRunningTaskStatus(project.active_task_status);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: reloadKey / tick / active task are refetch triggers.
   React.useEffect(() => {
-    let cancelled = false;
-    listProjectTasks(ref.current)
-      .then((list) => {
-        if (cancelled) return;
-        setTasks(list);
-        setError(null);
-      })
-      .catch((e: unknown) => {
-        if (!cancelled) setError(errText(e));
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
+    mountedRef.current = true;
     return () => {
-      cancelled = true;
+      mountedRef.current = false;
+      reqSeqRef.current += 1;
     };
-  }, [project.id, reloadKey, tick, project.active_task_id, project.active_task_status]);
+  }, []);
+
+  const fetchTasks = React.useCallback(async (): Promise<boolean> => {
+    const seq = ++reqSeqRef.current;
+    try {
+      const list = await listProjectTasks(ref.current);
+      if (!mountedRef.current || seq !== reqSeqRef.current) return true;
+      setTasks(list);
+      setError(null);
+      return true;
+    } catch (e: unknown) {
+      if (mountedRef.current && seq === reqSeqRef.current) {
+        setError(errText(e));
+      }
+      return false;
+    } finally {
+      if (mountedRef.current && seq === reqSeqRef.current) {
+        setLoading(false);
+      }
+    }
+  }, []);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reloadKey / active task are refetch triggers.
+  React.useEffect(() => {
+    setLoading(true);
+    void fetchTasks();
+  }, [project.id, reloadKey, project.active_task_id, project.active_task_status, fetchTasks]);
 
   const running = tasks.some((x) => isRunningTaskStatus(x.status) && !x.paused) || serverRunning;
+
+  // P1-10: Sequential setTimeout poll scheduled strictly AFTER previous fetch finishes,
+  // with exponential backoff on errors so slow (>6s) responses are never starved.
   React.useEffect(() => {
     if (!running) return;
-    const id = setInterval(() => {
-      if (document.visibilityState === "visible") setTick((n) => n + 1);
-    }, TASK_POLL_MS);
-    return () => clearInterval(id);
-  }, [running]);
+    let cancelled = false;
+    let inFlight = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let consecutiveErrors = 0;
 
-  return { tasks, loading, error, running, reload: () => setTick((n) => n + 1) };
+    const scheduleNext = () => {
+      if (cancelled) return;
+      if (timer) clearTimeout(timer);
+      const delay =
+        consecutiveErrors === 0 ? TASK_POLL_MS : Math.min(TASK_POLL_MS * 2 ** consecutiveErrors, 30_000);
+      timer = setTimeout(async () => {
+        timer = null;
+        if (cancelled) return;
+        if (document.visibilityState !== "visible") return;
+        inFlight = true;
+        try {
+          const ok = await fetchTasks();
+          if (cancelled) return;
+          consecutiveErrors = ok ? 0 : Math.min(consecutiveErrors + 1, 4);
+        } finally {
+          inFlight = false;
+        }
+        scheduleNext();
+      }, delay);
+    };
+
+    const onVisibility = () => {
+      if (!cancelled && document.visibilityState === "visible" && !timer && !inFlight) {
+        scheduleNext();
+      }
+    };
+
+    scheduleNext();
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [running, fetchTasks]);
+
+  return { tasks, loading, error, running, reload: fetchTasks };
 }
 
 /**
@@ -1243,7 +1428,7 @@ interface ProjectWorkspaceProps {
   tasksReloadKey: number;
   onBack: () => void;
   onNavigateView: (view: View) => void;
-  onRefreshAll: () => void;
+  onRefreshAll: () => Promise<boolean>;
   onSwitchProject: (id: string) => void;
   onBindDevice: (device: RevlabDevice | null) => void;
   onPatchProject: (patch: Partial<RevlabTarget>) => void;
@@ -1281,20 +1466,25 @@ function ProjectWorkspace({
   onOpenDeviceCenter,
   businessProject,
 }: ProjectWorkspaceProps) {
-  const isZh = locale === "zh-CN";
   const { tasks, loading: tasksLoading, error: tasksError, running, reload } = useProjectTasks(project, tasksReloadKey);
   const [research, setResearch] = React.useState<RevlabResearchWorkspace | null>(null);
   const [researchLoading, setResearchLoading] = React.useState(true);
   const [researchLoaded, setResearchLoaded] = React.useState(false);
   const [researchError, setResearchError] = React.useState<string | null>(null);
-  const [researchTick, setResearchTick] = React.useState(0);
+  const [workspaceRefreshing, setWorkspaceRefreshing] = React.useState(false);
   const [workspaceRefreshVersion, setWorkspaceRefreshVersion] = React.useState(0);
   const [graphReloadKey, setGraphReloadKey] = React.useState(0);
+  // Independent viewed-task subgraph scope (null = full target graph). Running tasks never hijack this.
+  const [activeScopeTaskId, setActiveScopeTaskId] = React.useState<number | null>(null);
   // Separate from graphReloadKey on purpose: that one is part of CallGraph's `key`, and bumping it
   // after a trace would remount the graph and drop the operator's filters (CallGraph already
   // refetches itself). This tick only tells the overview signals to refetch.
   const [dynamicTraceTick, setDynamicTraceTick] = React.useState(0);
-  const [focusGraphNodeReq, setFocusGraphNodeReq] = React.useState<{ nodeId: string; seq: number } | null>(null);
+  const [focusGraphNodeReq, setFocusGraphNodeReq] = React.useState<{
+    nodeId: string;
+    seq: number;
+    clear?: boolean;
+  } | null>(null);
   const [structFocusReq, setStructFocusReq] = React.useState<{
     structId?: string;
     fieldOffset?: number;
@@ -1315,20 +1505,20 @@ function ProjectWorkspace({
   const [bottomDrawerOpen, setBottomDrawerOpen] = React.useState(false);
   const [narrowResearchOpen, setNarrowResearchOpen] = React.useState(false);
   const [selectedGraphNode, setSelectedGraphNode] = React.useState<CallGraphNode | null>(null);
-  const [diffOverlay, setDiffOverlay] = React.useState<{
-    added: string[];
-    removed: string[];
-    changed: string[];
-    label: string;
-  } | null>(null);
+  const [diffOverlay, setDiffOverlay] = React.useState<RevlabDiffOverlay | null>(null);
   const [navHistory, setNavHistory] = React.useState<
     Array<{ sub: WorkspaceSub; layoutPreset: RevlabIDELayoutPreset; selectedNodeId: string | null }>
   >(() => [{ sub, layoutPreset: "focus", selectedNodeId: null }]);
   const [navIdx, setNavIdx] = React.useState(0);
   const navSkipRef = React.useRef(false);
   const prevProjectIdRef = React.useRef(project.id);
+  const prevSubRef = React.useRef<WorkspaceSub>(sub);
+  const layoutPresetRef = React.useRef<RevlabIDELayoutPreset>(layoutPreset);
+  layoutPresetRef.current = layoutPreset;
   const researchRef = React.useRef<RevlabResearchWorkspace | null>(null);
   researchRef.current = research;
+  const researchSeqRef = React.useRef(0);
+  const researchMountedRef = React.useRef(true);
   const researchLoadPromiseRef = React.useRef<Promise<RevlabResearchWorkspace | null> | null>(null);
   const graphSignals = useProjectGraphSignals(
     project,
@@ -1337,12 +1527,21 @@ function ProjectWorkspace({
     graphReloadKey + dynamicTraceTick + workspaceRefreshVersion,
   );
 
-  // Reset diff overlay & nav history ONLY when switching to a different project (not on initial mount).
+  React.useEffect(() => {
+    researchMountedRef.current = true;
+    return () => {
+      researchMountedRef.current = false;
+      researchSeqRef.current += 1;
+    };
+  }, []);
+
+  // Reset diff overlay, task scope & nav history ONLY when switching to a different project (not on initial mount).
   // biome-ignore lint/correctness/useExhaustiveDependencies: intentionally reset only on project.id change.
   React.useEffect(() => {
     if (prevProjectIdRef.current === project.id) return;
     prevProjectIdRef.current = project.id;
     setDiffOverlay(null);
+    setActiveScopeTaskId(null);
     setFocusGraphNodeReq(null);
     setStructFocusReq(null);
     setResearchFocusReq(null);
@@ -1378,26 +1577,31 @@ function ProjectWorkspace({
       if (targetIdx < 0 || targetIdx >= navHistory.length) return;
       const entry = navHistory[targetIdx];
       if (!entry) return;
+      const viewportWidth = typeof window !== "undefined" ? window.innerWidth : 1440;
+      const nav = resolveActivityTabNavigation(entry.layoutPreset, entry.sub, viewportWidth);
       navSkipRef.current = true;
       setNavIdx(targetIdx);
-      setLayoutPreset(entry.layoutPreset);
-      onSubChange(entry.sub);
-      if (entry.selectedNodeId) {
-        setFocusGraphNodeReq({ nodeId: entry.selectedNodeId, seq: ++focusSeqRef.current });
-      } else {
-        setFocusGraphNodeReq(null);
+      setLayoutPreset(nav.nextPreset);
+      setBottomDrawerOpen(nav.openBottomDrawer);
+      setNarrowResearchOpen(nav.openNarrowResearchSheet);
+      onSubChange(nav.nextSubTab);
+      if (!lockSelection) {
+        if (entry.selectedNodeId) {
+          setFocusGraphNodeReq({ nodeId: entry.selectedNodeId, seq: ++focusSeqRef.current });
+        } else if (currentSelectedNodeId) {
+          // Route clearing selection through CallGraph's unified selection-lock guard (P1-07).
+          setFocusGraphNodeReq({ nodeId: "", clear: true, seq: ++focusSeqRef.current });
+        } else {
+          setFocusGraphNodeReq(null);
+        }
       }
     },
-    [navIdx, navHistory, onSubChange],
+    [navIdx, navHistory, onSubChange, currentSelectedNodeId, lockSelection],
   );
 
   const notifySelectionLocked = React.useCallback(() => {
-    toast.info(
-      isZh
-        ? "选区已锁定，请先在右上角菜单解除锁定"
-        : "Selection is locked. Unlock it from the top-right menu first.",
-    );
-  }, [isZh]);
+    toast.info(t("Selection is locked. Unlock it from the top-right menu first."));
+  }, []);
 
   const navigateToVisiblePanel = React.useCallback(
     (targetSub: WorkspaceSub) => {
@@ -1429,25 +1633,86 @@ function ProjectWorkspace({
     [lockSelection, notifySelectionLocked, navigateToVisiblePanel],
   );
 
-  const handleWorkspaceRefresh = React.useCallback(() => {
-    onRefreshAll();
-    reload();
-    setResearchTick((n) => n + 1);
-    setWorkspaceRefreshVersion((v) => v + 1);
-    toast.success(isZh ? "已刷新工作区数据" : "Workspace data refreshed");
-  }, [onRefreshAll, reload, isZh]);
+  // Single awaitable research loader (replaces duplicate researchTick so Refresh sends ONE GET /research).
+  const loadResearch = React.useCallback(async (): Promise<boolean> => {
+    if (MOCK) {
+      const ws = { target_id: project.id, research_goal: project.research_goal ?? "", lines: [] };
+      setResearch(ws);
+      setResearchLoading(false);
+      setResearchLoaded(true);
+      researchLoadPromiseRef.current = Promise.resolve(ws);
+      return true;
+    }
+    const seq = ++researchSeqRef.current;
+    setResearchLoading(true);
+    setResearchError(null);
+    const p = getProjectResearch(project.id, businessProject?.id)
+      .then((ws) => {
+        if (researchMountedRef.current && seq === researchSeqRef.current) {
+          setResearch(ws);
+          setResearchLoaded(true);
+        }
+        return ws;
+      })
+      .catch((e: unknown) => {
+        if (researchMountedRef.current && seq === researchSeqRef.current) {
+          if (isMissingRouteError(e)) {
+            const fallback = { target_id: project.id, research_goal: project.research_goal ?? "", lines: [] };
+            setResearch(fallback);
+            setResearchLoaded(true);
+            return fallback;
+          }
+          setResearchError(errText(e));
+        }
+        return null;
+      })
+      .finally(() => {
+        if (researchMountedRef.current && seq === researchSeqRef.current) {
+          setResearchLoading(false);
+        }
+      });
+    researchLoadPromiseRef.current = p;
+    const res = await p;
+    return res !== null;
+  }, [project.id, project.research_goal, businessProject?.id]);
 
-  // Restore workspace IDE state (active line + layout preset) per project.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: restore persisted workspace state once per project.id.
+  // P1-08: Truly awaitable workspace refresh with honest completion/partial-failure toast.
+  const handleWorkspaceRefresh = React.useCallback(async () => {
+    if (workspaceRefreshing) return;
+    setWorkspaceRefreshing(true);
+    try {
+      const settled = await Promise.allSettled([onRefreshAll(), reload(), loadResearch()]);
+      setWorkspaceRefreshVersion((v) => v + 1);
+      const allOk = settled.every((r) => r.status === "fulfilled" && r.value !== false);
+      if (allOk) {
+        toast.success(t("Workspace data refreshed"));
+      } else {
+        toast.warning(t("Some workspace data failed to refresh; please retry."));
+      }
+    } finally {
+      setWorkspaceRefreshing(false);
+    }
+  }, [workspaceRefreshing, onRefreshAll, reload, loadResearch]);
+
+  const wsStateStorageKey = `revlab:ws_state:${project.id}:${businessProject?.id ?? "unscoped"}`;
+
+  // Restore workspace IDE state (active line + layout preset) per project + businessProject scope.
+  // P0-04: Explicit ?sub= ALWAYS takes precedence over localStorage saved layoutPreset
+  // via resolveActivityTabNavigation so saved presets never hide ?sub=tasks / ?sub=report.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: restore persisted workspace state once per project + scope key.
   React.useEffect(() => {
     try {
-      const raw = window.localStorage.getItem(`revlab:ws_state:${project.id}`);
+      const raw = window.localStorage.getItem(wsStateStorageKey);
       if (raw) {
         const parsed = JSON.parse(raw) as { lineId?: string; layout?: RevlabIDELayoutPreset };
-        if (parsed.lineId) setActiveLineId(parsed.lineId);
+        setActiveLineId(parsed.lineId ?? "");
         if (parsed.layout) {
-          setLayoutPreset(parsed.layout);
-          setNavHistory([{ sub, layoutPreset: parsed.layout, selectedNodeId: null }]);
+          const viewportWidth = typeof window !== "undefined" ? window.innerWidth : 1440;
+          const nav = resolveActivityTabNavigation(parsed.layout, sub, viewportWidth);
+          setLayoutPreset(nav.nextPreset);
+          if (nav.openBottomDrawer) setBottomDrawerOpen(true);
+          if (nav.openNarrowResearchSheet) setNarrowResearchOpen(true);
+          setNavHistory([{ sub, layoutPreset: nav.nextPreset, selectedNodeId: null }]);
           setNavIdx(0);
         }
       } else {
@@ -1456,18 +1721,31 @@ function ProjectWorkspace({
     } catch {
       /* ignore */
     }
-  }, [project.id]);
+  }, [wsStateStorageKey]);
+
+  // P0-04: Ensure URL ?sub= changes (deep-links, browser back/forward) are ALWAYS visibly rendered.
+  React.useEffect(() => {
+    if (prevSubRef.current === sub) return;
+    prevSubRef.current = sub;
+    const viewportWidth = typeof window !== "undefined" ? window.innerWidth : 1440;
+    const nav = resolveActivityTabNavigation(layoutPresetRef.current, sub, viewportWidth);
+    if (nav.nextPreset !== layoutPresetRef.current) {
+      setLayoutPreset(nav.nextPreset);
+    }
+    if (nav.openBottomDrawer) setBottomDrawerOpen(true);
+    if (nav.openNarrowResearchSheet) setNarrowResearchOpen(true);
+  }, [sub]);
 
   React.useEffect(() => {
     try {
       window.localStorage.setItem(
-        `revlab:ws_state:${project.id}`,
+        wsStateStorageKey,
         JSON.stringify({ lineId: activeLineId, layout: layoutPreset }),
       );
     } catch {
       /* ignore */
     }
-  }, [project.id, activeLineId, layoutPreset]);
+  }, [wsStateStorageKey, activeLineId, layoutPreset]);
 
   // Keep activeLineId valid when research lines load/change (P0 fix: unified active line).
   React.useEffect(() => {
@@ -1479,17 +1757,41 @@ function ProjectWorkspace({
   }, [research?.lines, activeLineId]);
 
   // Global IDE keyboard shortcuts: Cmd/Ctrl+K (Global Search) & Alt+Left/Right (Nav History).
+  // P2-01: Ignore Alt+ArrowLeft/Right inside editable fields, during IME composition, or when dialogs are open.
   React.useEffect(() => {
+    const isInputOrModalActive = (e: KeyboardEvent): boolean => {
+      if (e.isComposing) return true;
+      const el = document.activeElement as HTMLElement | null;
+      if (
+        el &&
+        (el.tagName === "INPUT" ||
+          el.tagName === "TEXTAREA" ||
+          el.tagName === "SELECT" ||
+          el.isContentEditable ||
+          el.getAttribute("contenteditable") === "true")
+      ) {
+        return true;
+      }
+      if (document.querySelector('[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"]')) {
+        return true;
+      }
+      return false;
+    };
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setSearchOpen((v) => !v);
-      } else if (e.altKey && e.key === "ArrowLeft") {
+      } else if (
+        e.altKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.shiftKey &&
+        e.keyCode !== 229 &&
+        (e.key === "ArrowLeft" || e.key === "ArrowRight")
+      ) {
+        if (isInputOrModalActive(e)) return;
         e.preventDefault();
-        navigateHistory(-1);
-      } else if (e.altKey && e.key === "ArrowRight") {
-        e.preventDefault();
-        navigateHistory(1);
+        navigateHistory(e.key === "ArrowLeft" ? -1 : 1);
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -1502,48 +1804,10 @@ function ProjectWorkspace({
   );
   const activeLineEntries = React.useMemo(() => activeResearchLine?.entries ?? [], [activeResearchLine]);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: researchTick forces manual retry
   React.useEffect(() => {
-    if (MOCK) {
-      const ws = { target_id: project.id, research_goal: project.research_goal ?? "", lines: [] };
-      setResearch(ws);
-      setResearchLoading(false);
-      setResearchLoaded(true);
-      researchLoadPromiseRef.current = Promise.resolve(ws);
-      return;
-    }
-    let cancelled = false;
-    setResearchLoading(true);
     setResearchLoaded(false);
-    setResearchError(null);
-    const p = getProjectResearch(project.id, businessProject?.id)
-      .then((ws) => {
-        if (!cancelled) {
-          setResearch(ws);
-          setResearchLoaded(true);
-        }
-        return ws;
-      })
-      .catch((e: unknown) => {
-        if (!cancelled) {
-          if (isMissingRouteError(e)) {
-            const fallback = { target_id: project.id, research_goal: project.research_goal ?? "", lines: [] };
-            setResearch(fallback);
-            setResearchLoaded(true);
-            return fallback;
-          }
-          setResearchError(errText(e));
-        }
-        return null;
-      })
-      .finally(() => {
-        if (!cancelled) setResearchLoading(false);
-      });
-    researchLoadPromiseRef.current = p;
-    return () => {
-      cancelled = true;
-    };
-  }, [project.id, businessProject?.id, researchTick]);
+    void loadResearch();
+  }, [loadResearch]);
 
   const handleResearchChange = React.useCallback(
     (next: RevlabResearchWorkspace) => {
@@ -1722,13 +1986,15 @@ function ProjectWorkspace({
       hasActiveTask={running}
       focusNodeRequest={focusGraphNodeReq}
       selectionLocked={lockSelection}
+      scopeTaskId={activeScopeTaskId}
+      onClearScopeTask={() => setActiveScopeTaskId(null)}
       onNodeSelect={setSelectedGraphNode}
       onDynamicTraceComplete={() => setDynamicTraceTick((k) => k + 1)}
       activeLine={activeResearchLine}
       activeLineEntries={activeLineEntries}
       businessProjectId={businessProject?.id}
       onSelectLine={setActiveLineId}
-      onResearchMutated={() => setResearchTick((n) => n + 1)}
+      onResearchMutated={() => void loadResearch()}
       lens={activeLens}
       onLensChange={setActiveLens}
       refreshVersion={workspaceRefreshVersion}
@@ -1737,6 +2003,14 @@ function ProjectWorkspace({
       heightClass="h-full"
       className="h-full rounded-none border-0"
     />
+  );
+
+  const numericTasks = React.useMemo(
+    () =>
+      tasks
+        .map((task) => ({ task, numericId: /^\d+$/.test(task.id) ? Number(task.id) : 0 }))
+        .filter((x) => x.numericId > 0),
+    [tasks],
   );
 
   return (
@@ -1795,6 +2069,54 @@ function ProjectWorkspace({
               {(research?.lines ?? []).map((l) => (
                 <SelectItem key={l.id} value={l.id} className="text-xs">
                   {l.title} ({l.entries.length})
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        )}
+
+        {(numericTasks.length > 0 || activeScopeTaskId !== null) && (
+          <Select
+            value={activeScopeTaskId ? String(activeScopeTaskId) : "all"}
+            onValueChange={(v) => {
+              if (!v || v === "all") setActiveScopeTaskId(null);
+              else {
+                const parsed = Number.parseInt(v, 10);
+                setActiveScopeTaskId(Number.isFinite(parsed) && parsed > 0 ? parsed : null);
+              }
+            }}
+          >
+            <SelectTrigger
+              data-testid="task-scope-select"
+              className={cn(
+                "h-7 w-auto min-w-0 max-w-[112px] shrink gap-1 px-2 text-xs xl:max-w-[148px] [&>[data-slot=select-value]]:min-w-0 [&>[data-slot=select-value]]:overflow-hidden [&>[data-slot=select-value]]:truncate",
+                activeScopeTaskId && "border-indigo-500/50 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300",
+              )}
+              aria-label={t("Call graph task scope")}
+              title={t("Switch call graph scope (full target or task subgraph)")}
+            >
+              <WaypointsIcon className="size-3 shrink-0 text-indigo-500" />
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all" className="text-xs">
+                {t("Full graph")}
+              </SelectItem>
+              {numericTasks.map(({ task, numericId }) => (
+                <SelectItem key={task.id} value={String(numericId)} className="text-xs">
+                  <span className="font-mono">
+                    {t("Task #{id}", { id: numericId })}
+                  </span>
+                  {typeof task.subgraph_node_count === "number" && (
+                    <span className="ml-1.5 font-mono text-[10.5px] text-muted-foreground tabular-nums">
+                      ({task.subgraph_node_count})
+                    </span>
+                  )}
+                  {task.name && (
+                    <span className="ml-1.5 max-w-[140px] truncate text-[10.5px] text-muted-foreground">
+                      · {task.name}
+                    </span>
+                  )}
                 </SelectItem>
               ))}
             </SelectContent>
@@ -1930,8 +2252,12 @@ function ProjectWorkspace({
                   ? t("Selection locked (click to follow events)")
                   : t("Following selection (click to lock)")}
               </DropdownMenuItem>
-              <DropdownMenuItem onSelect={handleWorkspaceRefresh} className="text-xs">
-                <RefreshCwIcon className="size-3.5" />
+              <DropdownMenuItem
+                disabled={workspaceRefreshing}
+                onSelect={() => void handleWorkspaceRefresh()}
+                className="text-xs"
+              >
+                <RefreshCwIcon className={cn("size-3.5", workspaceRefreshing && "animate-spin")} />
                 {t("Refresh")}
               </DropdownMenuItem>
               <DropdownMenuSeparator />
@@ -2008,6 +2334,7 @@ function ProjectWorkspace({
               {sub === "code" && (
                 <div className="min-h-0 min-w-0 flex-1 overflow-y-auto p-3">
                   <ProjectCodeReader
+                    key={project.id}
                     project={project}
                     siblingTargets={projects.filter((p) => p.id !== project.id)}
                     compact={false}
@@ -2026,6 +2353,7 @@ function ProjectWorkspace({
                 <div className="min-h-0 min-w-0 flex-1 overflow-y-auto p-4">
                   <ProjectOverview
                     project={project}
+                    businessProjectId={businessProject?.id}
                     boundDevice={boundDevice}
                     hosts={hosts}
                     tools={tools}
@@ -2115,14 +2443,16 @@ function ProjectWorkspace({
                     </div>
                   )}
                   <ProjectResearch
+                    key={businessProject?.id ?? "unscoped"}
                     project={project}
+                    businessProjectId={businessProject?.id}
                     workspace={research}
                     loading={researchLoading}
                     error={researchError}
                     activeLineId={activeLineId}
                     onActiveLineChange={setActiveLineId}
                     onWorkspaceChange={handleResearchChange}
-                    onReload={() => setResearchTick((n) => n + 1)}
+                    onReload={() => void loadResearch()}
                     onLaunchTask={onLaunchTask}
                     focusRequest={researchFocusReq}
                     refreshVersion={workspaceRefreshVersion}
@@ -2138,7 +2468,12 @@ function ProjectWorkspace({
                     loading={tasksLoading}
                     error={tasksError}
                     running={running}
-                    onReload={reload}
+                    activeScopeTaskId={activeScopeTaskId}
+                    onViewTaskGraph={(taskId) => {
+                      setActiveScopeTaskId(taskId);
+                      navigateToVisiblePanel("graph");
+                    }}
+                    onReload={() => void reload()}
                     onLaunch={launch}
                   />
                 </div>
@@ -2149,12 +2484,13 @@ function ProjectWorkspace({
                   <ProjectReport
                     key={project.id}
                     project={project}
+                    businessProjectId={businessProject?.id}
                     projectTargets={selectedProjectTargets}
                     boundDevice={boundDevice}
                     research={research}
                     tasks={tasks}
                     refreshVersion={workspaceRefreshVersion}
-                    onViewDiffOnGraph={(diff) => {
+                    onHighlightDiffOnGraph={(diff) => {
                       setDiffOverlay(diff);
                       navigateToVisiblePanel("graph");
                     }}
@@ -2169,14 +2505,16 @@ function ProjectWorkspace({
               <div className="min-h-0 min-w-0 flex-1 overflow-hidden">{renderCallGraph("split-res")}</div>
               <aside className="hidden min-h-0 w-[360px] shrink-0 flex-col overflow-y-auto border-l bg-card p-2.5 min-[1200px]:flex">
                 <ProjectResearch
+                  key={businessProject?.id ?? "unscoped"}
                   project={project}
+                  businessProjectId={businessProject?.id}
                   workspace={research}
                   loading={researchLoading}
                   error={researchError}
                   activeLineId={activeLineId}
                   onActiveLineChange={setActiveLineId}
                   onWorkspaceChange={handleResearchChange}
-                  onReload={() => setResearchTick((n) => n + 1)}
+                  onReload={() => void loadResearch()}
                   onLaunchTask={onLaunchTask}
                   focusRequest={researchFocusReq}
                   refreshVersion={workspaceRefreshVersion}
@@ -2190,6 +2528,7 @@ function ProjectWorkspace({
             <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
               <div className="min-h-0 min-w-0 flex-1 overflow-y-auto p-3">
                 <ProjectCodeReader
+                  key={project.id}
                   project={project}
                   siblingTargets={projects.filter((p) => p.id !== project.id)}
                   compact={true}
@@ -2239,12 +2578,13 @@ function ProjectWorkspace({
                 <ProjectReport
                   key={project.id}
                   project={project}
+                  businessProjectId={businessProject?.id}
                   projectTargets={selectedProjectTargets}
                   boundDevice={boundDevice}
                   research={research}
                   tasks={tasks}
                   refreshVersion={workspaceRefreshVersion}
-                  onViewDiffOnGraph={(diff) => {
+                  onHighlightDiffOnGraph={(diff) => {
                     setDiffOverlay(diff);
                     navigateToVisiblePanel("graph");
                   }}
@@ -2341,14 +2681,16 @@ function ProjectWorkspace({
           </SheetHeader>
           <div className="px-4 pb-4">
             <ProjectResearch
+              key={businessProject?.id ?? "unscoped"}
               project={project}
+              businessProjectId={businessProject?.id}
               workspace={research}
               loading={researchLoading}
               error={researchError}
               activeLineId={activeLineId}
               onActiveLineChange={setActiveLineId}
               onWorkspaceChange={handleResearchChange}
-              onReload={() => setResearchTick((n) => n + 1)}
+              onReload={() => void loadResearch()}
               onLaunchTask={onLaunchTask}
               focusRequest={researchFocusReq}
               refreshVersion={workspaceRefreshVersion}
@@ -2362,6 +2704,7 @@ function ProjectWorkspace({
         open={searchOpen}
         onOpenChange={setSearchOpen}
         targetId={project.id}
+        businessProjectId={businessProject?.id}
         onJumpResult={(res) => {
           if (lockSelection) {
             notifySelectionLocked();
@@ -2575,29 +2918,54 @@ function findingsTotal(f: RevlabProjectTask["findings"]): number | undefined {
 }
 
 function TaskStatusBadge({ task }: { task: RevlabProjectTask }) {
-  if (task.paused || task.status === "paused") {
-    return <Badge className="h-5 bg-amber-500/15 px-1.5 text-amber-700 dark:text-amber-300">{t("Paused")}</Badge>;
-  }
-  if (isRunningTaskStatus(task.status)) {
+  const raw = (task.status || "").trim();
+  const norm = raw.toLowerCase();
+  if (task.paused || norm === "paused") {
     return (
-      <Badge className="h-5 gap-1.5 bg-emerald-500/15 px-1.5 text-emerald-700 dark:text-emerald-300">
+      <Badge title={raw || "paused"} className="h-5 bg-amber-500/15 px-1.5 text-amber-700 dark:text-amber-300">
+        {t("Paused")}
+      </Badge>
+    );
+  }
+  if (isRunningTaskStatus(norm)) {
+    return (
+      <Badge title={raw} className="h-5 gap-1.5 bg-emerald-500/15 px-1.5 text-emerald-700 dark:text-emerald-300">
         <PulseDot />
         {t("Running")}
       </Badge>
     );
   }
-  if (task.status === "done")
+  if (norm === "done" || norm === "completed" || norm === "finished" || norm === "succeeded") {
     return (
-      <Badge variant="secondary" className="h-5 px-1.5">
+      <Badge title={raw} variant="secondary" className="h-5 px-1.5">
         {t("Completed")}
       </Badge>
     );
-  if (task.status === "failed" || task.status === "timeout") {
-    return <Badge className="h-5 bg-red-500/15 px-1.5 text-red-700 dark:text-red-300">{t("Failed")}</Badge>;
+  }
+  if (norm === "failed" || norm === "error") {
+    return (
+      <Badge title={raw} className="h-5 bg-red-500/15 px-1.5 text-red-700 dark:text-red-300">
+        {t("Failed")}
+      </Badge>
+    );
+  }
+  if (norm === "timeout" || norm === "timed_out") {
+    return (
+      <Badge title={raw} className="h-5 bg-red-500/15 px-1.5 text-red-700 dark:text-red-300">
+        {t("Timeout")}
+      </Badge>
+    );
+  }
+  if (norm === "cancelled" || norm === "canceled" || norm === "stopped" || norm === "aborted") {
+    return (
+      <Badge title={raw} variant="outline" className="h-5 px-1.5 text-muted-foreground">
+        {t("Cancelled")}
+      </Badge>
+    );
   }
   return (
-    <Badge variant="outline" className="h-5 px-1.5">
-      {task.status}
+    <Badge title={raw || "unknown"} variant="outline" className="h-5 px-1.5 text-muted-foreground">
+      {t("Unknown")}
     </Badge>
   );
 }
@@ -2607,6 +2975,8 @@ function ProjectTasks({
   loading,
   error,
   running,
+  activeScopeTaskId,
+  onViewTaskGraph,
   onReload,
   onLaunch,
 }: {
@@ -2614,6 +2984,8 @@ function ProjectTasks({
   loading: boolean;
   error: string | null;
   running: boolean;
+  activeScopeTaskId?: number | null;
+  onViewTaskGraph?: (taskId: number) => void;
   onReload: () => void;
   onLaunch: () => void;
 }) {
@@ -2662,8 +3034,16 @@ function ProjectTasks({
             const findings = findingsTotal(task.findings);
             const goalsTotal = task.goals_total ?? 0;
             const goalsMet = task.goals_met ?? 0;
+            const numericId = /^\d+$/.test(task.id) ? Number(task.id) : 0;
+            const isScoped = numericId > 0 && activeScopeTaskId === numericId;
             return (
-              <article key={task.id} className="flex flex-col gap-2 rounded-xl border p-3">
+              <article
+                key={task.id}
+                className={cn(
+                  "flex flex-col gap-2 rounded-xl border p-3 transition-colors",
+                  isScoped && "border-indigo-500/50 bg-indigo-500/[0.03]",
+                )}
+              >
                 <div className="flex items-start gap-2">
                   <div className="min-w-0 flex-1">
                     <div className="truncate text-sm font-semibold" title={task.name}>
@@ -2694,6 +3074,17 @@ function ProjectTasks({
                       "—"
                     )}
                   </dd>
+                  {typeof task.subgraph_node_count === "number" && (
+                    <>
+                      <dt className="text-muted-foreground">{t("Subgraph")}</dt>
+                      <dd className="font-mono tabular-nums">
+                        {t("{n} nodes", { n: task.subgraph_node_count })}
+                        {typeof task.subgraph_edge_count === "number"
+                          ? ` · ${t("{n} edges", { n: task.subgraph_edge_count })}`
+                          : ""}
+                      </dd>
+                    </>
+                  )}
                   {findings !== undefined && (
                     <>
                       <dt className="text-muted-foreground">{t("Findings")}</dt>
@@ -2703,12 +3094,26 @@ function ProjectTasks({
                   <dt className="text-muted-foreground">{t("Created")}</dt>
                   <dd>{formatWhen(task.created_at)}</dd>
                 </dl>
-                <Button asChild size="sm" variant="outline" className="mt-auto h-7">
-                  <Link href={taskHref(task.id)}>
-                    <ExternalLinkIcon className="size-3.5" />
-                    {t("Open task details")}
-                  </Link>
-                </Button>
+                <div className="mt-auto flex items-center gap-1.5 pt-1">
+                  {numericId > 0 && onViewTaskGraph && (
+                    <Button
+                      size="sm"
+                      type="button"
+                      variant={isScoped ? "default" : "secondary"}
+                      className="h-7 flex-1 gap-1 text-xs"
+                      onClick={() => onViewTaskGraph(numericId)}
+                    >
+                      <WaypointsIcon className="size-3.5" />
+                      {t("View result graph")}
+                    </Button>
+                  )}
+                  <Button asChild size="sm" variant="outline" className="h-7 flex-1">
+                    <Link href={taskHref(task.id)}>
+                      <ExternalLinkIcon className="size-3.5" />
+                      {t("Open task details")}
+                    </Link>
+                  </Button>
+                </div>
               </article>
             );
           })}

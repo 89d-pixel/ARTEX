@@ -685,7 +685,9 @@ func parseELF(r io.ReaderAt, scanLimit int64) (*binaryInfo, error) {
 			continue
 		}
 		bind := elf.ST_BIND(s.Info)
-		if elf.ST_TYPE(s.Info) == elf.STT_FUNC && (bind == elf.STB_GLOBAL || bind == elf.STB_WEAK) {
+		symType := elf.ST_TYPE(s.Info)
+		if (symType == elf.STT_FUNC || symType == elf.STT_NOTYPE || symType == elf.STT_GNU_IFUNC) &&
+			(bind == elf.STB_GLOBAL || bind == elf.STB_WEAK) {
 			bi.exports = append(bi.exports, s.Name)
 		}
 	}
@@ -791,7 +793,9 @@ func peExportNames(f *pe.File, dir pe.DataDirectory, scanLimit int64) []string {
 	read := func(rva uint32, n uint32) []byte {
 		for _, s := range f.Sections {
 			size := max(s.VirtualSize, s.Size)
-			if rva < s.VirtualAddress || rva >= s.VirtualAddress+size {
+			secStart := uint64(s.VirtualAddress)
+			secEnd := secStart + uint64(size)
+			if uint64(rva) < secStart || uint64(rva) >= secEnd {
 				continue
 			}
 			data, ok := cache[s]
@@ -1022,7 +1026,7 @@ func decodeJNIName(sym string) (class, method string, ok bool) {
 type moduleResult struct {
 	moduleID    string
 	name        string
-	javaBridges map[string]string // "pkg.Class.method" -> bridge node ID
+	javaBridges map[string][]string // "pkg.Class.method" -> bridge node IDs (supports JNI overloads)
 	onLoadID    string
 	exportIDs   []string // non-JNI bridge nodes
 	libraries   []string
@@ -1036,7 +1040,7 @@ func (b *skeletonBuilder) addBinaryModule(name, filePath string, bi *binaryInfo)
 	mr := &moduleResult{
 		moduleID:    "module:" + name,
 		name:        name,
-		javaBridges: make(map[string]string),
+		javaBridges: make(map[string][]string),
 		libraries:   bi.libraries,
 		behaviors:   make(map[BehaviorKind][]string),
 	}
@@ -1152,7 +1156,10 @@ func (b *skeletonBuilder) addBinaryModule(name, filePath string, bi *binaryInfo)
 				[]string{name + " 导出 " + exp},
 				map[string]any{"is_jni_bridge": true, "java_class": cls, "java_method": method, "tags": []string{"jni"}}))
 			b.addEdge(id, mr.moduleID, EdgeStatic)
-			mr.javaBridges[cls+"."+method] = id
+			key := cls + "." + method
+			if !containsString(mr.javaBridges[key], id) {
+				mr.javaBridges[key] = append(mr.javaBridges[key], id)
+			}
 		default:
 			plainExports = append(plainExports, exp)
 		}
@@ -1274,10 +1281,17 @@ func (b *skeletonBuilder) wireStandaloneBinary(bi *binaryInfo, name, filePath st
 		upstream = appID
 	}
 	linked := false
-	for key, bridgeID := range mr.javaBridges {
+	bridgeKeys := make([]string, 0, len(mr.javaBridges))
+	for key := range mr.javaBridges {
+		bridgeKeys = append(bridgeKeys, key)
+	}
+	sort.Strings(bridgeKeys)
+	for _, key := range bridgeKeys {
 		javaID := b.addJavaMethodNode(key, "", "由 JNI 导出符号反推的 Java native 方法声明")
 		b.addEdge(upstream, javaID, EdgeStatic)
-		b.addEdge(javaID, bridgeID, EdgeJNI)
+		for _, bridgeID := range mr.javaBridges[key] {
+			b.addEdge(javaID, bridgeID, EdgeJNI)
+		}
 		linked = true
 	}
 	if mr.onLoadID != "" {
@@ -2033,7 +2047,7 @@ func (b *skeletonBuilder) extractAPK(dexFiles []*zip.File, libsByABI map[string]
 	}
 	results := make(map[string]*moduleResult)
 	var order []string
-	javaBridge := make(map[string]string)
+	javaBridge := make(map[string][]string)
 	var onLoads []string
 	for _, zb := range bins {
 		bi := b.parseZipBinary(zb)
@@ -2043,8 +2057,12 @@ func (b *skeletonBuilder) extractAPK(dexFiles []*zip.File, libsByABI map[string]
 		mr := b.addBinaryModule(zb.name, zb.file.Name, bi)
 		results[zb.name] = mr
 		order = append(order, zb.name)
-		for k, v := range mr.javaBridges {
-			javaBridge[k] = v
+		for k, ids := range mr.javaBridges {
+			for _, id := range ids {
+				if !containsString(javaBridge[k], id) {
+					javaBridge[k] = append(javaBridge[k], id)
+				}
+			}
 		}
 		if mr.onLoadID != "" && loadedOrUnknown(loadedLibs, zb.name) {
 			onLoads = append(onLoads, mr.onLoadID)
@@ -2057,24 +2075,27 @@ func (b *skeletonBuilder) extractAPK(dexFiles []*zip.File, libsByABI map[string]
 	for _, m := range nativeMethods {
 		declared[m.key] = true
 		summary := "DEX 中声明的 native 方法，经 JNI 静态注册进入原生实现"
-		bridgeID, ok := javaBridge[m.key]
-		if !ok {
+		bridgeIDs := javaBridge[m.key]
+		if len(bridgeIDs) == 0 {
 			// Dynamically registered (RegisterNatives) natives. Without
 			// bytecode analysis the best static guess is the JNI_OnLoad of
 			// the library whose name shares tokens with the class package
 			// (androidx.graphics.path.* -> libandroidx.graphics.path.so), or
 			// the only JNI_OnLoad if there is exactly one.
-			bridgeID = matchOnLoadByName(m.key, onLoads)
-			if bridgeID == "" || linkedDynamic >= 300 {
+			onLoadBridge := matchOnLoadByName(m.key, onLoads)
+			if onLoadBridge == "" || linkedDynamic >= 300 {
 				unlinked++
 				continue
 			}
 			linkedDynamic++
 			summary = "DEX 中声明的 native 方法，推断经 JNI_OnLoad 中 RegisterNatives 动态注册（按库名/包名匹配，需动态确认）"
+			bridgeIDs = []string{onLoadBridge}
 		}
 		javaID := b.addJavaMethodNode(m.key, m.dexName, summary)
 		b.addEdge(m.dexID, javaID, EdgeStatic)
-		b.addEdge(javaID, bridgeID, EdgeJNI)
+		for _, bridgeID := range bridgeIDs {
+			b.addEdge(javaID, bridgeID, EdgeJNI)
+		}
 	}
 	if linkedDynamic > 0 {
 		b.indicator(fmt.Sprintf("jni_dynamic_register_inferred:%d", linkedDynamic))
@@ -2084,10 +2105,14 @@ func (b *skeletonBuilder) extractAPK(dexFiles []*zip.File, libsByABI map[string]
 	}
 	// Java_* exports whose declaring DEX is encrypted/packed: derive the
 	// Java side from the symbol itself.
-	for key, bridgeID := range javaBridge {
-		if declared[key] {
-			continue
+	undeclaredKeys := make([]string, 0, len(javaBridge))
+	for key := range javaBridge {
+		if !declared[key] {
+			undeclaredKeys = append(undeclaredKeys, key)
 		}
+	}
+	sort.Strings(undeclaredKeys)
+	for _, key := range undeclaredKeys {
 		owner := defaultApp
 		if i := strings.LastIndexByte(key, '.'); i > 0 {
 			if o, ok := nativeOwner[key[:i]]; ok {
@@ -2096,7 +2121,9 @@ func (b *skeletonBuilder) extractAPK(dexFiles []*zip.File, libsByABI map[string]
 		}
 		javaID := b.addJavaMethodNode(key, "", "由 JNI 导出符号反推的 Java native 方法（DEX 中未找到声明，可能被加固/动态加载）")
 		b.addEdge(owner, javaID, EdgeStatic)
-		b.addEdge(javaID, bridgeID, EdgeJNI)
+		for _, bridgeID := range javaBridge[key] {
+			b.addEdge(javaID, bridgeID, EdgeJNI)
+		}
 	}
 
 	// 4. Module reachability: JNI_OnLoad, DT_NEEDED, loadLibrary strings.

@@ -125,10 +125,9 @@ func (s *Server) revlabCreateVerification(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	planID := strings.TrimSpace(revlabCleanText(req.ID, 128))
-	if planID == "" {
-		planID = "vplan-" + randomHex(6)
-	}
+	// Always generate plan ID server-side (ignore client-supplied req.ID) so a
+	// caller can never overwrite an existing verification plan's audit history.
+	planID := "vplan-" + randomHex(6)
 	status := "draft"
 	restoreStatus := "not_needed"
 	if !isReadOnlyVerificationMode(mode) {
@@ -196,44 +195,59 @@ func (s *Server) revlabApproveVerification(w http.ResponseWriter, r *http.Reques
 
 	ctx := r.Context()
 	svc := s.revlabSvc()
-	plan, found, err := svc.store.GetVerificationPlan(ctx, t.ID, planID)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "load verification plan: "+err.Error())
-		return
-	}
-	if !found {
-		writeErr(w, http.StatusNotFound, fmt.Sprintf("verification plan %q not found", planID))
-		return
-	}
-
 	policy, err := svc.store.GetTargetPolicy(ctx, t.ID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "load target policy: "+err.Error())
 		return
 	}
-	if !isReadOnlyVerificationMode(plan.Mode) && policy.AuthMode != "authorized_test" {
-		writeErr(w, http.StatusForbidden,
-			fmt.Sprintf("target %q is in %q mode; cannot approve controlled verification without auth_mode=\"authorized_test\"", t.ID, policy.AuthMode))
+
+	// Always derive ApprovedBy from the authenticated request session; never
+	// trust a client-supplied req.ApprovedBy string.
+	actor := strings.TrimSpace(s.approver(r))
+	if actor == "" {
+		actor = "operator"
+	}
+	decision := strings.ToLower(strings.TrimSpace(req.Decision))
+	isReject := decision == "reject" || decision == "rejected"
+	eventKind := "verification_approved"
+	if isReject {
+		eventKind = "verification_rejected"
+	}
+
+	// Atomic CAS transition: pending_approval -> approved | rejected.
+	// Rejecting a pending plan is ALWAYS permitted even if the target policy
+	// has been downgraded back to read_only.
+	saved, transitioned, err := svc.store.TransitionVerificationPlan(
+		ctx, t.ID, planID, []string{"pending_approval"},
+		func(plan *revlabstore.VerificationPlan) error {
+			if !isReject && !isReadOnlyVerificationMode(plan.Mode) && policy.AuthMode != "authorized_test" {
+				return revlabErrf(http.StatusForbidden,
+					"target %q is in %q mode; cannot approve controlled verification without auth_mode=\"authorized_test\"",
+					t.ID, policy.AuthMode)
+			}
+			now := time.Now().UTC()
+			plan.ApprovedBy = revlabCleanText(actor, 128)
+			plan.ApprovalNote = strings.TrimSpace(revlabCleanText(req.ApprovalNote, 1024))
+			plan.ApprovedAt = &now
+			if isReject {
+				plan.Status = "rejected"
+			} else {
+				plan.Status = "approved"
+			}
+			return nil
+		},
+	)
+	if err != nil {
+		writeRevlabAPIErr(w, err)
 		return
 	}
-
-	now := time.Now().UTC()
-	plan.ApprovedBy = strings.TrimSpace(revlabCleanText(firstNonEmpty(req.ApprovedBy, "operator"), 128))
-	plan.ApprovalNote = strings.TrimSpace(revlabCleanText(req.ApprovalNote, 1024))
-	plan.ApprovedAt = &now
-
-	decision := strings.ToLower(strings.TrimSpace(req.Decision))
-	eventKind := "verification_approved"
-	if decision == "reject" || decision == "rejected" {
-		plan.Status = "rejected"
-		eventKind = "verification_rejected"
-	} else {
-		plan.Status = "approved"
-	}
-
-	saved, err := svc.store.UpsertVerificationPlan(ctx, plan)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "save verification approval: "+err.Error())
+	if !transitioned {
+		if saved == nil {
+			writeErr(w, http.StatusNotFound, fmt.Sprintf("verification plan %q not found", planID))
+			return
+		}
+		writeErr(w, http.StatusConflict,
+			fmt.Sprintf("verification plan %q is in %q state; only pending_approval plans can be approved or rejected", saved.ID, saved.Status))
 		return
 	}
 
@@ -300,54 +314,117 @@ func (s *Server) revlabRunVerification(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 	svc := s.revlabSvc()
-	plan, found, err := svc.store.GetVerificationPlan(ctx, t.ID, planID)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "load verification plan: "+err.Error())
-		return
-	}
-	if !found {
-		writeErr(w, http.StatusNotFound, fmt.Sprintf("verification plan %q not found", planID))
-		return
-	}
-
 	policy, err := svc.store.GetTargetPolicy(ctx, t.ID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "load target policy: "+err.Error())
 		return
 	}
 
-	readOnly := isReadOnlyVerificationMode(plan.Mode)
-	if !readOnly {
-		if policy.AuthMode != "authorized_test" {
-			writeErr(w, http.StatusForbidden,
-				fmt.Sprintf("target %q is in %q mode; controlled verification requires auth_mode=\"authorized_test\"", t.ID, policy.AuthMode))
+	// Step 1: Atomic CAS claim (approved | draft -> running).
+	// Prevents concurrent /run requests from double-executing the same plan and
+	// prevents terminal plans (completed / rejected / failed) from re-running.
+	claimed, transitioned, err := svc.store.TransitionVerificationPlan(
+		ctx, t.ID, planID, []string{"approved", "draft"},
+		func(p *revlabstore.VerificationPlan) error {
+			if !isReadOnlyVerificationMode(p.Mode) {
+				if policy.AuthMode != "authorized_test" {
+					return revlabErrf(http.StatusForbidden,
+						"target %q is in %q mode; controlled verification requires auth_mode=\"authorized_test\"",
+						t.ID, policy.AuthMode)
+				}
+				if policy.RequireApproval && p.Status != "approved" {
+					return revlabErrf(http.StatusForbidden,
+						"verification plan %q has status %q; explicit operator approval (POST /api/revlab/targets/%s/verifications/%s/approve) is required before execution",
+						p.ID, p.Status, t.ID, p.ID)
+				}
+			}
+			p.Status = "running"
+			return nil
+		},
+	)
+	if err != nil {
+		writeRevlabAPIErr(w, err)
+		return
+	}
+	if !transitioned {
+		if claimed == nil {
+			writeErr(w, http.StatusNotFound, fmt.Sprintf("verification plan %q not found", planID))
 			return
 		}
-		if policy.RequireApproval && plan.Status != "approved" {
+		if claimed.Status == "pending_approval" {
 			writeErr(w, http.StatusForbidden,
 				fmt.Sprintf("verification plan %q has status %q; explicit operator approval (POST /api/revlab/targets/%s/verifications/%s/approve) is required before execution",
-					plan.ID, plan.Status, t.ID, plan.ID))
+					claimed.ID, claimed.Status, t.ID, claimed.ID))
 			return
 		}
+		writeErr(w, http.StatusConflict,
+			fmt.Sprintf("verification plan %q is in %q state and cannot be executed", claimed.ID, claimed.Status))
+		return
 	}
 
+	plan := *claimed
+	readOnly := isReadOnlyVerificationMode(plan.Mode)
+
+	finalizePlan := func(finalStatus string) (*revlabstore.VerificationPlan, error) {
+		finCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		saved, ok, tErr := svc.store.TransitionVerificationPlan(
+			finCtx, t.ID, planID, []string{"running"},
+			func(cur *revlabstore.VerificationPlan) error {
+				cur.Status = finalStatus
+				cur.Verdict = plan.Verdict
+				cur.RestoreStatus = plan.RestoreStatus
+				cur.Results = plan.Results
+				cur.Attribution = plan.Attribution
+				return nil
+			},
+		)
+		if tErr != nil {
+			return nil, tErr
+		}
+		if !ok || saved == nil {
+			return nil, revlabErrf(http.StatusConflict, "verification plan %q left running state before completion", planID)
+		}
+		return saved, nil
+	}
+
+	// Step 2: Execute outside the store lock.
 	if plan.Mode == "emulate_boundary" && len(req.Trials) == 0 {
-		s.executeBoundaryEmulation(ctx, svc, &plan, req.HostID, req.Arch, req.CodeHex, req.EntryAddr, req.Inputs, req.MaxSteps, req.TimeoutMs)
+		if err := s.executeBoundaryEmulation(ctx, svc, &plan, req.HostID, req.Arch, req.CodeHex, req.EntryAddr, req.Inputs, req.MaxSteps, req.TimeoutMs); err != nil {
+			plan.Status = "failed"
+			plan.Verdict = "inconclusive"
+			plan.Results = map[string]any{
+				"mode":  plan.Mode,
+				"error": err.Error(),
+			}
+			_, _ = finalizePlan("failed")
+			writeRevlabAPIErr(w, err)
+			return
+		}
 	} else {
 		evaluateDualSideTrials(&plan, readOnly, req.Trials, req.RestoreVerified)
 	}
 
-	saved, err := svc.store.UpsertVerificationPlan(ctx, plan)
+	// Step 3: Atomic finalize (running -> completed | failed).
+	finalStatus := plan.Status
+	if finalStatus != "failed" {
+		finalStatus = "completed"
+	}
+	saved, err := finalizePlan(finalStatus)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "persist verification result: "+err.Error())
+		writeRevlabAPIErr(w, err)
 		return
 	}
 
+	eventKind := "verification_completed"
+	if saved.Status == "failed" {
+		eventKind = "verification_failed"
+	}
 	s.revlabEmitEvent(ctx, revlabstore.TimelineEvent{
 		TargetID: t.ID,
 		LineID:   saved.LineID,
-		Kind:     "verification_completed",
-		Title:    fmt.Sprintf("Verification %s completed: %s", saved.Title, saved.Verdict),
+		Kind:     eventKind,
+		Title:    fmt.Sprintf("Verification %s %s: %s", saved.Title, saved.Status, saved.Verdict),
 		Summary:  fmt.Sprintf("mode=%s verdict=%s restore=%s", saved.Mode, saved.Verdict, saved.RestoreStatus),
 		NodeID:   saved.NodeID,
 		Payload: map[string]any{
@@ -369,10 +446,40 @@ func (s *Server) executeBoundaryEmulation(
 	hostID, arch, codeHex, entryAddr string,
 	inputs []map[string]any,
 	maxSteps, timeoutMs int,
-) {
+) error {
 	plan.RestoreStatus = "not_needed"
 	codeHex = strings.TrimSpace(codeHex)
-	resolvedHost, endpoint, hasHost := svc.resolveOnlineHostd(ctx, strings.TrimSpace(hostID))
+	explicitHost := strings.TrimSpace(hostID)
+
+	var (
+		resolvedHost string
+		endpoint     string
+		hasHost      bool
+	)
+	if explicitHost != "" {
+		if err := revlabValidateHostID(explicitHost); err != nil {
+			return revlabErrf(http.StatusBadRequest, "%s", err.Error())
+		}
+		// Never silently fall back to a different host when the caller pinned
+		// an explicit host_id.
+		rec, ok, err := svc.store.GetHost(ctx, explicitHost)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return revlabErrf(http.StatusNotFound, "revlab host %q not found", explicitHost)
+		}
+		if !rec.Online || strings.TrimSpace(rec.Endpoint) == "" {
+			return revlabErrf(http.StatusServiceUnavailable, "revlab host %q is offline; refusing cross-host fallback", explicitHost)
+		}
+		ep, vErr := svc.validateHostdEndpoint(rec.Endpoint)
+		if vErr != nil {
+			return revlabErrf(http.StatusBadGateway, "%s", vErr.Error())
+		}
+		resolvedHost, endpoint, hasHost = rec.ID, ep, true
+	} else {
+		resolvedHost, endpoint, hasHost = svc.resolveOnlineHostd(ctx, "")
+	}
 
 	if codeHex == "" || !hasHost {
 		guidance := "Provide code_hex (function machine bytes) and ensure an online revlab-hostd with Unicorn support is registered to execute offline boundary emulation."
@@ -392,7 +499,7 @@ func (s *Server) executeBoundaryEmulation(
 			"method": "offline_unicorn_boundary",
 			"host":   resolvedHost,
 		}
-		return
+		return nil
 	}
 
 	if strings.TrimSpace(arch) == "" {
@@ -438,7 +545,7 @@ func (s *Server) executeBoundaryEmulation(
 			"method": "offline_unicorn_boundary",
 			"host":   resolvedHost,
 		}
-		return
+		return nil
 	}
 
 	var emulResp map[string]any
@@ -449,7 +556,7 @@ func (s *Server) executeBoundaryEmulation(
 			"mode":  "emulate_boundary",
 			"error": "invalid JSON from hostd /v1/emulate/boundary: " + err.Error(),
 		}
-		return
+		return nil
 	}
 
 	crashFound := detectBoundaryCrash(emulResp)
@@ -474,6 +581,7 @@ func (s *Server) executeBoundaryEmulation(
 		"host":   resolvedHost,
 		"arch":   arch,
 	}
+	return nil
 }
 
 func detectBoundaryCrash(resp map[string]any) bool {

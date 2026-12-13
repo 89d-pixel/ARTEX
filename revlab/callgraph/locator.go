@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -59,16 +60,20 @@ func ComputeActionDiff(g *Graph, baseline, triggered TraceCapture) []DiffCandida
 
 	accumulate := func(hits []DynamicHit, isTriggered bool) {
 		for _, h := range hits {
+			srcID := NormalizeNodeID(h.SrcID)
+			dstID := NormalizeNodeID(h.DstID)
+			srcName := NormalizeJNIDescriptor(h.SrcName)
+			dstName := NormalizeJNIDescriptor(h.DstName)
 			c := clampHitCount(h.Count)
-			if h.SrcID != "" {
-				a := getAcc(h.SrcID)
+			if srcID != "" {
+				a := getAcc(srcID)
 				if isTriggered {
-					a.triggeredHits += c
+					a.triggeredHits = addHitCount(a.triggeredHits, c)
 				} else {
-					a.baselineHits += c
+					a.baselineHits = addHitCount(a.baselineHits, c)
 				}
-				if a.fallbackName == "" && h.SrcName != "" {
-					a.fallbackName = h.SrcName
+				if a.fallbackName == "" && srcName != "" {
+					a.fallbackName = srcName
 				}
 				if a.fallbackLang == "" && h.SrcLang != "" {
 					a.fallbackLang = h.SrcLang
@@ -77,15 +82,15 @@ func ComputeActionDiff(g *Graph, baseline, triggered TraceCapture) []DiffCandida
 					a.fallbackPkg = h.SrcPkg
 				}
 			}
-			if h.DstID != "" && h.DstID != h.SrcID {
-				a := getAcc(h.DstID)
+			if dstID != "" && dstID != srcID {
+				a := getAcc(dstID)
 				if isTriggered {
-					a.triggeredHits += c
+					a.triggeredHits = addHitCount(a.triggeredHits, c)
 				} else {
-					a.baselineHits += c
+					a.baselineHits = addHitCount(a.baselineHits, c)
 				}
-				if a.fallbackName == "" && h.DstName != "" {
-					a.fallbackName = h.DstName
+				if a.fallbackName == "" && dstName != "" {
+					a.fallbackName = dstName
 				}
 				if a.fallbackLang == "" && h.DstLang != "" {
 					a.fallbackLang = h.DstLang
@@ -229,17 +234,21 @@ func ComputeActionDiff(g *Graph, baseline, triggered TraceCapture) []DiffCandida
 }
 
 func resolveBlockOwner(block string, nodeByID, nodeByAddr map[string]Node) string {
-	// Convention 1: "<nodeID>@<blockAddr>"
-	if idx := strings.IndexByte(block, '@'); idx > 0 {
-		prefix := strings.TrimSpace(block[:idx])
-		if _, ok := nodeByID[prefix]; ok {
+	// Convention 1: "<nodeID>@<blockAddr>" (use LastIndexByte so node IDs
+	// containing '@' do not truncate prematurely).
+	if idx := strings.LastIndexByte(block, '@'); idx > 0 {
+		prefix := NormalizeNodeID(block[:idx])
+		if prefix != "" {
+			if _, ok := nodeByID[prefix]; ok {
+				return prefix
+			}
 			return prefix
 		}
-		return prefix
 	}
 	// Convention 2: exact node ID or address match.
-	if _, ok := nodeByID[block]; ok {
-		return block
+	normBlock := NormalizeNodeID(block)
+	if _, ok := nodeByID[normBlock]; ok {
+		return normBlock
 	}
 	if norm := normalizeHexAddr(block); norm != "" {
 		if n, ok := nodeByAddr[norm]; ok {
@@ -681,11 +690,13 @@ func IngestRuntimeDump(g *Graph, spec RuntimeDumpSpec) (addedNodes int, addedEdg
 	if g == nil {
 		return 0, 0, 0, errors.New("target graph is required")
 	}
-	filePath := strings.TrimSpace(spec.FilePath)
+	origFilePath := strings.TrimSpace(spec.FilePath)
+	filePath := origFilePath
 	if len(spec.RawBytes) == 0 && filePath == "" {
 		return 0, 0, 0, errors.New("runtime dump requires raw_bytes or file_path")
 	}
 
+	var tmpPath string
 	if len(spec.RawBytes) > 0 {
 		ext := ""
 		if f := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(spec.Format)), "."); f != "" {
@@ -695,7 +706,7 @@ func IngestRuntimeDump(g *Graph, spec RuntimeDumpSpec) (addedNodes int, addedEdg
 		if tmpErr != nil {
 			return 0, 0, 0, fmt.Errorf("create temp dump file: %w", tmpErr)
 		}
-		tmpPath := tmp.Name()
+		tmpPath = tmp.Name()
 		defer os.Remove(tmpPath)
 		if _, wErr := tmp.Write(spec.RawBytes); wErr != nil {
 			_ = tmp.Close()
@@ -709,7 +720,11 @@ func IngestRuntimeDump(g *Graph, spec RuntimeDumpSpec) (addedNodes int, addedEdg
 
 	label := strings.TrimSpace(spec.Label)
 	if label == "" {
-		label = filepath.Base(filePath)
+		if tmpPath != "" {
+			label = firstNonEmpty(strings.TrimSpace(spec.Format), "runtime-dump")
+		} else {
+			label = filepath.Base(filePath)
+		}
 	}
 	res, err := ExtractStaticSkeleton(g.TargetID(), filePath, label)
 	if err != nil {
@@ -727,6 +742,10 @@ func IngestRuntimeDump(g *Graph, spec RuntimeDumpSpec) (addedNodes int, addedEdg
 	// Tag nodes with runtime_dump_source and check for conflicts with existing nodes.
 	for i := range extractedNodes {
 		n := &extractedNodes[i]
+		// Never leak ephemeral /tmp/revlab-dump-* paths into persisted nodes.
+		if tmpPath != "" && n.FilePath == tmpPath {
+			n.FilePath = origFilePath
+		}
 		if n.Meta == nil {
 			n.Meta = make(map[string]any)
 		}
@@ -787,17 +806,14 @@ func IngestRuntimeDump(g *Graph, spec RuntimeDumpSpec) (addedNodes int, addedEdg
 
 func normalizeHexAddr(s string) string {
 	s = strings.ToLower(strings.TrimSpace(s))
-	if s == "" {
+	if !strings.HasPrefix(s, "0x") || len(s) <= 2 {
 		return ""
 	}
-	if strings.HasPrefix(s, "0x") {
-		hexPart := strings.TrimLeft(s[2:], "0")
-		if hexPart == "" {
-			return "0x0"
-		}
-		return "0x" + hexPart
+	v, err := strconv.ParseUint(s[2:], 16, 64)
+	if err != nil {
+		return ""
 	}
-	return ""
+	return fmt.Sprintf("0x%x", v)
 }
 
 func normalizeHexAddrOrRaw(s string) string {

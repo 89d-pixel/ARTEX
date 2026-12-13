@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -422,6 +423,149 @@ RETURNING created_at, updated_at`,
 	return plan, nil
 }
 
+// TransitionVerificationPlan atomically transitions a verification plan from
+// one of allowedFrom statuses by executing mutate under an exclusive lock
+// (s.mu.Lock in memory; SELECT ... FOR UPDATE inside a transaction in PG).
+//
+// Returns:
+//   - (nil, false, nil)      if the plan does not exist
+//   - (&current, false, nil) if current.Status is not in allowedFrom
+//   - (&updated, true, nil)  if the transition succeeded and was persisted
+//   - (nil, false, err)      if mutate or storage returned an error
+func (s *Store) TransitionVerificationPlan(
+	ctx context.Context,
+	targetID, planID string,
+	allowedFrom []string,
+	mutate func(*VerificationPlan) error,
+) (*VerificationPlan, bool, error) {
+	targetID = strings.TrimSpace(targetID)
+	planID = strings.TrimSpace(planID)
+	if targetID == "" || planID == "" {
+		return nil, false, nil
+	}
+
+	now := s.currentTime()
+	if s.db == nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		k := scopedKey(targetID, planID)
+		cur, ok := s.mem.verificationPlans[k]
+		if !ok {
+			return nil, false, nil
+		}
+		if !slices.Contains(allowedFrom, cur.Status) {
+			cp := cloneVerificationPlan(cur)
+			return &cp, false, nil
+		}
+		next := cloneVerificationPlan(cur)
+		if mutate != nil {
+			if err := mutate(&next); err != nil {
+				return nil, false, err
+			}
+		}
+		next.ID = cur.ID
+		next.TargetID = cur.TargetID
+		next.CreatedAt = cur.CreatedAt
+		next.UpdatedAt = now
+		if next.ApprovedAt != nil {
+			ts := next.ApprovedAt.UTC()
+			next.ApprovedAt = &ts
+		}
+		stored := cloneVerificationPlan(next)
+		s.mem.verificationPlans[k] = stored
+		ret := cloneVerificationPlan(stored)
+		return &ret, true, nil
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, false, fmt.Errorf("begin verification transition tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	cur, err := scanVerificationPlanRow(tx.QueryRowContext(ctx, `
+SELECT id, target_id, line_id, node_id, title, mode, status,
+       approved_by, approved_at, approval_note,
+       test_matrix_json, results_json, restore_status, verdict, attribution_json,
+       created_at, updated_at
+FROM revlab_verification_plans
+WHERE target_id = $1 AND id = $2
+FOR UPDATE`, targetID, planID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("lock verification plan %s/%s: %w", targetID, planID, err)
+	}
+	if !slices.Contains(allowedFrom, cur.Status) {
+		return &cur, false, nil
+	}
+
+	next := cloneVerificationPlan(cur)
+	if mutate != nil {
+		if err := mutate(&next); err != nil {
+			return nil, false, err
+		}
+	}
+	next.ID = cur.ID
+	next.TargetID = cur.TargetID
+	next.CreatedAt = cur.CreatedAt
+	next.UpdatedAt = s.currentTime()
+	if next.ApprovedAt != nil {
+		ts := next.ApprovedAt.UTC()
+		next.ApprovedAt = &ts
+	}
+
+	matrixJSON, err := marshalJSONSlice(next.TestMatrix)
+	if err != nil {
+		return nil, false, fmt.Errorf("marshal test_matrix: %w", err)
+	}
+	resultsJSON, err := marshalJSONMap(next.Results)
+	if err != nil {
+		return nil, false, fmt.Errorf("marshal results: %w", err)
+	}
+	attrJSON, err := marshalJSONMap(next.Attribution)
+	if err != nil {
+		return nil, false, fmt.Errorf("marshal attribution: %w", err)
+	}
+	var approvedAt sql.NullTime
+	if next.ApprovedAt != nil {
+		approvedAt = sql.NullTime{Time: next.ApprovedAt.UTC(), Valid: true}
+	}
+
+	if err := tx.QueryRowContext(ctx, `
+UPDATE revlab_verification_plans SET
+    line_id          = $3,
+    node_id          = $4,
+    title            = $5,
+    mode             = $6,
+    status           = $7,
+    approved_by      = $8,
+    approved_at      = $9,
+    approval_note    = $10,
+    test_matrix_json = $11::jsonb,
+    results_json     = $12::jsonb,
+    restore_status   = $13,
+    verdict          = $14,
+    attribution_json = $15::jsonb,
+    updated_at       = $16
+WHERE target_id = $1 AND id = $2
+RETURNING created_at, updated_at`,
+		next.TargetID, next.ID, next.LineID, next.NodeID, next.Title, next.Mode, next.Status,
+		next.ApprovedBy, approvedAt, next.ApprovalNote,
+		string(matrixJSON), string(resultsJSON), next.RestoreStatus, next.Verdict, string(attrJSON),
+		next.UpdatedAt,
+	).Scan(&next.CreatedAt, &next.UpdatedAt); err != nil {
+		return nil, false, fmt.Errorf("update verification plan %s/%s: %w", targetID, planID, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, false, fmt.Errorf("commit verification plan %s/%s: %w", targetID, planID, err)
+	}
+	next.CreatedAt = next.CreatedAt.UTC()
+	next.UpdatedAt = next.UpdatedAt.UTC()
+	return &next, true, nil
+}
+
 func scanVerificationPlanRow(sc rowScanner) (VerificationPlan, error) {
 	var p VerificationPlan
 	var approvedAt sql.NullTime
@@ -811,6 +955,72 @@ ORDER BY seq ASC
 LIMIT $4`, targetID, sinceSeq, kind, limit)
 	if err != nil {
 		return nil, fmt.Errorf("list timeline events: %w", err)
+	}
+	defer rows.Close()
+	var out []TimelineEvent
+	for rows.Next() {
+		var ev TimelineEvent
+		var payloadRaw []byte
+		if err := rows.Scan(&ev.Seq, &ev.TargetID, &ev.LineID, &ev.Kind, &ev.Title, &ev.Summary, &ev.NodeID, &payloadRaw, &ev.CreatedAt); err != nil {
+			return nil, err
+		}
+		ev.CreatedAt = ev.CreatedAt.UTC()
+		if len(payloadRaw) > 0 {
+			if err := json.Unmarshal(payloadRaw, &ev.Payload); err != nil {
+				return nil, fmt.Errorf("unmarshal timeline payload: %w", err)
+			}
+		}
+		out = append(out, ev)
+	}
+	return out, rows.Err()
+}
+
+// ListTimelineEventsFrom returns events for targetID with seq >= fromSeq
+// (inclusive, clamped to >= 1), optionally filtered by kind, ordered by
+// seq ASC, capped by limit (default 200, max 1000).
+func (s *Store) ListTimelineEventsFrom(ctx context.Context, targetID string, fromSeq int64, kind string, limit int) ([]TimelineEvent, error) {
+	targetID = strings.TrimSpace(targetID)
+	kind = strings.TrimSpace(kind)
+	if targetID == "" {
+		return nil, nil
+	}
+	if fromSeq < 1 {
+		fromSeq = 1
+	}
+	if limit <= 0 {
+		limit = 200
+	} else if limit > 1000 {
+		limit = 1000
+	}
+
+	if s.db == nil {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		all := s.mem.timelineEvents[targetID]
+		out := make([]TimelineEvent, 0, min(len(all), limit))
+		for _, ev := range all {
+			if ev.Seq < fromSeq {
+				continue
+			}
+			if kind != "" && ev.Kind != kind {
+				continue
+			}
+			out = append(out, cloneTimelineEvent(ev))
+			if len(out) >= limit {
+				break
+			}
+		}
+		return out, nil
+	}
+
+	rows, err := s.db.QueryContext(ctx, `
+SELECT seq, target_id, line_id, kind, title, summary, node_id, payload_json, created_at
+FROM revlab_timeline_events
+WHERE target_id = $1 AND seq >= $2 AND ($3 = '' OR kind = $3)
+ORDER BY seq ASC
+LIMIT $4`, targetID, fromSeq, kind, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list timeline events from %d: %w", fromSeq, err)
 	}
 	defer rows.Close()
 	var out []TimelineEvent
@@ -1289,70 +1499,12 @@ func (s *Store) GetReportWorkbenchSnapshot(ctx context.Context, targetID string)
 	}
 	snap.Target = &tRec
 
-	// 1. Call graph nodes & edges.
-	if err := func() error {
-		nodeRows, err := tx.QueryContext(ctx, `
-SELECT node_id, name, lang, pkg, addr, file_path, hit_count, meta_json
-FROM revlab_callgraph_nodes
-WHERE target_id = $1`, targetID)
-		if err != nil {
-			return fmt.Errorf("snapshot callgraph nodes: %w", err)
-		}
-		defer nodeRows.Close()
-		var nodes []callgraph.Node
-		for nodeRows.Next() {
-			var n callgraph.Node
-			var lang string
-			var metaRaw []byte
-			if err := nodeRows.Scan(&n.ID, &n.Name, &lang, &n.Pkg, &n.Addr, &n.FilePath, &n.HitCount, &metaRaw); err != nil {
-				return err
-			}
-			n.Lang = callgraph.MethodLang(lang)
-			if len(metaRaw) > 0 {
-				if err := json.Unmarshal(metaRaw, &n.Meta); err != nil {
-					return fmt.Errorf("unmarshal node meta: %w", err)
-				}
-			}
-			nodes = append(nodes, n)
-		}
-		if err := nodeRows.Err(); err != nil {
-			return err
-		}
-		if err := nodeRows.Close(); err != nil {
-			return err
-		}
-
-		edgeRows, err := tx.QueryContext(ctx, `
-SELECT src_id, dst_id, kind, hit_count, first_hit_at, sample_args
-FROM revlab_callgraph_edges
-WHERE target_id = $1`, targetID)
-		if err != nil {
-			return fmt.Errorf("snapshot callgraph edges: %w", err)
-		}
-		defer edgeRows.Close()
-		var edges []callgraph.Edge
-		for edgeRows.Next() {
-			var e callgraph.Edge
-			var kind string
-			var firstHit sql.NullTime
-			if err := edgeRows.Scan(&e.SrcID, &e.DstID, &kind, &e.HitCount, &firstHit, &e.SampleArgs); err != nil {
-				return err
-			}
-			e.Kind = callgraph.EdgeKind(kind)
-			if firstHit.Valid {
-				ts := firstHit.Time.UTC()
-				e.FirstHitAt = &ts
-			}
-			edges = append(edges, e)
-		}
-		if err := edgeRows.Err(); err != nil {
-			return err
-		}
-		snap.Graph.MergeStatic(nodes, edges)
-		return nil
-	}(); err != nil {
-		return ReportWorkbenchSnapshot{}, err
+	// 1. Call graph nodes & edges (including migration 0006 attribution & edge meta columns).
+	loadedGraph, err := loadCallGraphInTx(ctx, tx, targetID)
+	if err != nil {
+		return ReportWorkbenchSnapshot{}, fmt.Errorf("snapshot callgraph: %w", err)
 	}
+	snap.Graph = loadedGraph
 
 	// 2. Flow entities.
 	if err := func() error {

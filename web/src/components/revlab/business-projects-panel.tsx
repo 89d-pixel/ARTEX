@@ -227,6 +227,7 @@ export function BusinessProjectsPanel({
       matchesProject(p, q, targetsById),
   );
   const activeProject = projects.find((p) => p.id === activeBusinessProjectId);
+  const comparableProjects = React.useMemo(() => projects.filter((p) => p.objects.length >= 2), [projects]);
 
   const openProjectDiff = (p: RevlabBusinessProject) => {
     setDiffCtx({
@@ -242,12 +243,14 @@ export function BusinessProjectsPanel({
     });
   };
 
-  const openGlobalDiff = () => {
-    setDiffCtx({
-      projectId: "",
-      title: t("All samples"),
-      candidates: targets.map((t) => ({ id: t.id, label: targetLabel(t), sha256: t.sha256 })),
-    });
+  const openQuickDiff = () => {
+    const targetProject =
+      activeProject && activeProject.objects.length >= 2 ? activeProject : comparableProjects[0];
+    if (!targetProject) {
+      toast.info(t("Attach at least two research items to a business project to compare versions."));
+      return;
+    }
+    openProjectDiff(targetProject);
   };
 
   const handleDetach = async (project: RevlabBusinessProject, object: RevlabProjectObject) => {
@@ -347,7 +350,18 @@ export function BusinessProjectsPanel({
         </div>
         <div className="ml-auto flex flex-wrap items-center gap-2">
           {targets.length >= 2 && (
-            <Button size="sm" variant="outline" className="h-8" onClick={openGlobalDiff}>
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-8"
+              disabled={comparableProjects.length === 0}
+              title={
+                comparableProjects.length === 0
+                  ? t("Attach at least two research items to a business project to compare versions.")
+                  : undefined
+              }
+              onClick={openQuickDiff}
+            >
               <GitCompareArrowsIcon className="size-3.5" />
               {t("Quick version comparison")}
             </Button>

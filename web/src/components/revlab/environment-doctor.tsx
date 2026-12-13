@@ -2031,7 +2031,7 @@ function ConnectHostdGuide({ os, host }: { os: RevlabHostOS; host?: RevlabHost }
   const cmds = buildHostdCommands(os, origin);
   // ARTEX connects to hostd's /mcp; inside Docker, 127.0.0.1 is the container, not the host.
   const endpoint = present(host?.endpoint)?.replace(/\/+$/, "");
-  const mcpURL = endpoint ? `${endpoint}/mcp` : "http://<hostd-ip>:9100/mcp";
+  const mcpURL = endpoint ? `${endpoint}/mcp` : "http://host.docker.internal:9100/mcp";
   const loopbackEndpoint = endpoint ? isLoopbackOrigin(endpoint) : false;
   const mcpName = `revlab-hostd-${(present(host?.name) ?? hostOsLabel(os)).toLowerCase().replace(/[^a-z0-9-]+/g, "-")}`;
 
@@ -2052,7 +2052,7 @@ function ConnectHostdGuide({ os, host }: { os: RevlabHostOS; host?: RevlabHost }
           <p className="text-muted-foreground text-xs">
             <KeyRoundIcon className="mr-1 inline size-3 align-[-2px]" />
             {t(
-              "Use one ARTEX access token as REVLAB_HOSTD_TOKEN here and ARTEX_REVLAB_HOSTD_TOKEN on the server. -listen must be an address ARTEX can reach: it is the endpoint hostd advertises.",
+              "Set REVLAB_HOSTD_TOKEN (matching ARTEX_REVLAB_HOSTD_TOKEN on the server) and REVLAB_REGISTER_TOKEN (your ARTEX session/API token for heartbeat registration). Pass --endpoint http://host.docker.internal:9100 when ARTEX runs in Docker on the same machine.",
             )}
           </p>
           <CopyBlock code={cmds.run} label={os === "windows" ? "PowerShell" : "zsh / bash"} />

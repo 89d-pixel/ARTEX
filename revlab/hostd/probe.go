@@ -188,11 +188,10 @@ func findDockerCLI() string {
 	return findExecutable(names, dirs...)
 }
 
-// probeRevlabStaticImage reports the revlab-static sandbox image as the
-// "angr" tool under path key "revlab-static-docker" so
-// revlab.EvaluateReadiness marks that dependency ready. The docker path is
-// deliberately not recorded as "docker": on macOS/Windows that key would make
-// the emulator registry treat docker as a redroid runtime.
+// probeRevlabStaticImage inspects the revlab-static sandbox image and its
+// `org.artex.revlab.heavy` label. It only marks "angr" ready when the image
+// was built with INSTALL_HEAVY=1 (label == "1"), preventing light images
+// without angr/qiling/msynth from falsely claiming symbolic engine readiness.
 //
 // A stopped Docker daemon makes `image inspect` fail fast; the 3s timeout
 // covers a hung daemon so the probe never stalls on it.
@@ -202,15 +201,23 @@ func probeRevlabStaticImage(ctx context.Context, acc *probeAcc, dockerPath strin
 	}
 	res, err := run(ctx, ToolExecRequest{
 		Binary:  dockerPath,
-		Args:    []string{"image", "inspect", "--format", "{{.Id}}", revlabStaticImage},
+		Args:    []string{"image", "inspect", "--format", `{{.Id}}|{{index .Config.Labels "org.artex.revlab.heavy"}}`, revlabStaticImage},
 		Timeout: 3 * time.Second,
 	})
-	if err != nil || res.ExitCode != 0 || !strings.HasPrefix(strings.TrimSpace(res.Stdout), "sha256:") {
+	if err != nil || res.ExitCode != 0 {
+		return false
+	}
+	idPart, heavyLabel, _ := strings.Cut(strings.TrimSpace(res.Stdout), "|")
+	if !strings.HasPrefix(strings.TrimSpace(idPart), "sha256:") {
+		return false
+	}
+	acc.addPath("revlab-static-docker", "docker://"+revlabStaticImage)
+	if strings.TrimSpace(heavyLabel) != "1" {
 		return false
 	}
 	acc.addTool("angr", "revlab-static-docker", "docker://"+revlabStaticImage)
 	// EvaluateReadiness reports toolPaths[ToolID] as detected_path; angr
-	// ships inside this image, so the image URI is its location.
+	// ships inside this heavy image, so the image URI is its location.
 	acc.addPath("angr", "docker://"+revlabStaticImage)
 	return true
 }

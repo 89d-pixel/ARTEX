@@ -191,7 +191,9 @@ func TestRevlabProjectIsolationAndInvalidInput(t *testing.T) {
 	}
 	check(1)
 	rs.expectProjectStatus(t, "GET", target+"/code/file?kind=archive&path=assets/config.json", nil, 200)
-	rs.expectProjectStatus(t, "DELETE", target, nil, 200)
+	// Referenced by business project B -> refuse plain DELETE with 409 Conflict unless ?force=1.
+	rs.expectProjectStatus(t, "DELETE", target, nil, 409)
+	rs.expectProjectStatus(t, "DELETE", target+"?force=1", nil, 200)
 	check(0)
 	rs.expectProjectStatus(t, "GET", target+"/code/tree", nil, 404)
 }

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -68,29 +69,74 @@ func revlabResearchProjectID(r *http.Request) string {
 	return strings.TrimSpace(r.URL.Query().Get("project_id"))
 }
 
+// revlabVerifyProjectTargetBinding ensures that whenever a non-empty business
+// project_id is provided, targetID is actually attached to that project in
+// revlab_project_objects.
+func revlabVerifyProjectTargetBinding(ctx context.Context, st *revlabstore.Store, projectID, targetID string) error {
+	projectID = strings.TrimSpace(projectID)
+	if projectID == "" {
+		return nil
+	}
+	if !revlabToolProjectID.MatchString(projectID) {
+		return revlabErrf(http.StatusBadRequest, "invalid project_id %q", projectID)
+	}
+	objs, err := st.ListProjectObjects(ctx, projectID)
+	if err != nil {
+		return err
+	}
+	for _, obj := range objs {
+		if obj.TargetID == targetID {
+			return nil
+		}
+	}
+	return revlabErrf(http.StatusForbidden, "target %q is not bound to business project %q", targetID, projectID)
+}
+
+func (s *Server) revlabRequireProjectTargetBinding(w http.ResponseWriter, r *http.Request, projectID, targetID string) bool {
+	if strings.TrimSpace(projectID) == "" {
+		return true
+	}
+	st, err := s.revlabStore()
+	if err != nil {
+		writeRevlabAPIErr(w, err)
+		return false
+	}
+	if err := revlabVerifyProjectTargetBinding(r.Context(), st, projectID, targetID); err != nil {
+		writeRevlabAPIErr(w, err)
+		return false
+	}
+	return true
+}
+
 // Scope both the source and destination of edits, not just the workspace view.
 func (s *Server) revlabResearchLineForEdit(w http.ResponseWriter, r *http.Request, targetID, lineID string) (revlabstore.ResearchLineRecord, bool) {
-	line, found, err := s.revlabSvc().store.GetResearchLine(r.Context(), targetID, lineID)
+	projectID := revlabResearchProjectID(r)
+	if !s.revlabRequireProjectTargetBinding(w, r, projectID, targetID) {
+		return revlabstore.ResearchLineRecord{}, false
+	}
+	line, found, err := s.revlabSvc().store.GetResearchLineByScope(r.Context(), targetID, projectID, lineID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return revlabstore.ResearchLineRecord{}, false
 	}
-	if projectID := revlabResearchProjectID(r); !found || (projectID != "" && line.ProjectID != projectID) {
+	if !found || line.ProjectID != projectID {
 		writeErr(w, http.StatusNotFound, "research line not found")
 		return revlabstore.ResearchLineRecord{}, false
 	}
 	return line, true
 }
 
-func (s *Server) revlabBuildResearchWorkspace(r *http.Request, targetID string) (revlabResearchWorkspaceDTO, error) {
+func (s *Server) revlabBuildResearchWorkspaceScoped(ctx context.Context, targetID, projectID string) (revlabResearchWorkspaceDTO, error) {
 	svc := s.revlabSvc()
-	ctx := r.Context()
 	meta, err := s.revlabProjectMeta(ctx, targetID)
 	if err != nil {
 		return revlabResearchWorkspaceDTO{}, err
 	}
-	goal, _ := meta["research_goal"].(string)
-	projectID := revlabResearchProjectID(r)
+	var targetMeta map[string]any
+	if t, ok, err := svc.store.GetTargetByID(ctx, targetID); err == nil && ok {
+		targetMeta = t.Meta
+	}
+	goal := revlabReadResearchGoal(meta, targetMeta, projectID)
 	lines, err := svc.store.ListResearchLinesByScope(ctx, targetID, projectID)
 	if err != nil {
 		return revlabResearchWorkspaceDTO{}, err
@@ -128,10 +174,17 @@ func (s *Server) revlabBuildResearchWorkspace(r *http.Request, targetID string) 
 	}, nil
 }
 
+func (s *Server) revlabBuildResearchWorkspace(r *http.Request, targetID string) (revlabResearchWorkspaceDTO, error) {
+	return s.revlabBuildResearchWorkspaceScoped(r.Context(), targetID, revlabResearchProjectID(r))
+}
+
 // GET /api/revlab/targets/{id}/research
 func (s *Server) revlabGetResearch(w http.ResponseWriter, r *http.Request) {
 	t, ok := s.revlabLoadTargetOr404(w, r)
 	if !ok {
+		return
+	}
+	if !s.revlabRequireProjectTargetBinding(w, r, revlabResearchProjectID(r), t.ID) {
 		return
 	}
 	ws, err := s.revlabBuildResearchWorkspace(r, t.ID)
@@ -148,6 +201,10 @@ func (s *Server) revlabUpdateResearchGoal(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
+	projectID := revlabResearchProjectID(r)
+	if !s.revlabRequireProjectTargetBinding(w, r, projectID, t.ID) {
+		return
+	}
 	var req struct {
 		Goal string `json:"goal"`
 	}
@@ -158,14 +215,18 @@ func (s *Server) revlabUpdateResearchGoal(w http.ResponseWriter, r *http.Request
 		return
 	}
 	goal := revlabCleanText(strings.TrimSpace(req.Goal), revlabMaxResearchGoalBytes)
-	if _, err := s.revlabUpdateProjectMeta(r.Context(), t.ID, map[string]string{"research_goal": goal}); err != nil {
+	if _, err := s.revlabUpdateResearchGoalMeta(r.Context(), t.ID, projectID, goal); err != nil {
 		writeErr(w, http.StatusInternalServerError, "update research goal: "+err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"target_id":     t.ID,
 		"research_goal": goal,
-	})
+	}
+	if projectID != "" {
+		resp["project_id"] = projectID
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // POST /api/revlab/targets/{id}/research/lines
@@ -193,6 +254,9 @@ func (s *Server) revlabCreateResearchLine(w http.ResponseWriter, r *http.Request
 			return
 		}
 		projectID = scope
+	}
+	if !s.revlabRequireProjectTargetBinding(w, r, projectID, t.ID) {
+		return
 	}
 	title := revlabCleanText(strings.TrimSpace(req.Title), revlabMaxResearchTitleBytes)
 	if title == "" {
@@ -282,7 +346,28 @@ func (s *Server) revlabUpdateResearchLine(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, updated)
+	scopedEntries, err := s.revlabSvc().store.ListResearchEntriesByScope(r.Context(), t.ID, updated.ProjectID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	lineEntries := make([]revlabstore.ResearchEntryRecord, 0)
+	for _, e := range scopedEntries {
+		if e.LineID == updated.ID {
+			lineEntries = append(lineEntries, e)
+		}
+	}
+	writeJSON(w, http.StatusOK, revlabResearchLineDTO{
+		ID:        updated.ID,
+		TargetID:  updated.TargetID,
+		ProjectID: updated.ProjectID,
+		Title:     updated.Title,
+		Summary:   updated.Summary,
+		Status:    updated.Status,
+		CreatedAt: updated.CreatedAt,
+		UpdatedAt: updated.UpdatedAt,
+		Entries:   lineEntries,
+	})
 }
 
 // DELETE /api/revlab/targets/{id}/research/lines/{lineId}
@@ -296,10 +381,11 @@ func (s *Server) revlabDeleteResearchLine(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusBadRequest, "missing lineId")
 		return
 	}
-	if _, found := s.revlabResearchLineForEdit(w, r, t.ID, lineID); !found {
+	line, found := s.revlabResearchLineForEdit(w, r, t.ID, lineID)
+	if !found {
 		return
 	}
-	deleted, err := s.revlabSvc().store.DeleteResearchLine(r.Context(), t.ID, lineID)
+	deleted, err := s.revlabSvc().store.DeleteResearchLineByScope(r.Context(), t.ID, line.ProjectID, lineID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -322,7 +408,8 @@ func (s *Server) revlabCreateResearchEntry(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusBadRequest, "missing lineId")
 		return
 	}
-	if _, found := s.revlabResearchLineForEdit(w, r, t.ID, lineID); !found {
+	line, found := s.revlabResearchLineForEdit(w, r, t.ID, lineID)
+	if !found {
 		return
 	}
 
@@ -359,7 +446,7 @@ func (s *Server) revlabCreateResearchEntry(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	rec, err := s.revlabSvc().store.UpsertResearchEntry(r.Context(), revlabstore.ResearchEntryRecord{
+	rec, err := s.revlabSvc().store.UpsertResearchEntryByScope(r.Context(), line.ProjectID, revlabstore.ResearchEntryRecord{
 		ID:       revlabNewResearchID("rent"),
 		TargetID: t.ID,
 		LineID:   lineID,
@@ -455,7 +542,7 @@ func (s *Server) revlabUpdateResearchEntry(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	updated, err := s.revlabSvc().store.UpsertResearchEntry(r.Context(), existing)
+	updated, err := s.revlabSvc().store.UpsertResearchEntryByScope(r.Context(), source.ProjectID, existing)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -474,21 +561,20 @@ func (s *Server) revlabDeleteResearchEntry(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusBadRequest, "missing entryId")
 		return
 	}
-	if revlabResearchProjectID(r) != "" {
-		entry, found, err := s.revlabSvc().store.GetResearchEntry(r.Context(), t.ID, entryID)
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		if !found {
-			writeErr(w, http.StatusNotFound, "research entry not found")
-			return
-		}
-		if _, found := s.revlabResearchLineForEdit(w, r, t.ID, entry.LineID); !found {
-			return
-		}
+	entry, found, err := s.revlabSvc().store.GetResearchEntry(r.Context(), t.ID, entryID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
 	}
-	deleted, err := s.revlabSvc().store.DeleteResearchEntry(r.Context(), t.ID, entryID)
+	if !found {
+		writeErr(w, http.StatusNotFound, "research entry not found")
+		return
+	}
+	line, found := s.revlabResearchLineForEdit(w, r, t.ID, entry.LineID)
+	if !found {
+		return
+	}
+	deleted, err := s.revlabSvc().store.DeleteResearchEntryByScope(r.Context(), t.ID, line.ProjectID, entryID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -522,8 +608,9 @@ func (s *Server) revlabImportResearch(w http.ResponseWriter, r *http.Request) {
 		Entries []importEntry `json:"entries"`
 	}
 	var payload struct {
-		Version int `json:"version"`
-		Project *struct {
+		Version   int    `json:"version"`
+		ProjectID string `json:"project_id"`
+		Project   *struct {
 			Title string       `json:"title"`
 			Lines []importLine `json:"lines"`
 		} `json:"project"`
@@ -532,6 +619,17 @@ func (s *Server) revlabImportResearch(w http.ResponseWriter, r *http.Request) {
 	dec := json.NewDecoder(io.LimitReader(r.Body, revlabMaxResearchImportBytes))
 	if err := dec.Decode(&payload); err != nil && !errors.Is(err, io.EOF) {
 		writeErr(w, http.StatusBadRequest, "invalid research import JSON: "+err.Error())
+		return
+	}
+	// Query project_id is authoritative for imports so a stray project_id inside
+	// an exported snapshot never silently imports into a business project when
+	// the caller is importing into (and reloading) the unscoped workspace.
+	projectID := revlabResearchProjectID(r)
+	if bodyProjectID := strings.TrimSpace(payload.ProjectID); projectID != "" && bodyProjectID != "" && bodyProjectID != projectID {
+		writeErr(w, http.StatusBadRequest, "conflicting project_id")
+		return
+	}
+	if !s.revlabRequireProjectTargetBinding(w, r, projectID, t.ID) {
 		return
 	}
 	lines := payload.Lines
@@ -567,7 +665,7 @@ func (s *Server) revlabImportResearch(w http.ResponseWriter, r *http.Request) {
 		lineRec, err := svc.store.UpsertResearchLine(r.Context(), revlabstore.ResearchLineRecord{
 			ID:        revlabNewResearchID("rline"),
 			TargetID:  t.ID,
-			ProjectID: revlabResearchProjectID(r),
+			ProjectID: projectID,
 			Title:     title,
 			Summary:   revlabCleanText(strings.TrimSpace(l.Summary), revlabMaxResearchTextBytes),
 			Status:    "active",
@@ -595,7 +693,7 @@ func (s *Server) revlabImportResearch(w http.ResponseWriter, r *http.Request) {
 					created = parsed.UTC()
 				}
 			}
-			if _, err := svc.store.UpsertResearchEntry(r.Context(), revlabstore.ResearchEntryRecord{
+			if _, err := svc.store.UpsertResearchEntryByScope(r.Context(), projectID, revlabstore.ResearchEntryRecord{
 				ID:        revlabNewResearchID("rent"),
 				TargetID:  t.ID,
 				LineID:    lineRec.ID,
@@ -612,7 +710,7 @@ func (s *Server) revlabImportResearch(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	ws, err := s.revlabBuildResearchWorkspace(r, t.ID)
+	ws, err := s.revlabBuildResearchWorkspaceScoped(r.Context(), t.ID, projectID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return

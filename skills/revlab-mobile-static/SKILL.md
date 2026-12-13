@@ -32,7 +32,7 @@ mcps: revlab-static, rea
 
 `revlab_static_callgraph` 只是静态提取器，不能替代 ARTEX 原生图闭环。拿到 `target_id` 后：
 
-1. 若 Planner 尚未提供骨架，先调 `revlab_callgraph_analyze_static`（`target_id`；无数据库兼容模式可额外 `task_id`）读取五层静态骨架与行为热点；随后用本节静态工具补覆盖缺口。
+1. 先调 `revlab_callgraph_summary(target_id)` 检查骨架状态；仅当尚未建图时，才调 `revlab_callgraph_analyze_static`（`target_id`；无数据库兼容模式可额外 `task_id`）读取五层静态骨架与行为热点；随后用本节静态工具补覆盖缺口，并把确认的协议头/数据结构通过 `revlab_struct_upsert(target_id, ...)` 持久化。
 2. 每确认一个入口、业务函数、JNI/FFI 声明或敏感 Sink，立即调 `revlab_callgraph_upsert`（`target_id`, `nodes`, `edges`, `flows`；无数据库兼容模式可额外 `task_id`）。重点回写 `entry`、`app`、`bridge` 与候选 `sink`，以及已确认的 `app → bridge → native` 映射；不得等整包扫描结束才补图。
 3. `nodes` 必须保留稳定 `id`，并填写中文 `semantic_name`、中文 `summary`、`layer`、`behavior`、`process_zone`、`static_evidence`、`pseudocode`、`trace_samples`。静态阶段没有伪代码或动态样本时保留空值并说明未覆盖，不编造。`behavior` 仅用 `memory|process|hook|network|crypto|storage|ipc|device|ui_render|kernel_driver`。
 4. `edges` 使用真实 `source`, `target`, `kind`；`static_evidence` 记录类/方法、资源路径或模块偏移。完整功能链路同时写结构化 `flows`（原生 `FeatureFlow`，字段为 `id`, `title`, `summary`, `category`, `entry_node_id`, `sink_node_ids`, `node_ids`, `steps`，`title` 必填），关联入口、处理节点、跨层边、Sink 和证据。

@@ -5,7 +5,7 @@ description: "Planner orchestration playbook for ARTEX RevLab mobile, native, an
 
 # revlab-hybrid-orchestrator (Planner 策略总控)
 
-本 Skill 仅绑定给 **`planner`**。你不直接调用 IDA、Frida 或模拟器，而是读取探索图（`exploration_nodes`）、资产图（`assets`）、五层调用图、已有符号映射（`revlab_symbols_query`）与在线宿主机列表，向 frontier 派发精准 `intent`，驱动 6 个执行 Worker 达成可机检的逆向目标。你直接调用 ARTEX 原生的 `revlab_callgraph_analyze_static`、`revlab_callgraph_upsert`、`revlab_callgraph_paths`、`revlab_symbols_query` 与 `revlab_research_append`，并要求每个 Worker 实时回写语义节点、跨层边、功能切片与结构化研究笔记。
+本 Skill 仅绑定给 **`planner`**。你不直接调用 IDA、Frida 或模拟器，而是读取探索图（`exploration_nodes`）、资产图（`assets`）、五层调用图、已有符号映射（`revlab_symbols_query`）与在线宿主机列表，向 frontier 派发精准 `intent`，驱动 6 个执行 Worker 达成可机检的逆向目标。你直接调用 ARTEX 原生的 `revlab_callgraph_summary`、`revlab_callgraph_analyze_static`、`revlab_callgraph_upsert`、`revlab_callgraph_paths`、`revlab_symbols_query`、`revlab_struct_upsert` 与 `revlab_research_append`，并要求每个 Worker 实时回写语义节点、跨层边、协议/结构体定义、功能切片与结构化研究笔记。
 
 **工具环境与可扩展约定**：
 - 不要假设工具路径写死在某个目录；先看宿主探测结果（支持 `neverd` 高速原生反汇编/反编译、IDA Pro、Ghidra、radare2 及操作员在环境配置中心注册的自定义只读 CLI 工具 `revlab_custom_tool_run`）。
@@ -23,9 +23,9 @@ description: "Planner orchestration playbook for ARTEX RevLab mobile, native, an
 
 `target_id` 是 RevLab 样本目标 ID，不是 ARTEX `task_id`，也不是文件路径。拿到 `target_id` 后，按以下顺序形成「静态骨架 → 深度分析 → 实时回写 → 路径验证」闭环：
 
-1. **先建静态骨架**：调用 `revlab_callgraph_analyze_static`，常规传 `target_id`；无数据库兼容模式可按 schema 额外传 `task_id`。读取初始五层节点、边、行为热点和候选功能链路，再决定 Worker 分工；不得先全量反编译后补图。若结果为空或缺层，把它记录为覆盖缺口，通过静态分诊补齐，不得臆造节点。
+1. **先查摘要再建静态骨架**：先调用 `revlab_callgraph_summary(target_id)` 检查当前图是否已有骨架；仅当尚未建图或样本更新时，才调用 `revlab_callgraph_analyze_static`，常规传 `target_id`（无数据库兼容模式可按 schema 额外传 `task_id`）。读取初始五层节点、边、行为热点和候选功能链路，再决定 Worker 分工；不得先全量反编译后补图。若结果为空或缺层，把它记录为覆盖缺口，通过静态分诊补齐，不得臆造节点。
 2. **按目标委派深度分析**：把精确节点 ID、模块/偏移、候选入口与 Sink 写入 `intent`，委派 `revlab-mobile-static`、`revlab-native-re`、`revlab-deobfuscate-vm`、`revlab-emulate`、`revlab-dynamic-debug` 或 `revlab-unpack-traffic`。每个 `intent` 必须携带 `target_id`、单轮问题和即时回写要求。
-3. **确认即回写，禁止收尾补图**：Worker 每确认一个函数业务语义、一条跨层桥接边、一段反编译伪代码、一组动态入参/返回值，或摸清一条完整功能链路，立刻调用 `revlab_callgraph_upsert`；Planner 汇总到新的可靠证据时也立即回写。常规参数为 `target_id`, `nodes`, `edges`, `flows`（无数据库兼容模式可额外 `task_id`），采用小批次幂等更新，不等待整个阶段结束。
+3. **确认即回写，禁止收尾补图**：Worker 每确认一个函数业务语义、一条跨层桥接边、一段反编译伪代码、一组动态入参/返回值，或摸清一条完整功能链路，立刻调用 `revlab_callgraph_upsert`；确认二进制协议头、C 结构体或自定义数据包格式时，立刻调用 `revlab_struct_upsert(target_id, ...)` 持久化；Planner 汇总到新的可靠证据时也立即回写。常规参数为 `target_id`, `nodes`, `edges`, `flows`（无数据库兼容模式可额外 `task_id`），采用小批次幂等更新，不等待整个阶段结束。
 4. **用功能切片串起五层**：`flows` 使用原生 `FeatureFlow` 结构，关联已回写的入口、处理节点、跨层边、行为 Sink 与证据；元素字段使用 `id`, `title`, `summary`, `category`, `entry_node_id`, `sink_node_ids`, `node_ids`, `steps`，其中 `title` 必填，不自行发明字段。五层为 `entry → app → bridge → native → sink`；若真实链路没有 Native/Bridge，不得为了凑层虚构节点。
 5. **收尾做路径验证**：对每个关键功能链路调用 `revlab_callgraph_paths`，参数为 `target_id`, `from`, `to`, `max_depth`, `limit`。`from`/`to` 使用图中稳定节点 ID，分别指向真实入口和关键行为 Sink；设置有界深度与条数。无路径时定位缺失边或错误节点并重新 upsert 后复验，不能把静态猜测当成已验证路径。
 

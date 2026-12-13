@@ -1,11 +1,11 @@
 "use strict";
 
 /**
- * Authorized call-graph observation template for Frida 17+.
+ * Authorized call-graph observation template for Frida 16 & 17+.
  *
- * Emits newline-delimited JSON compatible with revlab/callgraph.DynamicHit so
+ * Emits JSON messages compatible with revlab/callgraph.DynamicHit so
  * observed runtime method edges can be highlighted on the static call graph.
- * Configure TARGET_CLASSES / TARGET_EXPORTS via rpc.exports.configure().
+ * Configure targetClasses / targetExports via rpc.exports.configure().
  */
 
 const config = {
@@ -16,23 +16,72 @@ const config = {
 
 let emitted = 0;
 
-function emitHit(srcId, dstId, kind, sampleArgs) {
+function emitHit(srcId, dstId, kind, sampleArgs, meta) {
   if (emitted >= config.maxEvents) {
     return;
   }
   emitted += 1;
+  const now = Date.now();
+  const extra = meta || {};
   send({
     type: "revlab_dynamic_hit",
-    src_id: srcId,
+    src_id: srcId || "",
     dst_id: dstId,
     kind: kind || "dynamic",
+    count: 1,
+    timestamp: new Date(now).toISOString(),
+    timestamp_ms: now,
     sample_args: String(sampleArgs || "").slice(0, 256),
-    timestamp_ms: Date.now(),
+    src_name: extra.src_name || "",
+    src_lang: extra.src_lang || "",
+    src_pkg: extra.src_pkg || "",
+    dst_name: extra.dst_name || "",
+    dst_lang: extra.dst_lang || "",
+    dst_pkg: extra.dst_pkg || "",
   });
+}
+
+function findExportCompat(moduleName, exportName) {
+  if (!exportName) {
+    return null;
+  }
+  if (moduleName) {
+    try {
+      const mod = Process.findModuleByName(moduleName);
+      if (mod && typeof mod.findExportByName === "function") {
+        const ptr = mod.findExportByName(exportName);
+        if (ptr && !ptr.isNull()) {
+          return ptr;
+        }
+      }
+    } catch (_err) {}
+  }
+  try {
+    if (typeof Module.findGlobalExportByName === "function") {
+      const gptr = Module.findGlobalExportByName(exportName);
+      if (gptr && !gptr.isNull()) {
+        return gptr;
+      }
+    }
+  } catch (_err) {}
+  try {
+    if (typeof Module.findExportByName === "function") {
+      const lptr = Module.findExportByName(moduleName || null, exportName);
+      if (lptr && !lptr.isNull()) {
+        return lptr;
+      }
+    }
+  } catch (_err) {}
+  return null;
 }
 
 function attachJavaClass(className) {
   if (typeof Java === "undefined" || !Java.available) {
+    send({
+      type: "revlab_trace_warning",
+      target: className,
+      warning: "Java bridge unavailable (Frida 17 requires frida-java-bridge)",
+    });
     return;
   }
   Java.perform(() => {
@@ -55,7 +104,13 @@ function attachJavaClass(className) {
               .call(arguments, 0, 4)
               .map((v) => (v === null || v === undefined ? String(v) : String(v).slice(0, 48)))
               .join(", ");
-            emitHit("runtime:caller", dstId, "dynamic", argSummary);
+            emitHit("runtime:caller", dstId, "dynamic", argSummary, {
+              src_name: "caller",
+              src_lang: "java",
+              dst_name: `${className}.${methodName}`,
+              dst_lang: "java",
+              dst_pkg: className,
+            });
             return ov.apply(this, arguments);
           };
         }
@@ -68,17 +123,27 @@ function attachJavaClass(className) {
 
 function attachNativeExport(moduleName, exportName) {
   try {
-    const addr = Module.findExportByName(moduleName || null, exportName);
-    if (!addr) {
+    const addr = findExportCompat(moduleName || null, exportName);
+    if (!addr || addr.isNull()) {
       return;
     }
+    const modLabel = moduleName || "global";
+    const dstId = moduleName ? `native:${moduleName}!${exportName}` : `native:${exportName}`;
     Interceptor.attach(addr, {
       onEnter(args) {
         emitHit(
-          `native:${moduleName || "global"}`,
-          `native:${exportName}`,
+          `native:${modLabel}`,
+          dstId,
           "jni",
-          `x0=${args[0]} x1=${args[1]}`
+          `a0=${args[0]} a1=${args[1]}`,
+          {
+            src_name: modLabel,
+            src_lang: "native",
+            src_pkg: moduleName || "",
+            dst_name: exportName,
+            dst_lang: "native",
+            dst_pkg: moduleName || "",
+          }
         );
       },
     });

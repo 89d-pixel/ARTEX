@@ -73,9 +73,65 @@ export interface StructInspectorPanelProps {
   refreshVersion?: number;
 }
 
-const DEFAULT_FIELDS: RevlabStructField[] = [
-  { offset: 0, name: "skill_id", type: "uint32", size: 4, endian: "little", verified: false },
-  { offset: 4, name: "cooldown_sec", type: "float32", size: 4, endian: "little", verified: false },
+function templatePresetLabel(id: string): string {
+  switch (id) {
+    case "packet_header":
+      return t("Packet Header (magic / version / length)");
+    case "tlv_frame":
+      return t("TLV Frame (tag / length / value)");
+    case "runtime_state":
+      return t("Runtime State (id / float32)");
+    default:
+      return id;
+  }
+}
+
+interface ProtocolTemplatePreset {
+  id: string;
+  name: string;
+  baseAddr: string;
+  protocolHint: string;
+  fields: RevlabStructField[];
+  hexSample: string;
+}
+
+const PROTOCOL_TEMPLATES: ProtocolTemplatePreset[] = [
+  {
+    id: "packet_header",
+    name: "PacketHeader",
+    baseAddr: "0x0",
+    protocolHint: "binary",
+    fields: [
+      { offset: 0, name: "magic", type: "uint32", size: 4, endian: "little", verified: false },
+      { offset: 4, name: "version", type: "uint16", size: 2, endian: "little", verified: false },
+      { offset: 6, name: "flags", type: "uint16", size: 2, endian: "little", verified: false },
+      { offset: 8, name: "payload_len", type: "uint32", size: 4, endian: "little", verified: false },
+    ],
+    hexSample: "504b5431 0100 0000 10000000",
+  },
+  {
+    id: "tlv_frame",
+    name: "TlvFrame",
+    baseAddr: "0x0",
+    protocolHint: "tlv",
+    fields: [
+      { offset: 0, name: "tag", type: "uint16", size: 2, endian: "little", verified: false },
+      { offset: 2, name: "length", type: "uint16", size: 2, endian: "little", verified: false },
+      { offset: 4, name: "value", type: "bytes", size: 8, endian: "little", verified: false },
+    ],
+    hexSample: "0100 0800 4152544558000000",
+  },
+  {
+    id: "runtime_state",
+    name: "RuntimeStateSample",
+    baseAddr: "0x0",
+    protocolHint: "binary",
+    fields: [
+      { offset: 0, name: "entry_id", type: "uint32", size: 4, endian: "little", verified: false },
+      { offset: 4, name: "metric_val", type: "float32", size: 4, endian: "little", verified: false },
+    ],
+    hexSample: "64000000 0000a040",
+  },
 ];
 
 function computeDecodeSnapshotKey(opts: {
@@ -97,11 +153,12 @@ export function StructInspectorPanel({
 }: StructInspectorPanelProps) {
   const [structs, setStructs] = React.useState<RevlabStructRecord[]>([]);
   const [activeId, setActiveId] = React.useState<string>("");
-  const [name, setName] = React.useState("SkillRuntimeState");
-  const [baseAddr, setBaseAddr] = React.useState("0x0");
-  const [protocolHint, setProtocolHint] = React.useState("binary");
-  const [fields, setFields] = React.useState<RevlabStructField[]>(DEFAULT_FIELDS);
-  const [hexInput, setHexInput] = React.useState("64000000 0000a040");
+  const [name, setName] = React.useState("");
+  const [baseAddr, setBaseAddr] = React.useState("");
+  const [protocolHint, setProtocolHint] = React.useState("");
+  const [fields, setFields] = React.useState<RevlabStructField[]>([]);
+  const [hexInput, setHexInput] = React.useState("");
+  const [isTemplateCopy, setIsTemplateCopy] = React.useState(false);
   const [decoded, setDecoded] = React.useState<RevlabStructDecodeResult | null>(null);
   const [decodedSnapshotKey, setDecodedSnapshotKey] = React.useState<string>("");
   const [busy, setBusy] = React.useState(false);
@@ -110,10 +167,15 @@ export function StructInspectorPanel({
   const [highlightedFieldOffset, setHighlightedFieldOffset] = React.useState<number | null>(null);
 
   const loadSeqRef = React.useRef(0);
+  const draftSessionSeqRef = React.useRef(0);
   const activeTargetIdRef = React.useRef(target.id);
   activeTargetIdRef.current = target.id;
   const activeIdRef = React.useRef(activeId);
   activeIdRef.current = activeId;
+  const hasDraftInputRef = React.useRef(false);
+  hasDraftInputRef.current = Boolean(
+    name.trim() || baseAddr.trim() || protocolHint.trim() || fields.length > 0 || hexInput.trim(),
+  );
   const fieldsContainerRef = React.useRef<HTMLDivElement>(null);
   const handledFocusSeqRef = React.useRef<number>(0);
   const refetchedForFocusSeqRef = React.useRef<number>(0);
@@ -125,14 +187,50 @@ export function StructInspectorPanel({
   );
   const isDecodeStale = Boolean(decoded) && decodedSnapshotKey !== currentSnapshotKey;
 
+  const resetBlankEditor = React.useCallback(() => {
+    draftSessionSeqRef.current += 1;
+    activeIdRef.current = "";
+    setActiveId("");
+    setName("");
+    setBaseAddr("");
+    setProtocolHint("");
+    setFields([]);
+    setHexInput("");
+    setIsTemplateCopy(false);
+    setDecoded(null);
+    setDecodedSnapshotKey("");
+    setHighlightedFieldOffset(null);
+  }, []);
+
   const selectStruct = React.useCallback((s: RevlabStructRecord) => {
+    draftSessionSeqRef.current += 1;
+    activeIdRef.current = s.id;
     setActiveId(s.id);
     setName(s.name);
     setBaseAddr(s.base_addr || "0x0");
     setProtocolHint(s.protocol_hint || "binary");
     setFields(s.fields.length ? s.fields : []);
+    setIsTemplateCopy(false);
     setDecoded(null);
     setDecodedSnapshotKey("");
+    setHighlightedFieldOffset(null);
+  }, []);
+
+  const applyTemplate = React.useCallback((presetId: string) => {
+    const tpl = PROTOCOL_TEMPLATES.find((item) => item.id === presetId);
+    if (!tpl) return;
+    draftSessionSeqRef.current += 1;
+    activeIdRef.current = "";
+    setActiveId("");
+    setName(tpl.name);
+    setBaseAddr(tpl.baseAddr);
+    setProtocolHint(tpl.protocolHint);
+    setFields(tpl.fields.map((f) => ({ ...f })));
+    setHexInput(tpl.hexSample);
+    setIsTemplateCopy(true);
+    setDecoded(null);
+    setDecodedSnapshotKey("");
+    setHighlightedFieldOffset(null);
   }, []);
 
   const triggerFieldHighlight = React.useCallback((offset: number) => {
@@ -160,14 +258,27 @@ export function StructInspectorPanel({
     async (opts?: { selectFirstIfUnset?: boolean }) => {
       const reqSeq = ++loadSeqRef.current;
       const reqTargetId = target.id;
+      const reqSessionSeq = draftSessionSeqRef.current;
       setLoadingList(true);
       try {
         const list = await listTargetStructs(reqTargetId);
         if (loadSeqRef.current !== reqSeq || activeTargetIdRef.current !== reqTargetId) return;
         setStructs(list);
         setLoadError(null);
+        const currentActiveId = activeIdRef.current;
+        // If active struct was deleted (or list became empty), clear ghost editor fields cleanly.
+        if (currentActiveId && !list.some((item) => item.id === currentActiveId)) {
+          resetBlankEditor();
+          return;
+        }
         const shouldAutoSelect = opts?.selectFirstIfUnset ?? true;
-        if (shouldAutoSelect && list.length > 0 && !activeIdRef.current) {
+        if (
+          shouldAutoSelect &&
+          list.length > 0 &&
+          !currentActiveId &&
+          reqSessionSeq === draftSessionSeqRef.current &&
+          !hasDraftInputRef.current
+        ) {
           selectStruct(list[0]);
         }
       } catch (e) {
@@ -179,24 +290,16 @@ export function StructInspectorPanel({
         }
       }
     },
-    [target.id, selectStruct],
+    [target.id, selectStruct, resetBlankEditor],
   );
 
-  // Reset target-scoped editor state when switching target
+  // Reset target-scoped editor state cleanly to blank when switching target
   React.useEffect(() => {
     setStructs([]);
-    setActiveId("");
-    setName("SkillRuntimeState");
-    setBaseAddr("0x0");
-    setProtocolHint("binary");
-    setFields(DEFAULT_FIELDS);
-    setHexInput("64000000 0000a040");
-    setDecoded(null);
-    setDecodedSnapshotKey("");
     setLoadError(null);
-    setHighlightedFieldOffset(null);
+    resetBlankEditor();
     void load({ selectFirstIfUnset: true });
-  }, [target.id, load]);
+  }, [target.id, load, resetBlankEditor]);
 
   // Re-fetch structs when parent bumps refreshVersion (preserving editor state & last-known structs on error)
   const prevRefreshVersionRef = React.useRef(refreshVersion);
@@ -234,30 +337,36 @@ export function StructInspectorPanel({
   }, [focusRequest, structs, loadingList, load, selectStruct, triggerFieldHighlight]);
 
   const handleNewStruct = () => {
-    setActiveId("");
-    setName("NewStruct");
-    setBaseAddr("0x0");
-    setProtocolHint("binary");
-    setFields([{ offset: 0, name: "magic", type: "uint32", size: 4, endian: "little", verified: false }]);
-    setHexInput("");
-    setDecoded(null);
-    setDecodedSnapshotKey("");
-    setHighlightedFieldOffset(null);
+    resetBlankEditor();
   };
 
   const handleSave = async () => {
-    if (!name.trim()) return;
+    const trimmedName = name.trim();
+    if (!trimmedName) return;
+    const reqSessionSeq = draftSessionSeqRef.current;
+    const reqTargetId = target.id;
+    const reqActiveId = activeId;
     setBusy(true);
     try {
-      const saved = await upsertTargetStruct(target.id, {
-        id: activeId || undefined,
-        name: name.trim(),
+      const saved = await upsertTargetStruct(reqTargetId, {
+        id: reqActiveId || undefined,
+        name: trimmedName,
         base_addr: baseAddr.trim(),
         protocol_hint: protocolHint.trim(),
         fields,
       });
-      setActiveId(saved.id);
-      await load({ selectFirstIfUnset: false });
+      if (reqTargetId === activeTargetIdRef.current) {
+        setStructs((prev) => {
+          const exists = prev.some((item) => item.id === saved.id);
+          return exists ? prev.map((item) => (item.id === saved.id ? saved : item)) : [saved, ...prev];
+        });
+        if (reqSessionSeq === draftSessionSeqRef.current) {
+          activeIdRef.current = saved.id;
+          setActiveId(saved.id);
+          setIsTemplateCopy(false);
+        }
+        void load({ selectFirstIfUnset: false });
+      }
       toast.success(t("Saved struct schema"));
     } catch (e) {
       toast.error(e instanceof Error ? e.message : t("Failed to save struct"));
@@ -267,15 +376,16 @@ export function StructInspectorPanel({
   };
 
   const handleDelete = async (id: string) => {
+    const reqTargetId = target.id;
     setBusy(true);
     try {
-      await deleteTargetStruct(target.id, id);
-      if (activeId === id) {
-        setActiveId("");
-        setDecoded(null);
-        setDecodedSnapshotKey("");
+      await deleteTargetStruct(reqTargetId, id);
+      if (reqTargetId !== activeTargetIdRef.current) return;
+      setStructs((prev) => prev.filter((item) => item.id !== id));
+      if (activeIdRef.current === id) {
+        resetBlankEditor();
       }
-      await load({ selectFirstIfUnset: true });
+      await load({ selectFirstIfUnset: false });
       toast.success(t("Deleted struct schema"));
     } catch (e) {
       toast.error(e instanceof Error ? e.message : t("Failed to delete struct"));
@@ -285,14 +395,23 @@ export function StructInspectorPanel({
   };
 
   const handleDecode = async (autoInfer = false) => {
+    const reqSessionSeq = draftSessionSeqRef.current;
+    const reqTargetId = target.id;
+    const reqActiveId = activeId;
+    const reqName = name;
+    const reqBaseAddr = baseAddr;
+    const reqProtocolHint = protocolHint;
+    const reqFields = fields;
+    const reqHexInput = hexInput;
     setBusy(true);
     try {
-      const res = await decodeTargetStruct(target.id, {
-        struct_def: { id: activeId || "draft", name: name || "DraftStruct", base_addr: baseAddr, fields },
-        hex: hexInput,
+      const res = await decodeTargetStruct(reqTargetId, {
+        struct_def: { id: reqActiveId || "draft", name: reqName || "DraftStruct", base_addr: reqBaseAddr, fields: reqFields },
+        hex: reqHexInput,
         auto_infer: autoInfer,
       });
-      const nextFields = autoInfer && res.struct_def?.fields?.length ? res.struct_def.fields : fields;
+      if (reqTargetId !== activeTargetIdRef.current || reqSessionSeq !== draftSessionSeqRef.current) return;
+      const nextFields = autoInfer && res.struct_def?.fields?.length ? res.struct_def.fields : reqFields;
       if (autoInfer && res.struct_def?.fields?.length) {
         setFields(res.struct_def.fields);
         toast.success(t("Auto-inferred {count} fields from hex", { count: res.struct_def.fields.length }));
@@ -300,23 +419,29 @@ export function StructInspectorPanel({
       setDecoded(res);
       setDecodedSnapshotKey(
         computeDecodeSnapshotKey({
-          activeId,
-          name,
-          baseAddr,
-          protocolHint,
+          activeId: reqActiveId,
+          name: reqName,
+          baseAddr: reqBaseAddr,
+          protocolHint: reqProtocolHint,
           fields: nextFields,
-          hexInput,
+          hexInput: reqHexInput,
         }),
       );
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : t("Failed to decode bytes"));
+      if (reqTargetId === activeTargetIdRef.current && reqSessionSeq === draftSessionSeqRef.current) {
+        toast.error(e instanceof Error ? e.message : t("Failed to decode bytes"));
+      }
     } finally {
       setBusy(false);
     }
   };
 
   const addField = () => {
-    const nextOffset = fields.reduce((max, f) => Math.max(max, f.offset + f.size), 0);
+    const nextOffset = fields.reduce((max, f) => {
+      const off = Number.isFinite(f.offset) ? f.offset : 0;
+      const sz = Number.isFinite(f.size) ? f.size : 0;
+      return Math.max(max, off + sz);
+    }, 0);
     setFields((prev) => [
       ...prev,
       { offset: nextOffset, name: `field_${nextOffset.toString(16)}`, type: "uint32", size: 4, endian: "little" },
@@ -390,7 +515,7 @@ export function StructInspectorPanel({
                     {s.fields.length} {t("fields")} · {s.base_addr || "0x0"}
                   </div>
                 </button>
-                <Button size="icon" variant="ghost" className="size-6 shrink-0" onClick={() => handleDelete(s.id)}>
+                <Button size="icon" variant="ghost" className="size-6 shrink-0" disabled={busy} onClick={() => handleDelete(s.id)}>
                   <Trash2Icon className="size-3 text-muted-foreground" />
                 </Button>
               </div>
@@ -407,6 +532,36 @@ export function StructInspectorPanel({
             : "min-w-0 space-y-3 rounded-lg border border-border/70 bg-card p-3 lg:col-span-5"
         }
       >
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+          {isTemplateCopy ? (
+            <Badge
+              variant="outline"
+              className="border-amber-500/40 bg-amber-500/10 text-[10.5px] text-amber-700 dark:text-amber-300"
+            >
+              {t("Template copy · Unsaved")}
+            </Badge>
+          ) : (
+            <span className="text-[11px] text-muted-foreground">
+              {activeId ? name || activeId : t("New struct")}
+            </span>
+          )}
+          <select
+            aria-label={t("Insert protocol template")}
+            value=""
+            onChange={(e) => {
+              if (e.target.value) applyTemplate(e.target.value);
+            }}
+            className="h-7 max-w-full rounded-md border border-input bg-background px-2 text-[11px] text-muted-foreground"
+          >
+            <option value="">{t("Insert protocol template")}</option>
+            {PROTOCOL_TEMPLATES.map((tpl) => (
+              <option key={tpl.id} value={tpl.id}>
+                {templatePresetLabel(tpl.id)}
+              </option>
+            ))}
+          </select>
+        </div>
+
         <div className="grid min-w-0 grid-cols-1 gap-2 sm:grid-cols-2">
           <Input
             value={name}
@@ -429,6 +584,11 @@ export function StructInspectorPanel({
         </div>
 
         <div ref={fieldsContainerRef} className="min-w-0 space-y-2">
+          {fields.length === 0 && (
+            <div className="rounded-md border border-dashed border-border/70 px-3 py-5 text-center text-xs text-muted-foreground">
+              {t("No fields yet. Click Add field or Insert protocol template to start defining a struct.")}
+            </div>
+          )}
           {fields.map((f, idx) => {
             const isHighlighted = highlightedFieldOffset !== null && f.offset === highlightedFieldOffset;
             return (
@@ -533,7 +693,7 @@ export function StructInspectorPanel({
             <PlusIcon className="size-3.5" />
             {t("Add field")}
           </Button>
-          <Button size="sm" className="h-7 gap-1 text-xs" disabled={busy} onClick={handleSave}>
+          <Button size="sm" className="h-7 gap-1 text-xs" disabled={busy || !name.trim()} onClick={handleSave}>
             <SaveIcon className="size-3.5" />
             {t("Save schema")}
           </Button>

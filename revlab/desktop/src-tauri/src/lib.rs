@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -39,6 +40,10 @@ pub struct DesktopConfig {
     #[serde(default)]
     pub hostd_register_url: String,
     #[serde(default)]
+    pub hostd_register_token: String,
+    #[serde(default)]
+    pub hostd_endpoint: String,
+    #[serde(default)]
     pub tool_env: BTreeMap<String, String>,
 }
 
@@ -47,7 +52,9 @@ pub struct HostdConfigDto {
     pub server_url: String,
     pub hostd_listen: String,
     pub hostd_register_url: String,
+    pub hostd_endpoint: String,
     pub token_configured: bool,
+    pub register_token_configured: bool,
     pub tool_env: BTreeMap<String, String>,
 }
 
@@ -59,9 +66,21 @@ impl Default for DesktopConfig {
     fn default() -> Self {
         let env_token = std::env::var("ARTEX_REVLAB_HOSTD_TOKEN")
             .ok()
+            .or_else(|| std::env::var("REVLAB_HOSTD_TOKEN").ok())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         let env_register = std::env::var("ARTEX_REVLAB_HOSTD_REGISTER_URL")
+            .ok()
+            .or_else(|| std::env::var("REVLAB_REGISTER_URL").ok())
+            .and_then(|s| normalize_register_url(&s).ok())
+            .unwrap_or_default();
+        let env_register_token = std::env::var("REVLAB_REGISTER_TOKEN")
+            .ok()
+            .or_else(|| std::env::var("ARTEX_REVLAB_REGISTER_TOKEN").ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && !s.chars().any(|c| c.is_control()))
+            .unwrap_or_default();
+        let env_endpoint = std::env::var("REVLAB_HOSTD_ENDPOINT")
             .ok()
             .and_then(|s| normalize_register_url(&s).ok())
             .unwrap_or_default();
@@ -70,6 +89,8 @@ impl Default for DesktopConfig {
             hostd_token: env_token.unwrap_or_else(generate_secure_token),
             hostd_listen: DEFAULT_HOSTD_LISTEN.to_string(),
             hostd_register_url: env_register,
+            hostd_register_token: env_register_token,
+            hostd_endpoint: env_endpoint,
             tool_env: BTreeMap::new(),
         }
     }
@@ -152,6 +173,8 @@ pub struct AppState {
     workspace_root: PathBuf,
     launcher_url: Mutex<Option<Url>>,
     hostd: Mutex<HostdRuntime>,
+    shutting_down: AtomicBool,
+    lifecycle_mu: tauri::async_runtime::Mutex<()>,
     http: reqwest::Client,
 }
 
@@ -163,6 +186,23 @@ impl AppState {
             }
             rt.logs.push_back(line);
         }
+    }
+
+    fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
+    }
+
+    /// Marks the app as shutting down and returns true only on the first call.
+    fn mark_shutting_down(&self) -> bool {
+        !self.shutting_down.swap(true, Ordering::SeqCst)
+    }
+}
+
+fn ensure_not_shutting_down(flag: &AtomicBool, action: &str) -> Result<(), String> {
+    if flag.load(Ordering::SeqCst) {
+        Err(format!("应用正在退出，已取消{action} revlab-hostd"))
+    } else {
+        Ok(())
     }
 }
 
@@ -276,22 +316,86 @@ fn local_health_endpoint(listen_addr: &str) -> String {
     format!("http://{trimmed}")
 }
 
+fn effective_hostd_endpoint(listen_addr: &str, configured_endpoint: &str) -> String {
+    let trimmed = configured_endpoint.trim();
+    if !trimmed.is_empty() {
+        return trimmed.trim_end_matches('/').to_string();
+    }
+    let listen = listen_addr.trim();
+    if let Some((host, port)) = listen.rsplit_once(':') {
+        if host == "0.0.0.0" || host == "::" || host == "[::]" || host.is_empty() {
+            return format!("http://host.docker.internal:{port}");
+        }
+    }
+    String::new()
+}
+
+fn backup_corrupt_config(path: &Path) {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(CONFIG_FILE_NAME);
+    let backup = path.with_file_name(format!("{file_name}.corrupt.{ts}"));
+    let _ = fs::rename(path, &backup);
+}
+
 fn load_or_init_config(path: &Path) -> Result<DesktopConfig, String> {
-    if let Ok(raw) = fs::read_to_string(path) {
-        if let Ok(mut cfg) = serde_json::from_str::<DesktopConfig>(&raw) {
-            if cfg.hostd_token.trim().is_empty() {
-                cfg.hostd_token = generate_secure_token();
+    if path.exists() {
+        match fs::read_to_string(path) {
+            Ok(raw) => match serde_json::from_str::<DesktopConfig>(&raw) {
+                Ok(mut cfg) => {
+                    let mut changed = false;
+                    if cfg.hostd_token.trim().is_empty() {
+                        cfg.hostd_token = generate_secure_token();
+                        changed = true;
+                    }
+                    let norm_listen = normalize_hostd_listen(&cfg.hostd_listen)
+                        .unwrap_or_else(|_| DEFAULT_HOSTD_LISTEN.to_string());
+                    if norm_listen != cfg.hostd_listen {
+                        cfg.hostd_listen = norm_listen;
+                        changed = true;
+                    }
+                    let norm_reg =
+                        normalize_register_url(&cfg.hostd_register_url).unwrap_or_default();
+                    if norm_reg != cfg.hostd_register_url {
+                        cfg.hostd_register_url = norm_reg;
+                        changed = true;
+                    }
+                    let norm_ep = normalize_register_url(&cfg.hostd_endpoint).unwrap_or_default();
+                    if norm_ep != cfg.hostd_endpoint {
+                        cfg.hostd_endpoint = norm_ep;
+                        changed = true;
+                    }
+                    if cfg.hostd_register_token.chars().any(|c| c.is_control()) {
+                        cfg.hostd_register_token.clear();
+                        changed = true;
+                    }
+                    let clean_env = sanitize_tool_env(cfg.tool_env.clone());
+                    if clean_env != cfg.tool_env {
+                        cfg.tool_env = clean_env;
+                        changed = true;
+                    }
+                    if normalize_server_url(&cfg.server_url).is_err() {
+                        cfg.server_url = DEFAULT_SERVER_URL.to_string();
+                        changed = true;
+                    }
+                    if changed {
+                        save_config(path, &cfg)?;
+                    }
+                    return Ok(cfg);
+                }
+                Err(_) => {
+                    // Never silently overwrite a corrupt config (it may hold a paired token).
+                    backup_corrupt_config(path);
+                }
+            },
+            Err(_) => {
+                backup_corrupt_config(path);
             }
-            cfg.hostd_listen = normalize_hostd_listen(&cfg.hostd_listen)
-                .unwrap_or_else(|_| DEFAULT_HOSTD_LISTEN.to_string());
-            cfg.hostd_register_url =
-                normalize_register_url(&cfg.hostd_register_url).unwrap_or_default();
-            cfg.tool_env = sanitize_tool_env(cfg.tool_env);
-            if normalize_server_url(&cfg.server_url).is_err() {
-                cfg.server_url = DEFAULT_SERVER_URL.to_string();
-            }
-            save_config(path, &cfg)?;
-            return Ok(cfg);
         }
     }
 
@@ -301,12 +405,25 @@ fn load_or_init_config(path: &Path) -> Result<DesktopConfig, String> {
 }
 
 fn save_config(path: &Path, cfg: &DesktopConfig) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
-    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| "无效的配置路径".to_string())?;
+    fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
     let body = serde_json::to_string_pretty(cfg).map_err(|e| format!("序列化配置失败: {e}"))?;
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(CONFIG_FILE_NAME);
+    let tmp_path = parent.join(format!(".{base_name}.tmp.{pid}.{nanos}"));
+
     let mut options = fs::OpenOptions::new();
-    options.create(true).write(true).truncate(true);
+    options.create_new(true).write(true);
 
     #[cfg(unix)]
     {
@@ -315,20 +432,32 @@ fn save_config(path: &Path, cfg: &DesktopConfig) -> Result<(), String> {
     }
 
     let mut file = options
-        .open(path)
-        .map_err(|e| format!("打开配置文件失败: {e}"))?;
+        .open(&tmp_path)
+        .map_err(|e| format!("创建临时配置文件失败: {e}"))?;
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("收紧配置文件权限失败: {e}"))?;
+        if let Err(e) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("收紧配置文件权限失败: {e}"));
+        }
     }
 
-    file.write_all(body.as_bytes())
-        .map_err(|e| format!("写入配置文件失败: {e}"))?;
-    file.sync_all()
-        .map_err(|e| format!("同步配置文件失败: {e}"))?;
+    if let Err(e) = file.write_all(body.as_bytes()) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("写入配置文件失败: {e}"));
+    }
+    if let Err(e) = file.sync_all() {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("同步配置文件失败: {e}"));
+    }
+    drop(file);
+
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("原子替换配置文件失败: {e}"));
+    }
     Ok(())
 }
 
@@ -352,7 +481,8 @@ fn resolve_workspace_root(app: &AppHandle) -> PathBuf {
 
 fn spawn_hostd(app: &AppHandle) -> Result<u32, String> {
     let state = app.state::<AppState>();
-    let (listen, token, register_url, tool_env) = {
+    ensure_not_shutting_down(&state.shutting_down, "启动")?;
+    let (listen, token, register_url, register_token, configured_endpoint, tool_env) = {
         let cfg = state
             .config
             .lock()
@@ -361,16 +491,18 @@ fn spawn_hostd(app: &AppHandle) -> Result<u32, String> {
             cfg.hostd_listen.clone(),
             cfg.hostd_token.clone(),
             cfg.hostd_register_url.clone(),
+            cfg.hostd_register_token.clone(),
+            cfg.hostd_endpoint.clone(),
             cfg.tool_env.clone(),
         )
     };
     let workspace_root = state.workspace_root.to_string_lossy().to_string();
 
+    // Pass bearer secrets strictly via environment variables (never CLI args,
+    // which are visible to local users via `ps`).
     let mut sidecar_args: Vec<String> = vec![
         "--listen".to_string(),
         listen.clone(),
-        "--token".to_string(),
-        token,
         "--workspace-root".to_string(),
         workspace_root,
     ];
@@ -379,12 +511,23 @@ fn spawn_hostd(app: &AppHandle) -> Result<u32, String> {
         sidecar_args.push("--register-url".to_string());
         sidecar_args.push(effective_register);
     }
+    let effective_endpoint = effective_hostd_endpoint(&listen, &configured_endpoint);
+    if !effective_endpoint.is_empty() {
+        sidecar_args.push("--endpoint".to_string());
+        sidecar_args.push(effective_endpoint);
+    }
 
     let mut sidecar_cmd = app
         .shell()
         .sidecar("revlab-hostd")
         .map_err(|e| format!("无法加载内嵌 revlab-hostd sidecar: {e}"))?
-        .args(sidecar_args);
+        .args(sidecar_args)
+        .env("REVLAB_HOSTD_TOKEN", &token)
+        .env("REVLAB_PARENT_PID", std::process::id().to_string());
+
+    if !register_token.trim().is_empty() {
+        sidecar_cmd = sidecar_cmd.env("REVLAB_REGISTER_TOKEN", register_token.trim());
+    }
 
     let mut injected_keys = Vec::new();
     for (k, v) in &tool_env {
@@ -400,14 +543,26 @@ fn spawn_hostd(app: &AppHandle) -> Result<u32, String> {
         .map_err(|e| format!("启动 revlab-hostd 失败: {e}"))?;
 
     let pid = child.pid();
-    {
+    let aborted_child = {
         let mut rt = state
             .hostd
             .lock()
             .map_err(|_| "hostd 状态锁已损坏".to_string())?;
-        rt.child = Some(child);
-        rt.pid = Some(pid);
-        rt.last_error = None;
+        if state.is_shutting_down() {
+            Some(child)
+        } else {
+            rt.child = Some(child);
+            rt.pid = Some(pid);
+            rt.last_error = None;
+            None
+        }
+    };
+    if let Some(child) = aborted_child {
+        state.push_log(format!(
+            "[desktop] shutdown raced with spawn; terminating revlab-hostd (pid={pid})"
+        ));
+        terminate_child_sync(pid, child, &state);
+        return Err("应用正在退出，已中止新启动的 revlab-hostd".to_string());
     }
     if injected_keys.is_empty() {
         state.push_log(format!(
@@ -471,6 +626,26 @@ fn spawn_hostd(app: &AppHandle) -> Result<u32, String> {
     Ok(pid)
 }
 
+fn terminate_child_sync(pid: u32, child: CommandChild, state: &AppState) {
+    state.push_log(format!("[desktop] stopping revlab-hostd (pid={pid})"));
+
+    // Send SIGTERM first on Unix so revlab-hostd can release ADB/scrcpy sessions gracefully.
+    #[cfg(unix)]
+    {
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status();
+        std::thread::sleep(Duration::from_millis(250));
+    }
+
+    // CommandChild::kill terminates and reaps the sidecar after the graceful window.
+    if let Err(err) = child.kill() {
+        state.push_log(format!(
+            "[desktop] failed to kill/reap revlab-hostd (pid={pid}): {err}"
+        ));
+    }
+}
+
 fn stop_hostd_sync(app: &AppHandle) {
     let state = app.state::<AppState>();
     let taken = {
@@ -486,24 +661,20 @@ fn stop_hostd_sync(app: &AppHandle) {
     let (pid_opt, child_opt) = taken;
     if let Some(child) = child_opt {
         let pid = pid_opt.unwrap_or_else(|| child.pid());
-        state.push_log(format!("[desktop] stopping revlab-hostd (pid={pid})"));
-
-        // Send SIGTERM first on Unix so revlab-hostd can release ADB/scrcpy sessions gracefully.
-        #[cfg(unix)]
-        {
-            let _ = std::process::Command::new("kill")
-                .args(["-TERM", &pid.to_string()])
-                .status();
-            std::thread::sleep(Duration::from_millis(250));
-        }
-
-        // CommandChild::kill terminates and reaps the sidecar after the graceful window.
-        if let Err(err) = child.kill() {
-            state.push_log(format!(
-                "[desktop] failed to kill/reap revlab-hostd (pid={pid}): {err}"
-            ));
-        }
+        terminate_child_sync(pid, child, &state);
     }
+}
+
+/// Unified idempotent shutdown entrypoint used by tray exit and RunEvent::Exit.
+/// Marks shutting_down=true under the hostd mutex before taking any running
+/// child so concurrent spawn_hostd/restart_hostd calls can never leak an orphan.
+fn shutdown_hostd_sync(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let first_shutdown = state.mark_shutting_down();
+    if first_shutdown {
+        state.push_log("[desktop] shutting down revlab-hostd".to_string());
+    }
+    stop_hostd_sync(app);
 }
 
 fn update_tray_tooltip(app: &AppHandle, status: &HostdStatus) {
@@ -810,7 +981,7 @@ async fn query_hostd_status(app: &AppHandle) -> HostdStatus {
     match resp {
         Ok(r) if r.status().is_success() => {
             if let Ok(json) = r.json::<Value>().await {
-                status.healthy = json.get("ok").and_then(|v| v.as_bool()).unwrap_or(true);
+                let health_ok = json.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
                 status.version = json
                     .get("version")
                     .and_then(|v| v.as_str())
@@ -826,6 +997,7 @@ async fn query_hostd_status(app: &AppHandle) -> HostdStatus {
                 let host_obj = json
                     .get("host")
                     .or_else(|| probe_obj.and_then(|p| p.get("host")));
+                let has_auth_health = host_obj.is_some() || probe_obj.is_some();
 
                 if let Some(host) = host_obj {
                     status.host_id = host
@@ -862,19 +1034,33 @@ async fn query_hostd_status(app: &AppHandle) -> HostdStatus {
                     }
                 }
 
-                // If /health omitted probe details, attempt /v1/probe as a secondary source.
-                if status.tools.is_empty() && status.tool_paths.is_empty() {
+                // When /health omits host/probe (e.g. token mismatch or port conflict with
+                // another revlab-hostd / unrelated HTTP service), verify via /v1/probe and
+                // NEVER falsely mark healthy or wipe rt.last_error!
+                if !has_auth_health {
                     let probe_url = format!("{endpoint}/v1/probe");
-                    if let Ok(pr) = state.http.get(&probe_url).bearer_auth(&token).send().await {
-                        if pr.status().is_success() {
+                    match state.http.get(&probe_url).bearer_auth(&token).send().await {
+                        Ok(pr) if pr.status().is_success() => {
                             if let Ok(pjson) = pr.json::<Value>().await {
                                 if let Some(host) = pjson.get("host") {
-                                    if status.tools.is_empty() {
-                                        status.tools = parse_string_vec(host.get("tools"));
-                                    }
-                                    if status.devices.is_empty() {
-                                        status.devices = parse_devices(host.get("devices"));
-                                    }
+                                    status.host_id = host
+                                        .get("id")
+                                        .and_then(|v| v.as_str())
+                                        .map(|s| s.to_string());
+                                    status.host_name = host
+                                        .get("name")
+                                        .and_then(|v| v.as_str())
+                                        .map(|s| s.to_string());
+                                    status.os = host
+                                        .get("os")
+                                        .and_then(|v| v.as_str())
+                                        .map(|s| s.to_string());
+                                    status.arch = host
+                                        .get("arch")
+                                        .and_then(|v| v.as_str())
+                                        .map(|s| s.to_string());
+                                    status.tools = parse_string_vec(host.get("tools"));
+                                    status.devices = parse_devices(host.get("devices"));
                                 }
                                 status.tool_paths = parse_string_map(pjson.get("tool_paths"));
                                 status.python_path = pjson
@@ -887,21 +1073,63 @@ async fn query_hostd_status(app: &AppHandle) -> HostdStatus {
                                 if status.devices.is_empty() {
                                     status.devices = parse_devices(pjson.get("devices"));
                                 }
+                                status.healthy = health_ok && (status.host_id.is_some() || !status.tool_paths.is_empty());
+                                if status.healthy && status.process_running {
+                                    status.error = None;
+                                }
+                            } else {
+                                status.healthy = false;
+                                let conflict = format!("端口冲突：{endpoint}/v1/probe 返回非 JSON，端口可能被其他服务占用");
+                                status.error = Some(merge_status_error(status.error.take(), conflict));
                             }
                         }
+                        Ok(pr) if pr.status().as_u16() == 401 || pr.status().as_u16() == 403 => {
+                            status.healthy = false;
+                            let conflict = format!(
+                                "端口冲突或 Token 不匹配：{endpoint}/v1/probe 返回 HTTP {}（该端口可能运行着其他 revlab-hostd 实例，请检查端口或同步 Token）",
+                                pr.status().as_u16()
+                            );
+                            status.error = Some(merge_status_error(status.error.take(), conflict));
+                        }
+                        Ok(pr) => {
+                            status.healthy = false;
+                            let conflict = format!(
+                                "端口冲突：{endpoint}/v1/probe 返回 HTTP {}，该端口上的服务不是受管 revlab-hostd",
+                                pr.status().as_u16()
+                            );
+                            status.error = Some(merge_status_error(status.error.take(), conflict));
+                        }
+                        Err(err) => {
+                            status.healthy = false;
+                            let conflict = format!("无法验证 {endpoint}/v1/probe：{err}");
+                            status.error = Some(merge_status_error(status.error.take(), conflict));
+                        }
+                    }
+                } else {
+                    status.healthy = health_ok;
+                    if status.healthy && status.process_running {
+                        status.error = None;
+                    } else if !status.process_running && status.error.is_some() {
+                        // Our managed sidecar is not running (e.g. crashed on bind);
+                        // another hostd with the same token may own the port.
+                        status.healthy = false;
                     }
                 }
 
-                status.error = None;
                 build_summaries(&mut status);
             } else {
-                status.error = Some("hostd /health 返回了非 JSON 响应".to_string());
+                status.healthy = false;
+                let msg = "hostd /health 返回了非 JSON 响应".to_string();
+                status.error = Some(merge_status_error(status.error.take(), msg));
             }
         }
         Ok(r) => {
-            status.error = Some(format!("hostd 健康检查返回 HTTP {}", r.status()));
+            status.healthy = false;
+            let msg = format!("hostd 健康检查返回 HTTP {}", r.status());
+            status.error = Some(merge_status_error(status.error.take(), msg));
         }
         Err(err) => {
+            status.healthy = false;
             if status.error.is_none() {
                 status.error = Some(format!("无法连接本机 hostd ({health_url}): {err}"));
             }
@@ -910,6 +1138,15 @@ async fn query_hostd_status(app: &AppHandle) -> HostdStatus {
 
     update_tray_tooltip(app, &status);
     status
+}
+
+fn merge_status_error(prev: Option<String>, next: String) -> String {
+    match prev {
+        Some(existing) if !existing.trim().is_empty() && !existing.contains(&next) => {
+            format!("{next}（进程状态：{existing}）")
+        }
+        _ => next,
+    }
 }
 
 fn show_main_window(app: &AppHandle) {
@@ -986,6 +1223,10 @@ fn navigate_to_launcher(app: &AppHandle) {
 }
 
 async fn restart_hostd_internal(app: &AppHandle) -> Result<HostdStatus, String> {
+    let state = app.state::<AppState>();
+    let _guard = state.lifecycle_mu.lock().await;
+    ensure_not_shutting_down(&state.shutting_down, "重启")?;
+
     let stop_handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         stop_hostd_sync(&stop_handle);
@@ -993,6 +1234,7 @@ async fn restart_hostd_internal(app: &AppHandle) -> Result<HostdStatus, String> 
     .await
     .map_err(|e| format!("停止旧 hostd 进程失败: {e}"))?;
 
+    ensure_not_shutting_down(&state.shutting_down, "重启")?;
     spawn_hostd(app)?;
 
     // Brief grace window so revlab-hostd binds its listen port before probing.
@@ -1024,7 +1266,9 @@ fn get_hostd_config(state: State<'_, AppState>) -> Result<HostdConfigDto, String
         server_url: cfg.server_url.clone(),
         hostd_listen: cfg.hostd_listen.clone(),
         hostd_register_url: cfg.hostd_register_url.clone(),
+        hostd_endpoint: cfg.hostd_endpoint.clone(),
         token_configured: !cfg.hostd_token.trim().is_empty(),
+        register_token_configured: !cfg.hostd_register_token.trim().is_empty(),
         tool_env: cfg.tool_env.clone(),
     })
 }
@@ -1035,6 +1279,8 @@ async fn set_hostd_config(
     listen: String,
     token: Option<String>,
     register_url: Option<String>,
+    register_token: Option<String>,
+    endpoint: Option<String>,
     tool_env: Option<BTreeMap<String, String>>,
 ) -> Result<HostdStatus, String> {
     let normalized_listen = normalize_hostd_listen(&listen)?;
@@ -1055,6 +1301,23 @@ async fn set_hostd_config(
         Some(raw) => Some(normalize_register_url(&raw)?),
         None => None,
     };
+    let normalized_register_token = match register_token {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.chars().any(|c| c.is_control()) {
+                return Err("注册 Token 包含非法控制字符".to_string());
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        None => None,
+    };
+    let normalized_endpoint = match endpoint {
+        Some(raw) => Some(normalize_register_url(&raw)?),
+        None => None,
+    };
     let sanitized_env = tool_env.map(sanitize_tool_env);
 
     let state = app.state::<AppState>();
@@ -1069,6 +1332,12 @@ async fn set_hostd_config(
         }
         if let Some(new_register) = normalized_register {
             cfg.hostd_register_url = new_register;
+        }
+        if let Some(new_reg_token) = normalized_register_token {
+            cfg.hostd_register_token = new_reg_token;
+        }
+        if let Some(new_endpoint) = normalized_endpoint {
+            cfg.hostd_endpoint = new_endpoint;
         }
         if let Some(new_env) = sanitized_env {
             cfg.tool_env = new_env;
@@ -1158,23 +1427,14 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             "restart_hostd" => {
                 let handle = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    let stop_h = handle.clone();
-                    let _ = tauri::async_runtime::spawn_blocking(move || {
-                        stop_hostd_sync(&stop_h);
-                    })
-                    .await;
-                    let _ = spawn_hostd(&handle);
-                    let _ = tauri::async_runtime::spawn_blocking(|| {
-                        std::thread::sleep(Duration::from_millis(400));
-                    })
-                    .await;
-                    let status = query_hostd_status(&handle).await;
-                    let _ = handle.emit("revlab:hostd-restarted", status);
+                    if let Ok(status) = restart_hostd_internal(&handle).await {
+                        let _ = handle.emit("revlab:hostd-restarted", status);
+                    }
                 });
             }
             "view_probe_status" => navigate_to_launcher(app),
             "quit" => {
-                stop_hostd_sync(app);
+                shutdown_hostd_sync(app);
                 app.exit(0);
             }
             _ => {}
@@ -1225,29 +1485,35 @@ pub fn run() {
                 workspace_root,
                 launcher_url: Mutex::new(initial_url),
                 hostd: Mutex::new(HostdRuntime::default()),
+                shutting_down: AtomicBool::new(false),
+                lifecycle_mu: tauri::async_runtime::Mutex::new(()),
                 http,
             });
 
             setup_tray(app)?;
 
-            // Auto-spawn embedded revlab-hostd sidecar on desktop startup.
+            // Auto-spawn embedded revlab-hostd sidecar on desktop startup (serialized).
             let handle = app.handle().clone();
-            if let Err(err) = spawn_hostd(&handle) {
+            tauri::async_runtime::spawn(async move {
                 let st = handle.state::<AppState>();
-                st.push_log(format!("[desktop] startup warning: {err}"));
-                if let Ok(mut rt) = st.hostd.lock() {
-                    rt.last_error = Some(err);
-                };
-            } else {
-                let probe_handle = handle.clone();
-                tauri::async_runtime::spawn(async move {
+                let _guard = st.lifecycle_mu.lock().await;
+                if st.is_shutting_down() {
+                    return;
+                }
+                if let Err(err) = spawn_hostd(&handle) {
+                    st.push_log(format!("[desktop] startup warning: {err}"));
+                    if let Ok(mut rt) = st.hostd.lock() {
+                        rt.last_error = Some(err);
+                    }
+                } else {
+                    drop(_guard);
                     let _ = tauri::async_runtime::spawn_blocking(|| {
                         std::thread::sleep(Duration::from_millis(600));
                     })
                     .await;
-                    let _ = query_hostd_status(&probe_handle).await;
-                });
-            }
+                    let _ = query_hostd_status(&handle).await;
+                }
+            });
 
             Ok(())
         })
@@ -1280,7 +1546,7 @@ pub fn run() {
 
     app.run(|app_handle, event| match event {
         RunEvent::Exit => {
-            stop_hostd_sync(app_handle);
+            shutdown_hostd_sync(app_handle);
         }
         #[cfg(target_os = "macos")]
         RunEvent::Reopen {
@@ -1416,5 +1682,72 @@ mod tests {
         assert!(status.neverd_summary.contains("/usr/local/bin/neverd"));
         assert!(!status.ida_detected);
         assert!(status.ida_summary.contains("REVLAB_IDA_PATH"));
+    }
+
+    #[test]
+    fn test_effective_hostd_endpoint_defaults_docker_internal_on_wildcard() {
+        assert_eq!(
+            effective_hostd_endpoint("0.0.0.0:9100", ""),
+            "http://host.docker.internal:9100"
+        );
+        assert_eq!(
+            effective_hostd_endpoint("0.0.0.0:9100", "http://192.168.1.5:9100/"),
+            "http://192.168.1.5:9100"
+        );
+        assert_eq!(effective_hostd_endpoint("127.0.0.1:9100", ""), "");
+    }
+
+    #[test]
+    fn test_atomic_save_and_corrupt_config_backup() {
+        let dir = std::env::temp_dir().join(format!(
+            "revlab-desktop-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+
+        // Write corrupt JSON and verify load_or_init_config backs it up instead of silently destroying it.
+        fs::write(&cfg_path, "{corrupt json token=keep-me").unwrap();
+        let loaded = load_or_init_config(&cfg_path).unwrap();
+        assert!(!loaded.hostd_token.is_empty());
+
+        let has_backup = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().contains(".corrupt."));
+        assert!(has_backup, "expected corrupt config backup file");
+
+        // Verify atomic save leaves no leftover .tmp files.
+        save_config(&cfg_path, &loaded).unwrap();
+        let has_tmp = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().contains(".tmp."));
+        assert!(!has_tmp, "unexpected leftover temp config file");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_merge_status_error_preserves_last_error() {
+        let merged = merge_status_error(
+            Some("revlab-hostd 异常退出 (code=Some(1))".to_string()),
+            "端口冲突或 Token 不匹配".to_string(),
+        );
+        assert!(merged.contains("端口冲突或 Token 不匹配"));
+        assert!(merged.contains("revlab-hostd 异常退出"));
+    }
+
+    #[test]
+    fn test_shutdown_flag_blocks_spawn_and_is_idempotent() {
+        let flag = AtomicBool::new(false);
+        assert!(ensure_not_shutting_down(&flag, "启动").is_ok());
+        assert!(!flag.swap(true, Ordering::SeqCst));
+        assert!(flag.swap(true, Ordering::SeqCst));
+        let err = ensure_not_shutting_down(&flag, "启动").unwrap_err();
+        assert!(err.contains("应用正在退出"));
     }
 }

@@ -201,6 +201,8 @@ export interface RevlabProjectTask {
   /** Total findings, or the per-severity buckets of a regular Task. */
   findings?: number | { critical?: number; high?: number; medium?: number; low?: number };
   paused?: boolean;
+  subgraph_node_count?: number;
+  subgraph_edge_count?: number;
 }
 
 export interface RevlabLaunchProjectTaskResult {
@@ -345,6 +347,40 @@ export interface CallGraphReport {
   markdown: string;
 }
 
+export interface RevlabSubgraphScopeMeta {
+  task_id?: number;
+  intent_id?: number;
+  protection_categories?: string[];
+  matched_nodes: number;
+  matched_edges: number;
+  total_target_nodes: number;
+  total_target_edges: number;
+  unattributed_legacy?: boolean;
+}
+
+export interface RevlabProtectionCategorySummary {
+  category: string;
+  label?: string;
+  label_zh?: string;
+  status: "detected" | "suspected" | "not_found";
+  evidence_node_count: number;
+  dynamic_verified_count: number;
+  representative_node_ids?: string[];
+  matched_signals?: string[];
+  related_gap_ids?: string[];
+}
+
+export interface RevlabProtectionPostureSummary {
+  categories?: RevlabProtectionCategorySummary[];
+  dimensions?: RevlabProtectionCategorySummary[];
+  detected_categories?: string[];
+  suspected_categories?: string[];
+  detected_count?: number;
+  suspected_count?: number;
+  not_found_count?: number;
+  total_protection_nodes?: number;
+}
+
 export interface CallGraphData {
   target_id: string;
   target_label?: string;
@@ -353,7 +389,10 @@ export interface CallGraphData {
   stats?: CallGraphStats;
   truncated?: boolean;
   flows?: CallGraphFeatureFlow[];
+  task_scope?: RevlabSubgraphScopeMeta;
 }
+
+export type RevlabCallGraphResponse = CallGraphData;
 
 export type DeviceInputEvent =
   | {
@@ -425,6 +464,19 @@ export interface CallGraphQueryOptions {
   packagePrefix?: string;
   search?: string;
   limit?: number;
+  taskId?: number | null;
+  intentId?: number | null;
+  protectionCategory?: string | null;
+  contextHops?: number;
+  signal?: AbortSignal;
+}
+
+export interface TopicCallGraphQueryOptions {
+  taskId?: number | null;
+  intentId?: number | null;
+  protectionCategory?: string | null;
+  contextHops?: number;
+  signal?: AbortSignal;
 }
 
 export type RevlabEmulatorState = "running" | "stopped" | "starting" | "stopping" | "unknown";
@@ -864,6 +916,14 @@ export interface RevlabDynamicTraceHit {
   hit_count: number;
 }
 
+export interface RevlabSkippedTraceTarget {
+  index?: number;
+  node_id?: string;
+  name?: string;
+  lang?: string;
+  reason?: string;
+}
+
 /** POST /targets/{id}/dynamic-trace: ensure Frida, launch the app, sample hooks, write hits back. */
 export interface RevlabDynamicTraceResult {
   ok: boolean;
@@ -874,11 +934,16 @@ export interface RevlabDynamicTraceResult {
   pid?: number;
   frida_started?: boolean;
   hooked_count?: number;
+  java_bridge_ready?: boolean;
+  java_hooked_count?: number;
+  task_id?: number;
   hit_nodes: number;
   total_hits: number;
   duration_ms?: number;
   diff_phase?: "baseline" | "triggered";
   hits?: RevlabDynamicTraceHit[];
+  warnings?: string[];
+  skipped_targets?: RevlabSkippedTraceTarget[];
 }
 
 // ---------- RevLab 2.0 Commercial Workbench Domain Types ----------
@@ -931,6 +996,7 @@ export interface RevlabTopicNode {
   evidence: RevlabEvidenceFlags;
   relevance?: number;
   highlight?: boolean;
+  protection_categories?: string[];
 }
 
 export interface RevlabTopicEdge {
@@ -951,6 +1017,8 @@ export interface RevlabTopicProjection {
   module_edges?: RevlabTopicEdge[];
   method_edges?: RevlabTopicEdge[];
   gaps: RevlabGapAnchor[];
+  task_scope?: RevlabSubgraphScopeMeta;
+  protection_summary?: RevlabProtectionPostureSummary;
   stats: {
     total_nodes: number;
     total_edges?: number;
@@ -1042,7 +1110,7 @@ export interface RevlabDecodedField {
   type: string;
   raw_hex: string;
   value: string;
-  confidence?: string;
+  confidence?: number;
   warning?: string;
 }
 
@@ -1085,7 +1153,7 @@ export interface RevlabBridgeSyncPreview {
   to_add: RevlabBridgeSymbol[];
   to_update: RevlabBridgeSymbol[];
   conflicts: Array<{
-    symbol_id: string;
+    key: string;
     existing: RevlabBridgeSymbol;
     incoming: RevlabBridgeSymbol;
     protected_reviewed: boolean;
@@ -1104,12 +1172,21 @@ export interface RevlabSearchResult {
   meta?: Record<string, unknown>;
 }
 
+export interface RevlabSearchResponse {
+  query: string;
+  total: number;
+  results: RevlabSearchResult[];
+  partial_errors?: Record<string, string>;
+}
+
 export interface RevlabCapabilityRow {
   platform: string;
   format: string;
   arch: string;
+  arches?: string[];
   capability: string;
   status: "verified" | "available" | "preview_only" | "unavailable";
+  tool?: string;
   tools: string[];
   missing_tools: string[];
   notes?: string;
@@ -1252,3 +1329,20 @@ export interface RevlabPlaybook {
 }
 
 export type RevlabIDELayoutPreset = "research" | "reading" | "observation" | "compare" | "focus";
+
+export interface RevlabDiffMigratedNode {
+  old_node_id?: string;
+  new_node_id?: string;
+  old_id?: string;
+  new_id?: string;
+  name?: string;
+  reason?: string;
+}
+
+export interface RevlabDiffOverlay {
+  added: string[];
+  removed: string[];
+  changed: string[];
+  migrated?: RevlabDiffMigratedNode[];
+  label: string;
+}

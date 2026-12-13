@@ -154,7 +154,7 @@ func (c ToolConfig) validate() error {
 				return fmt.Errorf("invalid platform for %s", t.ID)
 			}
 		}
-		if !validToolPath(t.Binary) || (!filepath.IsAbs(t.Binary) && strings.ContainsAny(t.Binary, "/\\: ()%")) || strings.ContainsAny(t.Binary, "()%") {
+		if !validToolPath(t.Binary) || (!filepath.IsAbs(t.Binary) && strings.ContainsAny(t.Binary, "/\\: ()%")) || strings.ContainsRune(t.Binary, '%') {
 			return fmt.Errorf("invalid binary for %s", t.ID)
 		}
 		// A version probe is not a general-purpose argument or script runner.
@@ -256,6 +256,13 @@ func (t *CustomToolSpec) probe(ctx context.Context, cfg Config, binary string) {
 var toolAliases = map[string]string{"r2": "radare2", "python": "python3", "avd_emulator": "avd", "cdb": "windbg"}
 var directEnv = map[string]string{"ida": envIDAPath, "neverd": envNeverDPath, "python3": envRevlabPython, "ghidra": envGhidraDir, "unidbg": envUnidbgHome, "x64dbg": envX64dbgPath}
 
+// resourceOverrideIDs are non-executable resource overrides (e.g. Android ELF
+// binaries or JS bundles pushed/loaded rather than executed on the host).
+var resourceOverrideIDs = map[string]bool{
+	"frida_server":      true,
+	"frida_java_bridge": true,
+}
+
 func (a *probeAcc) configure(c ToolConfig) {
 	a.sources = map[string]string{}
 	a.errors = map[string]string{}
@@ -293,6 +300,16 @@ func (a *probeAcc) configure(c ToolConfig) {
 	}
 	for id := range a.sources {
 		p := a.paths[id]
+		if resourceOverrideIDs[id] {
+			if !pathExists(p) {
+				a.errors[id] = "resource path does not exist: " + p
+				continue
+			}
+			if abs, err := filepath.Abs(p); err == nil {
+				a.paths[id] = abs
+			}
+			continue
+		}
 		if dirExists(p) {
 			switch id {
 			case "ida":
@@ -308,6 +325,11 @@ func (a *probeAcc) configure(c ToolConfig) {
 				}
 			case "unidbg":
 				continue
+			}
+		}
+		if id == "ida" && p != "" {
+			if resolvedIDA := resolveIDAPathCandidate(p); resolvedIDA != "" {
+				p = resolvedIDA
 			}
 		}
 		if p == "" {
@@ -337,7 +359,9 @@ func (a *probeAcc) finish(ctx context.Context, cfg Config, c ToolConfig) {
 			delete(a.tools, id)
 			continue
 		}
-		a.tools[id] = struct{}{}
+		if !resourceOverrideIDs[id] {
+			a.tools[id] = struct{}{}
+		}
 	}
 	a.pythonPath = a.paths["python3"]
 	for alias, id := range toolAliases {
@@ -348,6 +372,10 @@ func (a *probeAcc) finish(ctx context.Context, cfg Config, c ToolConfig) {
 				a.paths[alias] = a.paths[id]
 			}
 			a.sources[alias] = a.sources[id]
+		} else if a.paths[id] != "" {
+			// Mirror auto-probed canonical tool paths (e.g. radare2 -> r2) so
+			// callers looking up either key always find the detected binary.
+			a.addPath(alias, a.paths[id])
 		}
 	}
 	for i := range c.CustomTools {

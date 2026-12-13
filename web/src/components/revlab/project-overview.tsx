@@ -51,6 +51,7 @@ import { type WorkflowGraphSignals, WorkflowPipeline } from "./workflow-pipeline
 
 interface ProjectOverviewProps {
   project: RevlabTarget;
+  businessProjectId?: string;
   boundDevice?: RevlabDevice;
   hosts: RevlabHost[];
   tools: RevlabTool[];
@@ -69,6 +70,7 @@ const KEY_TOOLS = ["neverd", "ida", "ghidra", "jadx", "frida", "unicorn", "adb",
 
 export function ProjectOverview({
   project,
+  businessProjectId,
   boundDevice,
   hosts,
   tools,
@@ -95,7 +97,7 @@ export function ProjectOverview({
   const saveGoal = async () => {
     setSavingGoal(true);
     try {
-      const res = await updateProjectResearchGoal(project.id, goalDraft.trim());
+      const res = await updateProjectResearchGoal(project.id, goalDraft.trim(), businessProjectId);
       onResearchGoalSaved(res.research_goal);
       toast.success("项目研究目标已保存");
     } catch (e) {

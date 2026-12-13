@@ -454,21 +454,24 @@ func (s *Server) revlabDiffTargets(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if projectID := strings.TrimSpace(r.PathValue("id")); projectID != "compare" {
-		links, err := svc.store.ListProjectObjects(ctx, projectID)
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "load project objects")
-			return
-		}
-		var baseLinked, headLinked bool
-		for _, link := range links {
-			baseLinked = baseLinked || link.TargetID == baseID
-			headLinked = headLinked || link.TargetID == headID
-		}
-		if !baseLinked || !headLinked {
-			writeErr(w, http.StatusNotFound, "both versions must belong to this project")
-			return
-		}
+	projectID := strings.TrimSpace(r.PathValue("id"))
+	if projectID == "" {
+		writeErr(w, http.StatusBadRequest, "missing project id")
+		return
+	}
+	links, err := svc.store.ListProjectObjects(ctx, projectID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "load project objects")
+		return
+	}
+	var baseLinked, headLinked bool
+	for _, link := range links {
+		baseLinked = baseLinked || link.TargetID == baseID
+		headLinked = headLinked || link.TargetID == headID
+	}
+	if !baseLinked || !headLinked {
+		writeErr(w, http.StatusNotFound, "both versions must belong to this project")
+		return
 	}
 	baseRec, ok, err := svc.store.GetTargetByID(ctx, baseID)
 	if err != nil {

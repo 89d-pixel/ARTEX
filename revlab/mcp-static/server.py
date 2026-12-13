@@ -117,6 +117,65 @@ def read_bounded(path: Path, max_bytes: int = DEFAULT_MAX_READ_BYTES) -> tuple[b
     return data, truncated
 
 
+def read_zip_member_bounded(
+    zf: zipfile.ZipFile,
+    member: str | zipfile.ZipInfo,
+    max_bytes: int,
+) -> tuple[bytes, bool]:
+    """Stream-read a ZIP entry up to max_bytes without trusting zip header sizes.
+
+    Defends against zip bombs whose central-directory file_size header lies
+    about actual decompressed length.
+    """
+    chunks: list[bytes] = []
+    total = 0
+    truncated = False
+    with zf.open(member, "r") as fh:
+        while True:
+            remaining = (max_bytes - total) + 1
+            if remaining <= 0:
+                truncated = True
+                break
+            chunk = fh.read(min(65536, remaining))
+            if not chunk:
+                break
+            if total + len(chunk) > max_bytes:
+                keep = max_bytes - total
+                if keep > 0:
+                    chunks.append(chunk[:keep])
+                truncated = True
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+    return b"".join(chunks), truncated
+
+
+def _safe_int(
+    args: dict[str, Any],
+    key: str,
+    default: int,
+    *,
+    minimum: int | None = None,
+    maximum: int | None = None,
+) -> int:
+    """Parse an optional integer tool argument, tolerating explicit JSON null."""
+    raw = args.get(key)
+    if raw is None:
+        val = default
+    elif isinstance(raw, bool):
+        raise ToolInputError(f"{key} must be an integer, got boolean")
+    else:
+        try:
+            val = int(raw)
+        except (TypeError, ValueError) as exc:
+            raise ToolInputError(f"{key} must be an integer: {exc}") from exc
+    if minimum is not None and val < minimum:
+        val = minimum
+    if maximum is not None and val > maximum:
+        val = maximum
+    return val
+
+
 def sha256_file(path: Path) -> tuple[str, int]:
     h = hashlib.sha256()
     total = 0
@@ -766,9 +825,9 @@ def _parse_macho(data: bytes) -> dict[str, Any]:
 
 def tool_apk_triage(args: dict[str, Any]) -> dict[str, Any]:
     path = resolve_workspace_path(args.get("path", ""), must_exist=True)
-    run_tools = bool(args.get("run_external_tools", True))
-    max_entries = max(1, min(int(args.get("max_entries", 500)), 5000))
-    scan_secrets = bool(args.get("scan_secrets", True))
+    run_tools = True if args.get("run_external_tools") is None else bool(args.get("run_external_tools"))
+    max_entries = _safe_int(args, "max_entries", 500, minimum=1, maximum=5000)
+    scan_secrets = True if args.get("scan_secrets") is None else bool(args.get("scan_secrets"))
 
     digest, size = sha256_file(path)
     with path.open("rb") as fh:
@@ -820,7 +879,8 @@ def tool_apk_triage(args: dict[str, Any]) -> dict[str, Any]:
                     result["dex_files"].append({"name": name, "size": info.file_size})
                     if scan_secrets and info.file_size <= 8 * 1024 * 1024 and len(scan_blobs) < 8:
                         try:
-                            scan_blobs.append((name, zf.read(info)))
+                            dex_bytes, _ = read_zip_member_bounded(zf, info, 8 * 1024 * 1024)
+                            scan_blobs.append((name, dex_bytes))
                         except Exception:
                             pass
                 elif lower.startswith("lib/") and lower.endswith(".so"):
@@ -859,7 +919,8 @@ def tool_apk_triage(args: dict[str, Any]) -> dict[str, Any]:
                     )
                 ):
                     try:
-                        scan_blobs.append((name, zf.read(info)))
+                        blob_bytes, _ = read_zip_member_bounded(zf, info, 2 * 1024 * 1024)
+                        scan_blobs.append((name, blob_bytes))
                     except Exception:
                         pass
 
@@ -1015,7 +1076,9 @@ def tool_ios_triage(args: dict[str, Any]) -> dict[str, Any]:
                 if m:
                     app_prefix = m.group(1)
                     try:
-                        plist_raw = zf.read(n)
+                        plist_raw, plist_trunc = read_zip_member_bounded(zf, n, 2 * 1024 * 1024)
+                        if plist_trunc:
+                            raise ValueError("Info.plist exceeds 2 MiB safety cap")
                         plist_obj = plistlib.loads(plist_raw)
                         if isinstance(plist_obj, dict):
                             executable_name = plist_obj.get("CFBundleExecutable")
@@ -1043,8 +1106,11 @@ def tool_ios_triage(args: dict[str, Any]) -> dict[str, Any]:
                 lower = n.lower()
                 if app_prefix and n == f"{app_prefix}/embedded.mobileprovision":
                     try:
+                        mp_raw, mp_trunc = read_zip_member_bounded(zf, n, 2 * 1024 * 1024)
+                        if mp_trunc:
+                            raise ValueError("embedded.mobileprovision exceeds 2 MiB safety cap")
                         result["entitlements"] = _sanitize_plist(
-                            _extract_mobileprovision_plist(zf.read(n))
+                            _extract_mobileprovision_plist(mp_raw)
                         )
                     except Exception as exc:
                         result["entitlements_error"] = str(exc)
@@ -1054,29 +1120,32 @@ def tool_ios_triage(args: dict[str, Any]) -> dict[str, Any]:
                 if lower.endswith(".dylib"):
                     dylibs.append(n)
 
-            # Parse main Mach-O binary inside IPA
+            # Parse main Mach-O binary inside IPA (strictly stream-bounded)
             if app_prefix and executable_name:
                 exec_entry = f"{app_prefix}/{executable_name}"
                 if exec_entry in names:
                     info = zf.getinfo(exec_entry)
-                    if info.file_size <= DEFAULT_MAX_READ_BYTES:
-                        macho_bytes = zf.read(exec_entry)
-                        result["macho"] = _parse_macho(macho_bytes)
-                        result["macho"]["entry_name"] = exec_entry
-                        result["macho"]["size_bytes"] = info.file_size
-                        if scan_secrets:
-                            scan_blobs.append((exec_entry, macho_bytes[: 16 * 1024 * 1024]))
+                    macho_bytes, macho_trunc = read_zip_member_bounded(
+                        zf, exec_entry, DEFAULT_MAX_READ_BYTES
+                    )
+                    result["macho"] = _parse_macho(macho_bytes)
+                    result["macho"]["entry_name"] = exec_entry
+                    result["macho"]["size_bytes"] = len(macho_bytes)
+                    if macho_trunc:
+                        result["macho"]["truncated_read"] = True
+                    if scan_secrets:
+                        scan_blobs.append((exec_entry, macho_bytes[: 16 * 1024 * 1024]))
 
-                        if run_tools and (shutil.which("ipsw") or shutil.which("dsdump")):
-                            with tempfile.TemporaryDirectory(prefix="revlab-ios-") as tmpd:
-                                tmp_bin = Path(tmpd) / Path(executable_name).name
-                                tmp_bin.write_bytes(macho_bytes)
-                                result["external_tools"]["ipsw"] = run_external(
-                                    ["ipsw", "macho", "info", str(tmp_bin)], timeout=45
-                                )
-                                result["external_tools"]["dsdump"] = run_external(
-                                    ["dsdump", "--objc", "--swift", str(tmp_bin)], timeout=45
-                                )
+                    if not macho_trunc and run_tools and (shutil.which("ipsw") or shutil.which("dsdump")):
+                        with tempfile.TemporaryDirectory(prefix="revlab-ios-") as tmpd:
+                            tmp_bin = Path(tmpd) / Path(executable_name).name
+                            tmp_bin.write_bytes(macho_bytes)
+                            result["external_tools"]["ipsw"] = run_external(
+                                ["ipsw", "macho", "info", str(tmp_bin)], timeout=45
+                            )
+                            result["external_tools"]["dsdump"] = run_external(
+                                ["dsdump", "--objc", "--swift", str(tmp_bin)], timeout=45
+                            )
 
         result["frameworks"] = sorted(frameworks)
         result["dylibs"] = sorted(dylibs)[:200]
@@ -1116,8 +1185,8 @@ def tool_ios_triage(args: dict[str, Any]) -> dict[str, Any]:
 
 def tool_binary_info(args: dict[str, Any]) -> dict[str, Any]:
     path = resolve_workspace_path(args.get("path", ""), must_exist=True)
-    max_symbols = max(1, min(int(args.get("max_symbols", 200)), 2000))
-    scan_crypto = bool(args.get("scan_crypto", True))
+    max_symbols = _safe_int(args, "max_symbols", 200, minimum=1, maximum=2000)
+    scan_crypto = True if args.get("scan_crypto") is None else bool(args.get("scan_crypto"))
 
     digest, size = sha256_file(path)
     data, truncated = read_bounded(path)
@@ -1201,8 +1270,8 @@ def _mangle_jni_name(class_desc: str, method_name: str) -> str:
 def tool_callgraph(args: dict[str, Any]) -> dict[str, Any]:
     path = resolve_workspace_path(args.get("path", ""), must_exist=True)
     package_filter = str(args.get("package_filter", "") or "").strip()
-    max_nodes = max(1, min(int(args.get("max_nodes", 500)), 5000))
-    max_edges = max(1, min(int(args.get("max_edges", 2000)), 20000))
+    max_nodes = _safe_int(args, "max_nodes", 500, minimum=1, maximum=5000)
+    max_edges = _safe_int(args, "max_edges", 2000, minimum=1, maximum=20000)
     include_external = bool(args.get("include_external", False))
 
     digest, size = sha256_file(path)
@@ -1266,13 +1335,17 @@ def tool_callgraph(args: dict[str, Any]) -> dict[str, Any]:
 
             if len(nodes_map) < max_nodes and node_id not in nodes_map:
                 short_cls = cls_name.strip("L;").split("/")[-1]
+                dotted_cls = cls_name.strip("L;").replace("/", ".")
                 nodes_map[node_id] = {
                     "id": node_id,
+                    "name": f"{short_cls}.{method_name}",
+                    "lang": "java",
+                    "pkg": dotted_cls,
                     "label": f"{short_cls}.{method_name}",
                     "class_name": cls_name,
                     "method_name": method_name,
                     "descriptor": descriptor,
-                    "layer": "jni" if is_native else "java",
+                    "layer": "bridge" if is_native else "app",
                     "is_native": is_native,
                     "is_external": is_ext,
                     "hit_count": 0,
@@ -1299,13 +1372,17 @@ def tool_callgraph(args: dict[str, Any]) -> dict[str, Any]:
                     callee_id = f"{callee_cls}->{callee.name}{callee.descriptor}"
                     if callee_id not in nodes_map and len(nodes_map) < max_nodes:
                         short_c = callee_cls.strip("L;").split("/")[-1]
+                        dotted_c = callee_cls.strip("L;").replace("/", ".")
                         nodes_map[callee_id] = {
                             "id": callee_id,
+                            "name": f"{short_c}.{callee.name}",
+                            "lang": "java",
+                            "pkg": dotted_c,
                             "label": f"{short_c}.{callee.name}",
                             "class_name": callee_cls,
                             "method_name": str(callee.name),
                             "descriptor": str(callee.descriptor),
-                            "layer": "java",
+                            "layer": "app",
                             "is_native": False,
                             "is_external": bool(callee.is_external()),
                             "hit_count": 0,
@@ -1313,9 +1390,9 @@ def tool_callgraph(args: dict[str, Any]) -> dict[str, Any]:
                     if node_id in nodes_map and callee_id in nodes_map:
                         edges.append(
                             {
-                                "source": node_id,
-                                "target": callee_id,
-                                "kind": "jni_bridge" if is_native else "static_call",
+                                "src_id": node_id,
+                                "dst_id": callee_id,
+                                "kind": "jni" if is_native else "static",
                                 "hit_count": 0,
                             }
                         )
@@ -1510,10 +1587,10 @@ def _default_mba_candidates(variables: list[str]) -> list[str]:
 
 def tool_deobf_mba(args: dict[str, Any]) -> dict[str, Any]:
     expr = str(args.get("expression", ""))
-    bit_width = int(args.get("bit_width", 32))
+    bit_width = _safe_int(args, "bit_width", 32)
     if bit_width not in (8, 16, 32, 64):
         raise ToolInputError("bit_width must be one of 8, 16, 32, 64")
-    verify_tt = bool(args.get("verify_truth_table", True))
+    verify_tt = True if args.get("verify_truth_table") is None else bool(args.get("verify_truth_table"))
     extra_candidates = args.get("candidates") or []
     if not isinstance(extra_candidates, list):
         raise ToolInputError("candidates must be a list of strings")
@@ -1633,9 +1710,9 @@ def tool_deobf_mba(args: dict[str, Any]) -> dict[str, Any]:
 
 def tool_deobf_dex_js(args: dict[str, Any]) -> dict[str, Any]:
     path = resolve_workspace_path(args.get("path", ""), must_exist=True)
-    mode = str(args.get("mode", "auto")).lower()
-    tool_pref = str(args.get("tool", "auto")).lower()
-    timeout = max(5, min(int(args.get("timeout", 120)), 300))
+    mode = str(args.get("mode") or "auto").lower()
+    tool_pref = str(args.get("tool") or "auto").lower()
+    timeout = _safe_int(args, "timeout", 120, minimum=5, maximum=300)
 
     if mode not in ("auto", "dex", "js"):
         raise ToolInputError("mode must be 'auto', 'dex', or 'js'")
@@ -1696,30 +1773,38 @@ def tool_deobf_dex_js(args: dict[str, Any]) -> dict[str, Any]:
                 "install_hint": "Install webcrack or deobfuscator (synchrony) via npm in the container",
             }
     else:
-        # DEX / APK deobfuscation via simplify
+        # DEX / APK deobfuscation via simplify (persist output inside workspace!)
         simplify_jar = os.environ.get("REVLAB_SIMPLIFY_JAR", "/opt/revlab/simplify.jar")
-        with tempfile.TemporaryDirectory(prefix="revlab-simplify-") as tmpd:
-            out_dex = Path(tmpd) / "simplified.dex"
-            if shutil.which("simplify"):
-                res = run_external(["simplify", "-o", str(out_dex), str(path)], timeout=timeout)
-                res["output_exists"] = out_dex.is_file()
-                if out_dex.is_file():
-                    res["output_size_bytes"] = out_dex.stat().st_size
-                result["tool_result"] = res
-            elif Path(simplify_jar).is_file() and shutil.which("java"):
-                res = run_external(
-                    ["java", "-jar", simplify_jar, "-o", str(out_dex), str(path)],
-                    timeout=timeout,
-                )
-                res["output_exists"] = out_dex.is_file()
-                result["tool_result"] = res
-            else:
-                result["tool_result"] = {
-                    "available": False,
-                    "checked": ["simplify", simplify_jar],
-                    "error": "simplify CLI/JAR not found",
-                    "install_hint": "Provision simplify.jar (CalebFenton/simplify) and JRE in the revlab-static image",
-                }
+        out_dir = resolve_workspace_path(".revlab-deobf", must_exist=False, allow_dir=True)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        safe_stem = re.sub(r"[^A-Za-z0-9._-]", "_", path.stem)[:64] or "sample"
+        out_dex = resolve_workspace_path(
+            f".revlab-deobf/{safe_stem}-{digest[:12]}.simplified.dex", must_exist=False
+        )
+        if shutil.which("simplify"):
+            res = run_external(["simplify", "-o", str(out_dex), str(path)], timeout=timeout)
+            res["output_exists"] = out_dex.is_file()
+            if out_dex.is_file():
+                res["output_path"] = rel_to_workspace(out_dex)
+                res["output_size_bytes"] = out_dex.stat().st_size
+            result["tool_result"] = res
+        elif Path(simplify_jar).is_file() and shutil.which("java"):
+            res = run_external(
+                ["java", "-jar", simplify_jar, "-o", str(out_dex), str(path)],
+                timeout=timeout,
+            )
+            res["output_exists"] = out_dex.is_file()
+            if out_dex.is_file():
+                res["output_path"] = rel_to_workspace(out_dex)
+                res["output_size_bytes"] = out_dex.stat().st_size
+            result["tool_result"] = res
+        else:
+            result["tool_result"] = {
+                "available": False,
+                "checked": ["simplify", simplify_jar],
+                "error": "simplify CLI/JAR not found",
+                "install_hint": "Provision simplify.jar (CalebFenton/simplify) and JRE in the revlab-static image",
+            }
 
     return result
 
@@ -1747,9 +1832,9 @@ def _parse_addr(raw: Any) -> int:
 def tool_deobf_symbolic(args: dict[str, Any]) -> dict[str, Any]:
     path = resolve_workspace_path(args.get("path", ""), must_exist=True)
     func_addr = _parse_addr(args.get("function_addr"))
-    engine_pref = str(args.get("engine", "auto")).lower()
-    max_blocks = max(1, min(int(args.get("max_blocks", 200)), 2000))
-    check_opaque = bool(args.get("check_opaque_predicates", True))
+    engine_pref = str(args.get("engine") or "auto").lower()
+    max_blocks = _safe_int(args, "max_blocks", 200, minimum=1, maximum=2000)
+    check_opaque = True if args.get("check_opaque_predicates") is None else bool(args.get("check_opaque_predicates"))
 
     if engine_pref not in ("auto", "angr", "triton", "miasm"):
         raise ToolInputError("engine must be one of 'auto', 'angr', 'triton', 'miasm'")
@@ -1760,9 +1845,9 @@ def tool_deobf_symbolic(args: dict[str, Any]) -> dict[str, Any]:
     miasm_mod, miasm_err = try_import("miasm")
 
     engines_status = {
-        "angr": {"available": angr_mod is not None, **({"note": angr_err} if angr_err else {})},
-        "triton": {"available": triton_mod is not None, **({"note": triton_err} if triton_err else {})},
-        "miasm": {"available": miasm_mod is not None, **({"note": miasm_err} if miasm_err else {})},
+        "angr": {"available": angr_mod is not None, "implemented": True, **({"note": angr_err} if angr_err else {})},
+        "triton": {"available": triton_mod is not None, "implemented": False, **({"note": triton_err} if triton_err else {"note": "package importable, but triton CFG recovery is not yet implemented in revlab-static"})},
+        "miasm": {"available": miasm_mod is not None, "implemented": False, **({"note": miasm_err} if miasm_err else {"note": "package importable, but miasm CFG recovery is not yet implemented in revlab-static"})},
     }
 
     if (engine_pref in ("auto", "angr")) and angr_mod is not None:  # pragma: no cover - heavy dep
@@ -1833,9 +1918,18 @@ def tool_deobf_symbolic(args: dict[str, Any]) -> dict[str, Any]:
                 "engines": engines_status,
             }
 
-    # Graceful diagnostic when requested symbolic engine is absent
+    # Graceful diagnostic when requested symbolic engine is unimplemented or absent
     data, _ = read_bounded(path, 2 * 1024 * 1024)
     hdr = _parse_elf(data) or _parse_pe(data) or _parse_macho(data) or {"format": "RAW"}
+    if engine_pref in ("triton", "miasm"):
+        err_msg = (
+            f"symbolic engine {engine_pref!r} is not yet implemented in revlab-static "
+            f"(installed={engines_status[engine_pref]['available']}); use engine='angr' or engine='auto'"
+        )
+        hint = "Use engine='angr' (built with INSTALL_HEAVY=1) for symbolic/CFG analysis."
+    else:
+        err_msg = f"symbolic engine {engine_pref!r} (angr) is not installed in this environment"
+        hint = "Build artex-mcp-revlab-static with INSTALL_HEAVY=1 to install angr."
     return {
         "path": rel_to_workspace(path),
         "sha256": digest,
@@ -1843,8 +1937,9 @@ def tool_deobf_symbolic(args: dict[str, Any]) -> dict[str, Any]:
         "function_addr": hex(func_addr),
         "requested_engine": engine_pref,
         "available": False,
-        "error": f"symbolic engine {engine_pref!r} is not installed in this environment",
-        "install_hint": "Install angr (recommended), triton, or miasm in the heavyweight revlab-static image profile",
+        "implemented": engine_pref not in ("triton", "miasm"),
+        "error": err_msg,
+        "install_hint": hint,
         "binary_format": hdr.get("format"),
         "binary_arch": hdr.get("arch"),
         "engines": engines_status,
@@ -1860,9 +1955,9 @@ UNITY_METADATA_MAGIC = 0xFAB11BAF
 
 def tool_unpack_framework(args: dict[str, Any]) -> dict[str, Any]:
     path = resolve_workspace_path(args.get("path", ""), must_exist=True)
-    framework = str(args.get("framework", "auto")).lower()
+    framework = str(args.get("framework") or "auto").lower()
     metadata_raw = args.get("metadata_path")
-    max_symbols = max(1, min(int(args.get("max_symbols", 200)), 5000))
+    max_symbols = _safe_int(args, "max_symbols", 200, minimum=1, maximum=5000)
 
     if framework not in ("auto", "flutter", "unity"):
         raise ToolInputError("framework must be 'auto', 'flutter', or 'unity'")
@@ -1911,7 +2006,8 @@ def tool_unpack_framework(args: dict[str, Any]) -> dict[str, Any]:
                 in_dir = Path(tmpd) / "in"
                 out_dir = Path(tmpd) / "out"
                 in_dir.mkdir()
-                shutil.copy2(path, in_dir / path.name)
+                # blutter requires the input binary inside in_dir to be named libapp.so.
+                shutil.copy2(path, in_dir / "libapp.so")
                 cmd = (
                     [sys.executable, blutter_bin, str(in_dir), str(out_dir)]
                     if blutter_bin.endswith(".py")

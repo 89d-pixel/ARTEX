@@ -23,7 +23,7 @@ mcps: revlab-static, revlab-hostd
 
 ## 0. 解混淆结果与五层调用图实时回写（必须）
 
-1. 以 `target_id` 和静态骨架为输入；若尚未建图，先调 `revlab_callgraph_analyze_static`（`target_id`；无数据库兼容模式可额外 `task_id`）。只处理骨架中与目标功能链路相关的混淆节点和边。
+1. 以 `target_id` 和静态骨架为输入；先调 `revlab_callgraph_summary(target_id)` 检查已有图，仅当尚未建图时才调 `revlab_callgraph_analyze_static`（`target_id`；无数据库兼容模式可额外 `task_id`）。只处理骨架中与目标功能链路相关的混淆节点和边，还原出的字节码/指令头结构调用 `revlab_struct_upsert(target_id, ...)` 沉淀。
 2. 每恢复一个函数语义、一条真实控制流/VM Handler 边或一段可读伪代码，立即调 `revlab_callgraph_upsert`（`target_id`, `nodes`, `edges`, `flows`；无数据库兼容模式可额外 `task_id`）。工具只返回诊断或预览时，不得写成已还原事实。
 3. `nodes` 保留稳定 `id`，写中文 `semantic_name`、中文 `summary`、`layer`、`behavior`、`process_zone`、`static_evidence`、`pseudocode`、`trace_samples`。`static_evidence` 同时保留化简前后位点/摘要和等价性验证方法；`behavior` 仅用 `memory|process|hook|network|crypto|storage|ipc|device|ui_render|kernel_driver`。
 4. 恢复边使用真实 `source`, `target`, `kind`，与原始静态边、动态边区分。功能链路经可读性或等价性验收后，立即写原生 `FeatureFlow` 结构的 `flows`（字段为 `id`, `title`, `summary`, `category`, `entry_node_id`, `sink_node_ids`, `node_ids`, `steps`，`title` 必填），不能用未验证的 dispatcher 候选拼链路。

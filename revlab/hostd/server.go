@@ -214,6 +214,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /v1/devices/{id}/stream", s.requireAuth(s.handleDeviceStream))
 	s.mux.HandleFunc("POST /v1/devices/{id}/proxy", s.requireAuth(s.handleDeviceProxy))
 	s.mux.HandleFunc("POST /v1/workspace/sync", s.requireAuth(s.handleWorkspaceSync))
+	s.mux.HandleFunc("POST /v1/emulate/boundary", s.requireAuth(s.handleEmulateBoundary))
 	// Environment doctor (doctor.go): lists tool paths and env, so auth-only.
 	s.mux.HandleFunc("GET /v1/doctor", s.requireAuth(s.handleConfiguredDoctor))
 
@@ -344,7 +345,7 @@ func (s *Server) listLiveDevices(ctx context.Context) []revlab.DeviceSummary {
 	hasMuMu := snap.Host.HasTool("mumu")
 	hasLDPlayer := snap.Host.HasTool("ldplayer")
 	hasRedroid := snap.Host.HasTool("redroid")
-	devices := probeADBDevices(ctx, adbPath, hasMuMu, hasLDPlayer, hasRedroid)
+	devices := probeADBDevices(ctx, adbPath, hasMuMu, hasLDPlayer, hasRedroid, s.cfg.CommandRunner)
 	if devices == nil {
 		devices = []revlab.DeviceSummary{}
 	}
@@ -810,35 +811,46 @@ func safeJoin(root, rel string) (string, error) {
 		return "", errors.New("path escapes workspace root")
 	}
 
-	// Defend against symlink escapes on existing ancestors.
-	evalRoot := resolveExistingPrefix(absRoot)
-	existing := resolveExistingPrefix(absTarget)
-	if symRel, err := filepath.Rel(evalRoot, existing); err != nil || symRel == ".." || strings.HasPrefix(symRel, ".."+string(os.PathSeparator)) {
-		// Allow existing ancestor to equal or contain evalRoot only when absTarget itself is inside evalRoot.
-		if evalTarget := resolveExistingPrefix(absTarget); evalTarget != evalRoot {
-			if rel2, err2 := filepath.Rel(evalRoot, evalTarget); err2 != nil || rel2 == ".." || strings.HasPrefix(rel2, ".."+string(os.PathSeparator)) {
-				return "", errors.New("symlink escapes workspace root")
-			}
-		}
+	// Defend against symlink escapes on existing ancestors (fail-closed on dangling symlinks or errors).
+	evalRoot, err := resolveExistingPrefix(absRoot)
+	if err != nil {
+		return "", fmt.Errorf("resolve workspace root symlinks: %w", err)
+	}
+	evalTarget, err := resolveExistingPrefix(absTarget)
+	if err != nil {
+		return "", fmt.Errorf("symlink check failed: %w", err)
+	}
+	symRel, err := filepath.Rel(evalRoot, evalTarget)
+	if err != nil || symRel == ".." || strings.HasPrefix(symRel, ".."+string(os.PathSeparator)) {
+		return "", errors.New("symlink escapes workspace root")
 	}
 
 	return absTarget, nil
 }
 
-func resolveExistingPrefix(p string) string {
+// resolveExistingPrefix walks up from p until an existing path component is
+// found and evaluates symlinks on that prefix. It fails closed on dangling
+// symlinks, symlink loops, or stat errors so callers cannot bypass workspace
+// confinement by planting a dangling symlink pointing outside the root.
+func resolveExistingPrefix(p string) (string, error) {
 	cur := p
 	var tail []string
 	for {
-		if _, err := os.Lstat(cur); err == nil {
-			if resolved, err := filepath.EvalSymlinks(cur); err == nil {
-				parts := append([]string{resolved}, tail...)
-				return filepath.Join(parts...)
+		_, err := os.Lstat(cur)
+		if err == nil {
+			resolved, evalErr := filepath.EvalSymlinks(cur)
+			if evalErr != nil {
+				return "", fmt.Errorf("dangling or unresolvable symlink at %q: %w", cur, evalErr)
 			}
-			return p
+			parts := append([]string{resolved}, tail...)
+			return filepath.Join(parts...), nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("lstat %q: %w", cur, err)
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
-			return p
+			return "", fmt.Errorf("no existing ancestor found for %q", p)
 		}
 		tail = append([]string{filepath.Base(cur)}, tail...)
 		cur = parent

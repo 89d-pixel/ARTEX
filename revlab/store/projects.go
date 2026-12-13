@@ -113,6 +113,8 @@ JOIN revlab_targets t ON t.id=obj.id`, p.ID, ids, now)
 	if err := tx.Commit(); err != nil {
 		return BusinessProjectRecord{}, err
 	}
+	p.CreatedAt = p.CreatedAt.UTC()
+	p.UpdatedAt = p.UpdatedAt.UTC()
 	return p, nil
 }
 
@@ -162,6 +164,8 @@ RETURNING created_at, updated_at
 	if err != nil {
 		return BusinessProjectRecord{}, fmt.Errorf("upsert business project %s: %w", p.ID, err)
 	}
+	p.CreatedAt = p.CreatedAt.UTC()
+	p.UpdatedAt = p.UpdatedAt.UTC()
 	return p, nil
 }
 
@@ -184,6 +188,8 @@ FROM revlab_projects WHERE id = $1
 	if err != nil {
 		return BusinessProjectRecord{}, false, fmt.Errorf("get business project %s: %w", id, err)
 	}
+	p.CreatedAt = p.CreatedAt.UTC()
+	p.UpdatedAt = p.UpdatedAt.UTC()
 	return p, true, nil
 }
 
@@ -214,12 +220,14 @@ ORDER BY updated_at DESC, id ASC
 		return nil, fmt.Errorf("list business projects: %w", err)
 	}
 	defer rows.Close()
-	var out []BusinessProjectRecord
+	out := make([]BusinessProjectRecord, 0)
 	for rows.Next() {
 		var p BusinessProjectRecord
 		if err := rows.Scan(&p.ID, &p.Name, &p.Description, &p.ResearchGoal, &p.Status, &p.DefaultDeviceID, &p.DefaultHostID, &p.CreatedAt, &p.UpdatedAt); err != nil {
 			return nil, err
 		}
+		p.CreatedAt = p.CreatedAt.UTC()
+		p.UpdatedAt = p.UpdatedAt.UTC()
 		out = append(out, p)
 	}
 	return out, rows.Err()
@@ -327,6 +335,7 @@ RETURNING added_at
 	if err != nil {
 		return ProjectObjectRecord{}, fmt.Errorf("attach object %s to project %s: %w", obj.TargetID, obj.ProjectID, err)
 	}
+	obj.AddedAt = obj.AddedAt.UTC()
 	return obj, nil
 }
 
@@ -397,13 +406,46 @@ ORDER BY added_at ASC, target_id ASC
 		return nil, fmt.Errorf("list project objects: %w", err)
 	}
 	defer rows.Close()
-	var out []ProjectObjectRecord
+	out := make([]ProjectObjectRecord, 0)
 	for rows.Next() {
 		var po ProjectObjectRecord
 		if err := rows.Scan(&po.ProjectID, &po.TargetID, &po.Role, &po.VersionTag, &po.Notes, &po.AddedAt); err != nil {
 			return nil, err
 		}
+		po.AddedAt = po.AddedAt.UTC()
 		out = append(out, po)
 	}
 	return out, rows.Err()
+}
+
+// HasOtherProjectReferences reports whether targetID is still referenced by any
+// business project other than excludeProjectID (when excludeProjectID is empty,
+// checks whether targetID is referenced by ANY business project). Callers use
+// this before DeleteTarget to refuse deleting targets shared across projects.
+func (s *Store) HasOtherProjectReferences(ctx context.Context, targetID, excludeProjectID string) (bool, error) {
+	targetID = strings.TrimSpace(targetID)
+	excludeProjectID = strings.TrimSpace(excludeProjectID)
+	if targetID == "" {
+		return false, nil
+	}
+	if s.db == nil {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		for _, po := range s.mem.projectObjects {
+			if po.TargetID == targetID && po.ProjectID != excludeProjectID {
+				return true, nil
+			}
+		}
+		return false, nil
+	}
+	var exists bool
+	err := s.db.QueryRowContext(ctx, `
+SELECT EXISTS (
+    SELECT 1 FROM revlab_project_objects
+    WHERE target_id = $1 AND project_id <> $2
+)`, targetID, excludeProjectID).Scan(&exists)
+	if err != nil {
+		return false, fmt.Errorf("check project references for target %s: %w", targetID, err)
+	}
+	return exists, nil
 }

@@ -7,6 +7,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	revlabstore "github.com/Autumn-27/artex/revlab/store"
 )
 
 func TestRevlabReadOnlyAllowPattern(t *testing.T) {
@@ -156,7 +158,8 @@ func TestRevlabResearchProjectScopeAPI(t *testing.T) {
 	if code != http.StatusCreated {
 		t.Fatalf("upload: %d %s", code, body)
 	}
-	base := "/api/revlab/targets/" + revlabDecode(t, body)["id"].(string) + "/research"
+	targetID := revlabDecode(t, body)["id"].(string)
+	base := "/api/revlab/targets/" + targetID + "/research"
 	do := func(method, path string, data map[string]string, want int) []byte {
 		t.Helper()
 		code, body := rs.do(t, method, base+path, data)
@@ -164,6 +167,18 @@ func TestRevlabResearchProjectScopeAPI(t *testing.T) {
 			t.Fatalf("%s %s: got %d, want %d: %s", method, path, code, want, body)
 		}
 		return body
+	}
+	// Unbound business project_id must be rejected with 403 Forbidden.
+	do(http.MethodPost, "/lines", map[string]string{"title": "Unbound", "project_id": "a"}, http.StatusForbidden)
+	// Attach projects "a" and "b" to this target in revlab_project_objects.
+	st := rs.s.revlabSvc().store
+	for _, pid := range []string{"a", "b"} {
+		if _, err := st.UpsertBusinessProject(t.Context(), revlabstore.BusinessProjectRecord{ID: pid, Name: pid, Status: "active"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.AttachProjectObject(t.Context(), revlabstore.ProjectObjectRecord{ProjectID: pid, TargetID: targetID}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	a := revlabDecode(t, do(http.MethodPost, "/lines", map[string]string{"title": "A", "project_id": "a"}, http.StatusCreated))
 	b := revlabDecode(t, do(http.MethodPost, "/lines?project_id=b", map[string]string{"title": "B"}, http.StatusCreated))
@@ -174,7 +189,12 @@ func TestRevlabResearchProjectScopeAPI(t *testing.T) {
 	line := "/lines/" + a["id"].(string)
 	entry := revlabDecode(t, do(http.MethodPost, line+"/entries?project_id=a", map[string]string{"title": "A note"}, http.StatusCreated))
 	entryPath := "/entries/" + entry["id"].(string)
-	do(http.MethodPatch, entryPath, map[string]string{"line_id": b["id"].(string)}, http.StatusBadRequest)
+	// P0-01: Unscoped (empty project_id) write against a project-scoped entry must be rejected (404).
+	do(http.MethodPatch, entryPath, map[string]string{"line_id": b["id"].(string)}, http.StatusNotFound)
+	// Scoped project "a" cannot move an entry into project "b"'s line (400).
+	do(http.MethodPatch, entryPath+"?project_id=a", map[string]string{"line_id": b["id"].(string)}, http.StatusBadRequest)
+	// Unscoped delete of a project-scoped entry must also be rejected (404).
+	do(http.MethodDelete, entryPath, nil, http.StatusNotFound)
 	do(http.MethodDelete, entryPath+"?project_id=b", nil, http.StatusNotFound)
 	do(http.MethodDelete, line+"?project_id=b", nil, http.StatusNotFound)
 	for project, count := range map[string]int{"a": 1, "b": 0} {

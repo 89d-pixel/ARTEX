@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -116,8 +117,13 @@ func timelineEventMatchesQuery(ev TimelineEvent, qLower string) bool {
 		return true
 	}
 	if len(ev.Payload) > 0 {
-		if raw, err := json.Marshal(ev.Payload); err == nil {
-			return strings.Contains(strings.ToLower(string(raw)), qLower)
+		// Disable HTML escaping so JVM/JNI symbols like "<clinit>", "<init>",
+		// and "->" match identically to PostgreSQL payload_json::text ILIKE.
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(ev.Payload); err == nil {
+			return strings.Contains(strings.ToLower(buf.String()), qLower)
 		}
 	}
 	return false

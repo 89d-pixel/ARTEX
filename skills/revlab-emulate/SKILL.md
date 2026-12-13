@@ -17,7 +17,7 @@ mcps: revlab-static, revlab-hostd
 
 ## 0. 模拟证据与五层调用图实时回写（必须）
 
-1. 以 `target_id` 和静态骨架中的精确函数节点为输入；若尚未建图，先调 `revlab_callgraph_analyze_static`（`target_id`；无数据库兼容模式可额外 `task_id`）。模拟入口、停止点和依赖必须对应真实节点/偏移。
+1. 以 `target_id` 和静态骨架中的精确函数节点为输入；先调 `revlab_callgraph_summary(target_id)` 检查已有图，仅当尚未建图时才调 `revlab_callgraph_analyze_static`（`target_id`；无数据库兼容模式可额外 `task_id`）。模拟入口、停止点和依赖必须对应真实节点/偏移，还原的入参/输出结构通过 `revlab_struct_upsert(target_id, ...)` 记录。
 2. 每确认一个函数的输入/返回语义、算法行为或一组对拍结果，立即调 `revlab_callgraph_upsert`（`target_id`, `nodes`, `edges`, `flows`；无数据库兼容模式可额外 `task_id`），不等全部向量跑完才更新已确认结论。
 3. `nodes` 保留稳定 `id`，写中文 `semantic_name`、中文 `summary`、`layer`、`behavior`、`process_zone`、`static_evidence`、`pseudocode`、`trace_samples`。`trace_samples` 必须标注为 Unicorn/Unidbg/Qiling 模拟证据，记录入口/停止偏移、固定环境、脱敏向量与输出，不冒充真机命中；`behavior` 仅用 `memory|process|hook|network|crypto|storage|ipc|device|ui_render|kernel_driver`。
 4. 仅回写真实观察到的调用边（`source`, `target`, `kind`）；纯孤立片段没有跨层观察时，不虚构 Bridge 边。多组对拍确认完整功能语义后，写原生 `FeatureFlow` 结构的 `flows`（字段为 `id`, `title`, `summary`, `category`, `entry_node_id`, `sink_node_ids`, `node_ids`, `steps`，`title` 必填），关联已有入口、算法节点、Sink 和对拍证据。

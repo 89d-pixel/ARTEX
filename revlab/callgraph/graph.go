@@ -13,7 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -67,35 +67,271 @@ func (k EdgeKind) Valid() bool {
 	return false
 }
 
+// MaxAttributionIDs caps per-node/per-edge TaskIDs and IntentIDs slices.
+const MaxAttributionIDs = 512
+
 // Node is one function, method, handler, or package cluster in a call graph.
 type Node struct {
-	ID       string         `json:"id"`
-	Name     string         `json:"name"`
-	Lang     MethodLang     `json:"lang"`
-	Pkg      string         `json:"pkg,omitempty"`
-	Addr     string         `json:"addr,omitempty"`
-	FilePath string         `json:"file_path,omitempty"`
-	HitCount int64          `json:"hit_count"`
-	Meta     map[string]any `json:"meta,omitempty"`
+	ID           string         `json:"id"`
+	Name         string         `json:"name"`
+	Lang         MethodLang     `json:"lang"`
+	Pkg          string         `json:"pkg,omitempty"`
+	Addr         string         `json:"addr,omitempty"`
+	FilePath     string         `json:"file_path,omitempty"`
+	HitCount     int64          `json:"hit_count"`
+	SourceTaskID int64          `json:"source_task_id,omitempty"`
+	TaskIDs      []int64        `json:"task_ids,omitempty"`
+	IntentIDs    []int64        `json:"intent_ids,omitempty"`
+	Meta         map[string]any `json:"meta,omitempty"`
+}
+
+// DeepCopyMap returns a cycle-safe recursive deep copy of m.
+func DeepCopyMap(m map[string]any) map[string]any {
+	if m == nil {
+		return nil
+	}
+	visited := make(map[uintptr]any)
+	return deepCopyMapVisited(m, visited)
+}
+
+// DeepCopyValue returns a cycle-safe recursive deep copy of v.
+func DeepCopyValue(v any) any {
+	if v == nil {
+		return nil
+	}
+	visited := make(map[uintptr]any)
+	return deepCopyValueVisited(v, visited)
+}
+
+func deepCopyMapVisited(m map[string]any, visited map[uintptr]any) map[string]any {
+	if m == nil {
+		return nil
+	}
+	ptr := reflect.ValueOf(m).Pointer()
+	if ptr != 0 {
+		if prev, ok := visited[ptr]; ok {
+			if prevMap, ok := prev.(map[string]any); ok {
+				return prevMap
+			}
+		}
+	}
+	out := make(map[string]any, len(m))
+	if ptr != 0 {
+		visited[ptr] = out
+	}
+	for k, v := range m {
+		out[k] = deepCopyValueVisited(v, visited)
+	}
+	return out
+}
+
+func deepCopyValueVisited(v any, visited map[uintptr]any) any {
+	switch x := v.(type) {
+	case nil, bool, string,
+		int, int8, int16, int32, int64,
+		uint, uint8, uint16, uint32, uint64, uintptr,
+		float32, float64, json.Number, time.Time:
+		return x
+	case map[string]any:
+		return deepCopyMapVisited(x, visited)
+	case []any:
+		if x == nil {
+			return nil
+		}
+		ptr := reflect.ValueOf(x).Pointer()
+		if ptr != 0 && len(x) > 0 {
+			if prev, ok := visited[ptr]; ok {
+				if prevSlice, ok := prev.([]any); ok {
+					return prevSlice
+				}
+			}
+		}
+		out := make([]any, len(x))
+		if ptr != 0 && len(x) > 0 {
+			visited[ptr] = out
+		}
+		for i, item := range x {
+			out[i] = deepCopyValueVisited(item, visited)
+		}
+		return out
+	case []string:
+		if x == nil {
+			return nil
+		}
+		out := make([]string, len(x))
+		copy(out, x)
+		return out
+	case []int64:
+		if x == nil {
+			return nil
+		}
+		out := make([]int64, len(x))
+		copy(out, x)
+		return out
+	case []int:
+		if x == nil {
+			return nil
+		}
+		out := make([]int, len(x))
+		copy(out, x)
+		return out
+	case []float64:
+		if x == nil {
+			return nil
+		}
+		out := make([]float64, len(x))
+		copy(out, x)
+		return out
+	case []byte:
+		if x == nil {
+			return nil
+		}
+		out := make([]byte, len(x))
+		copy(out, x)
+		return out
+	case []map[string]any:
+		if x == nil {
+			return nil
+		}
+		out := make([]map[string]any, len(x))
+		for i, item := range x {
+			out[i] = deepCopyMapVisited(item, visited)
+		}
+		return out
+	default:
+		rv := reflect.ValueOf(v)
+		switch rv.Kind() {
+		case reflect.Map:
+			if rv.IsNil() {
+				return v
+			}
+			ptr := rv.Pointer()
+			if ptr != 0 {
+				if prev, ok := visited[ptr]; ok {
+					return prev
+				}
+			}
+			out := reflect.MakeMapWithSize(rv.Type(), rv.Len())
+			if ptr != 0 {
+				visited[ptr] = out.Interface()
+			}
+			iter := rv.MapRange()
+			for iter.Next() {
+				val := deepCopyValueVisited(iter.Value().Interface(), visited)
+				if val == nil {
+					out.SetMapIndex(iter.Key(), reflect.Zero(rv.Type().Elem()))
+				} else {
+					out.SetMapIndex(iter.Key(), reflect.ValueOf(val))
+				}
+			}
+			return out.Interface()
+		case reflect.Slice:
+			if rv.IsNil() {
+				return v
+			}
+			ptr := rv.Pointer()
+			if ptr != 0 && rv.Len() > 0 {
+				if prev, ok := visited[ptr]; ok {
+					return prev
+				}
+			}
+			out := reflect.MakeSlice(rv.Type(), rv.Len(), rv.Len())
+			if ptr != 0 && rv.Len() > 0 {
+				visited[ptr] = out.Interface()
+			}
+			for i := 0; i < rv.Len(); i++ {
+				val := deepCopyValueVisited(rv.Index(i).Interface(), visited)
+				if val != nil {
+					out.Index(i).Set(reflect.ValueOf(val))
+				}
+			}
+			return out.Interface()
+		}
+		return v
+	}
+}
+
+// MergeInt64IDs unions, deduplicates, filters positive IDs, sorts ascending,
+// and caps the slice at limit (defaults to MaxAttributionIDs when limit <= 0).
+func MergeInt64IDs(existing, incoming []int64, extra ...int64) []int64 {
+	return mergeInt64IDsLimit(existing, incoming, MaxAttributionIDs, extra...)
+}
+
+func mergeInt64IDsLimit(existing, incoming []int64, limit int, extra ...int64) []int64 {
+	if limit <= 0 {
+		limit = MaxAttributionIDs
+	}
+	seen := make(map[int64]struct{}, len(existing)+len(incoming)+len(extra))
+	out := make([]int64, 0, len(existing)+len(incoming)+len(extra))
+	add := func(v int64) {
+		if v <= 0 {
+			return
+		}
+		if _, dup := seen[v]; dup {
+			return
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
+	}
+	for _, v := range existing {
+		add(v)
+	}
+	for _, v := range incoming {
+		add(v)
+	}
+	for _, v := range extra {
+		add(v)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out
+}
+
+func cloneInt64Slice(in []int64) []int64 {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]int64, len(in))
+	copy(out, in)
+	return out
+}
+
+func containsInt64(list []int64, target int64) bool {
+	for _, v := range list {
+		if v == target {
+			return true
+		}
+	}
+	return false
 }
 
 func cloneNode(n Node) Node {
 	out := n
+	out.TaskIDs = cloneInt64Slice(n.TaskIDs)
+	out.IntentIDs = cloneInt64Slice(n.IntentIDs)
 	if n.Meta != nil {
-		out.Meta = make(map[string]any, len(n.Meta))
-		maps.Copy(out.Meta, n.Meta)
+		out.Meta = DeepCopyMap(n.Meta)
 	}
 	return out
 }
 
 // Edge is one directed caller -> callee relationship.
 type Edge struct {
-	SrcID      string     `json:"src_id"`
-	DstID      string     `json:"dst_id"`
-	Kind       EdgeKind   `json:"kind"`
-	HitCount   int64      `json:"hit_count"`
-	FirstHitAt *time.Time `json:"first_hit_at,omitempty"`
-	SampleArgs string     `json:"sample_args,omitempty"`
+	SrcID        string         `json:"src_id"`
+	DstID        string         `json:"dst_id"`
+	Kind         EdgeKind       `json:"kind"`
+	HitCount     int64          `json:"hit_count"`
+	FirstHitAt   *time.Time     `json:"first_hit_at,omitempty"`
+	SampleArgs   string         `json:"sample_args,omitempty"`
+	SourceTaskID int64          `json:"source_task_id,omitempty"`
+	TaskIDs      []int64        `json:"task_ids,omitempty"`
+	IntentIDs    []int64        `json:"intent_ids,omitempty"`
+	Meta         map[string]any `json:"meta,omitempty"`
 }
 
 func cloneEdge(e Edge) Edge {
@@ -103,6 +339,11 @@ func cloneEdge(e Edge) Edge {
 	if e.FirstHitAt != nil {
 		ts := e.FirstHitAt.UTC()
 		out.FirstHitAt = &ts
+	}
+	out.TaskIDs = cloneInt64Slice(e.TaskIDs)
+	out.IntentIDs = cloneInt64Slice(e.IntentIDs)
+	if e.Meta != nil {
+		out.Meta = DeepCopyMap(e.Meta)
 	}
 	return out
 }
@@ -129,6 +370,8 @@ type DynamicHit struct {
 	DstName    string     `json:"dst_name,omitempty"`
 	DstLang    MethodLang `json:"dst_lang,omitempty"`
 	DstPkg     string     `json:"dst_pkg,omitempty"`
+	TaskID     int64      `json:"task_id,omitempty"`
+	IntentID   int64      `json:"intent_id,omitempty"`
 }
 
 // ApplySummary summarizes the mutations made by ApplyDynamicHits.
@@ -247,12 +490,38 @@ type Snapshot struct {
 	Edges     []Edge `json:"edges"`
 }
 
-// Snapshot returns a deterministic, JSON-ready snapshot of the graph.
+// Snapshot returns a deterministic, JSON-ready snapshot of the graph captured
+// atomically under a single read lock.
 func (g *Graph) Snapshot() Snapshot {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+
+	nodes := make([]Node, 0, len(g.nodes))
+	for _, n := range g.nodes {
+		nodes = append(nodes, cloneNode(*n))
+	}
+	sort.Slice(nodes, func(i, j int) bool {
+		return nodes[i].ID < nodes[j].ID
+	})
+
+	edges := make([]Edge, 0, len(g.edges))
+	for _, e := range g.edges {
+		edges = append(edges, cloneEdge(*e))
+	}
+	sort.Slice(edges, func(i, j int) bool {
+		if edges[i].SrcID != edges[j].SrcID {
+			return edges[i].SrcID < edges[j].SrcID
+		}
+		if edges[i].DstID != edges[j].DstID {
+			return edges[i].DstID < edges[j].DstID
+		}
+		return edges[i].Kind < edges[j].Kind
+	})
+
 	return Snapshot{
-		TargetID: g.TargetID(),
-		Nodes:    g.Nodes(),
-		Edges:    g.Edges(),
+		TargetID: g.targetID,
+		Nodes:    nodes,
+		Edges:    edges,
 	}
 }
 
@@ -299,18 +568,63 @@ func (g *Graph) MergeStatic(nodes []Node, edges []Edge) {
 			e.Kind = EdgeStatic
 		}
 		if _, ok := g.nodes[e.SrcID]; !ok {
-			g.upsertNodeLocked(Node{ID: e.SrcID, Name: e.SrcID})
+			g.upsertNodeLocked(Node{
+				ID:           e.SrcID,
+				Name:         e.SrcID,
+				SourceTaskID: e.SourceTaskID,
+				TaskIDs:      cloneInt64Slice(e.TaskIDs),
+				IntentIDs:    cloneInt64Slice(e.IntentIDs),
+			})
 		}
 		if _, ok := g.nodes[e.DstID]; !ok {
-			g.upsertNodeLocked(Node{ID: e.DstID, Name: e.DstID})
+			g.upsertNodeLocked(Node{
+				ID:           e.DstID,
+				Name:         e.DstID,
+				SourceTaskID: e.SourceTaskID,
+				TaskIDs:      cloneInt64Slice(e.TaskIDs),
+				IntentIDs:    cloneInt64Slice(e.IntentIDs),
+			})
 		}
 		g.upsertEdgeLocked(e)
 	}
 }
 
+func normalizeNodeFields(n *Node) {
+	if n.HitCount < 0 {
+		n.HitCount = 0
+	} else if n.HitCount > MaxHitCount {
+		n.HitCount = MaxHitCount
+	}
+	if n.SourceTaskID < 0 {
+		n.SourceTaskID = 0
+	}
+	n.TaskIDs = MergeInt64IDs(n.TaskIDs, nil, n.SourceTaskID)
+	if n.SourceTaskID == 0 && len(n.TaskIDs) > 0 {
+		n.SourceTaskID = n.TaskIDs[0]
+	}
+	n.IntentIDs = MergeInt64IDs(n.IntentIDs, nil)
+}
+
+func normalizeEdgeFields(e *Edge) {
+	if e.HitCount < 0 {
+		e.HitCount = 0
+	} else if e.HitCount > MaxHitCount {
+		e.HitCount = MaxHitCount
+	}
+	if e.SourceTaskID < 0 {
+		e.SourceTaskID = 0
+	}
+	e.TaskIDs = MergeInt64IDs(e.TaskIDs, nil, e.SourceTaskID)
+	if e.SourceTaskID == 0 && len(e.TaskIDs) > 0 {
+		e.SourceTaskID = e.TaskIDs[0]
+	}
+	e.IntentIDs = MergeInt64IDs(e.IntentIDs, nil)
+}
+
 func (g *Graph) upsertNodeLocked(in Node) {
 	in.ID = NormalizeNodeID(in.ID)
 	in.Name = NormalizeJNIDescriptor(in.Name)
+	normalizeNodeFields(&in)
 	existing, ok := g.nodes[in.ID]
 	if !ok {
 		cp := cloneNode(in)
@@ -338,6 +652,11 @@ func (g *Graph) upsertNodeLocked(in Node) {
 	if in.HitCount > existing.HitCount {
 		existing.HitCount = in.HitCount
 	}
+	if existing.SourceTaskID == 0 && in.SourceTaskID > 0 {
+		existing.SourceTaskID = in.SourceTaskID
+	}
+	existing.TaskIDs = MergeInt64IDs(existing.TaskIDs, in.TaskIDs, existing.SourceTaskID, in.SourceTaskID)
+	existing.IntentIDs = MergeInt64IDs(existing.IntentIDs, in.IntentIDs)
 	if len(in.Meta) > 0 {
 		if existing.Meta == nil {
 			existing.Meta = make(map[string]any, len(in.Meta))
@@ -349,7 +668,7 @@ func (g *Graph) upsertNodeLocked(in Node) {
 			old, exists := existing.Meta[k]
 			switch {
 			case !exists || isEmptyMetaValue(old):
-				existing.Meta[k] = v
+				existing.Meta[k] = DeepCopyValue(v)
 			case listMergeKeys[k]:
 				existing.Meta[k] = mergeMetaList(old, v)
 			}
@@ -357,17 +676,16 @@ func (g *Graph) upsertNodeLocked(in Node) {
 	}
 }
 
-func (g *Graph) upsertEdgeLocked(in Edge) {
-	key := EdgeKey{SrcID: in.SrcID, DstID: in.DstID, Kind: in.Kind}
-	existing, ok := g.edges[key]
-	if !ok {
-		cp := cloneEdge(in)
-		g.edges[key] = &cp
-		g.indexEdgeLocked(key)
-		return
-	}
+// MergeEdge merges incoming edge metadata, hit counts, timestamps, and task/intent
+// attribution into existing. Exported so PostgreSQL and memory stores share
+// identical merge semantics.
+func MergeEdge(existing *Edge, in Edge) {
+	normalizeEdgeFields(&in)
 	if in.HitCount > existing.HitCount {
 		existing.HitCount = in.HitCount
+	}
+	if existing.HitCount > MaxHitCount {
+		existing.HitCount = MaxHitCount
 	}
 	if in.FirstHitAt != nil {
 		ts := in.FirstHitAt.UTC()
@@ -378,6 +696,43 @@ func (g *Graph) upsertEdgeLocked(in Edge) {
 	if in.SampleArgs != "" && existing.SampleArgs == "" {
 		existing.SampleArgs = in.SampleArgs
 	}
+	if existing.SourceTaskID == 0 && in.SourceTaskID > 0 {
+		existing.SourceTaskID = in.SourceTaskID
+	}
+	existing.TaskIDs = MergeInt64IDs(existing.TaskIDs, in.TaskIDs, existing.SourceTaskID, in.SourceTaskID)
+	existing.IntentIDs = MergeInt64IDs(existing.IntentIDs, in.IntentIDs)
+	if len(in.Meta) > 0 {
+		if existing.Meta == nil {
+			existing.Meta = make(map[string]any, len(in.Meta))
+		}
+		for k, v := range in.Meta {
+			if isEmptyMetaValue(v) {
+				continue
+			}
+			old, has := existing.Meta[k]
+			switch {
+			case !has || isEmptyMetaValue(old):
+				existing.Meta[k] = DeepCopyValue(v)
+			case listMergeKeys[k]:
+				existing.Meta[k] = mergeMetaList(old, v)
+			case semanticOverrideKeys[k]:
+				existing.Meta[k] = DeepCopyValue(v)
+			}
+		}
+	}
+}
+
+func (g *Graph) upsertEdgeLocked(in Edge) {
+	normalizeEdgeFields(&in)
+	key := EdgeKey{SrcID: in.SrcID, DstID: in.DstID, Kind: in.Kind}
+	existing, ok := g.edges[key]
+	if !ok {
+		cp := cloneEdge(in)
+		g.edges[key] = &cp
+		g.indexEdgeLocked(key)
+		return
+	}
+	MergeEdge(existing, in)
 }
 
 func (g *Graph) indexEdgeLocked(key EdgeKey) {
@@ -419,12 +774,30 @@ func (g *Graph) ApplyDynamicHits(hits []DynamicHit) ApplySummary {
 		if hit.SrcID != "" {
 			src := g.ensureHitNodeLocked(hit.SrcID, hit.SrcName, hit.SrcLang, hit.SrcPkg)
 			src.HitCount = addHitCount(src.HitCount, count)
+			if hit.TaskID > 0 {
+				if src.SourceTaskID == 0 {
+					src.SourceTaskID = hit.TaskID
+				}
+				src.TaskIDs = MergeInt64IDs(src.TaskIDs, nil, hit.TaskID)
+			}
+			if hit.IntentID > 0 {
+				src.IntentIDs = MergeInt64IDs(src.IntentIDs, nil, hit.IntentID)
+			}
 			touchedNodes[hit.SrcID] = struct{}{}
 		}
 		if hit.DstID != "" {
 			dst := g.ensureHitNodeLocked(hit.DstID, hit.DstName, hit.DstLang, hit.DstPkg)
 			if hit.DstID != hit.SrcID {
 				dst.HitCount = addHitCount(dst.HitCount, count)
+			}
+			if hit.TaskID > 0 {
+				if dst.SourceTaskID == 0 {
+					dst.SourceTaskID = hit.TaskID
+				}
+				dst.TaskIDs = MergeInt64IDs(dst.TaskIDs, nil, hit.TaskID)
+			}
+			if hit.IntentID > 0 {
+				dst.IntentIDs = MergeInt64IDs(dst.IntentIDs, nil, hit.IntentID)
 			}
 			touchedNodes[hit.DstID] = struct{}{}
 		}
@@ -440,6 +813,15 @@ func (g *Graph) ApplyDynamicHits(hits []DynamicHit) ApplySummary {
 				if hit.SampleArgs != "" {
 					targetEdge.SampleArgs = hit.SampleArgs
 				}
+				if hit.TaskID > 0 {
+					if targetEdge.SourceTaskID == 0 {
+						targetEdge.SourceTaskID = hit.TaskID
+					}
+					targetEdge.TaskIDs = MergeInt64IDs(targetEdge.TaskIDs, nil, hit.TaskID)
+				}
+				if hit.IntentID > 0 {
+					targetEdge.IntentIDs = MergeInt64IDs(targetEdge.IntentIDs, nil, hit.IntentID)
+				}
 				summary.EdgesUpdated++
 			} else {
 				kind := hit.Kind
@@ -448,12 +830,15 @@ func (g *Graph) ApplyDynamicHits(hits []DynamicHit) ApplySummary {
 				}
 				tCopy := ts
 				newEdge := Edge{
-					SrcID:      hit.SrcID,
-					DstID:      hit.DstID,
-					Kind:       kind,
-					HitCount:   count,
-					FirstHitAt: &tCopy,
-					SampleArgs: hit.SampleArgs,
+					SrcID:        hit.SrcID,
+					DstID:        hit.DstID,
+					Kind:         kind,
+					HitCount:     count,
+					FirstHitAt:   &tCopy,
+					SampleArgs:   hit.SampleArgs,
+					SourceTaskID: hit.TaskID,
+					TaskIDs:      MergeInt64IDs(nil, nil, hit.TaskID),
+					IntentIDs:    MergeInt64IDs(nil, nil, hit.IntentID),
 				}
 				key := EdgeKey{SrcID: newEdge.SrcID, DstID: newEdge.DstID, Kind: newEdge.Kind}
 				g.edges[key] = &newEdge
@@ -495,9 +880,13 @@ func (g *Graph) ensureHitNodeLocked(id, name string, lang MethodLang, pkg string
 
 func (g *Graph) findEdgeForHitLocked(srcID, dstID string, preferredKind EdgeKind) *Edge {
 	if preferredKind != "" {
+		// Strict kind match: when the caller specifies an explicit edge kind
+		// (e.g. EdgeNetwork / EdgeMemRW / EdgeDynamic), never hijack an
+		// unrelated existing EdgeStatic edge.
 		if e, ok := g.edges[EdgeKey{SrcID: srcID, DstID: dstID, Kind: preferredKind}]; ok {
 			return e
 		}
+		return nil
 	}
 	// Look for any existing edge connecting srcID -> dstID with deterministic priority.
 	outKeys := g.out[srcID]
@@ -514,7 +903,11 @@ func (g *Graph) findEdgeForHitLocked(srcID, dstID string, preferredKind EdgeKind
 		return nil
 	}
 	sort.Slice(matching, func(i, j int) bool {
-		return edgeKindPriority(matching[i].Kind) < edgeKindPriority(matching[j].Kind)
+		pi, pj := edgeKindPriority(matching[i].Kind), edgeKindPriority(matching[j].Kind)
+		if pi != pj {
+			return pi < pj
+		}
+		return matching[i].Kind < matching[j].Kind
 	})
 	return g.edges[matching[0]]
 }
@@ -732,14 +1125,28 @@ func (g *Graph) ClusterByPackage(maxNodes int) ClusteredGraph {
 			clusters[pkg] = acc
 		}
 		acc.memberCount++
-		acc.hitCount += n.HitCount
+		acc.hitCount = addHitCount(acc.hitCount, n.HitCount)
 		if n.Lang != "" {
 			acc.langCounts[n.Lang]++
 		}
 	}
 
-	edgeMap := make(map[EdgeKey]*Edge)
+	sortedEdges := make([]*Edge, 0, len(g.edges))
 	for _, e := range g.edges {
+		sortedEdges = append(sortedEdges, e)
+	}
+	sort.Slice(sortedEdges, func(i, j int) bool {
+		if sortedEdges[i].SrcID != sortedEdges[j].SrcID {
+			return sortedEdges[i].SrcID < sortedEdges[j].SrcID
+		}
+		if sortedEdges[i].DstID != sortedEdges[j].DstID {
+			return sortedEdges[i].DstID < sortedEdges[j].DstID
+		}
+		return sortedEdges[i].Kind < sortedEdges[j].Kind
+	})
+
+	edgeMap := make(map[EdgeKey]*Edge)
+	for _, e := range sortedEdges {
 		srcPkg := nodePkg[e.SrcID]
 		dstPkg := nodePkg[e.DstID]
 		if srcPkg == dstPkg {
@@ -769,7 +1176,7 @@ func (g *Graph) ClusterByPackage(maxNodes int) ClusteredGraph {
 			edgeMap[key] = &cp
 			continue
 		}
-		agg.HitCount += e.HitCount
+		agg.HitCount = addHitCount(agg.HitCount, e.HitCount)
 		if e.FirstHitAt != nil {
 			ts := e.FirstHitAt.UTC()
 			if agg.FirstHitAt == nil || ts.Before(*agg.FirstHitAt) {
@@ -972,9 +1379,6 @@ var ErrInvalidHit = errors.New("invalid dynamic hit")
 // IDs are rejected rather than truncated: two different long IDs truncated to
 // the same prefix would silently merge unrelated nodes.
 func NormalizeHit(h DynamicHit) (DynamicHit, error) {
-	if h.SrcID == "" && h.DstID == "" {
-		return h, fmt.Errorf("%w: src_id or dst_id is required", ErrInvalidHit)
-	}
 	for _, id := range []struct{ field, v string }{{"src_id", h.SrcID}, {"dst_id", h.DstID}} {
 		if len(id.v) > MaxHitIDLen {
 			return h, fmt.Errorf("%w: %s is %d bytes, max %d", ErrInvalidHit, id.field, len(id.v), MaxHitIDLen)
@@ -985,6 +1389,9 @@ func NormalizeHit(h DynamicHit) (DynamicHit, error) {
 	}
 	h.SrcID = NormalizeNodeID(h.SrcID)
 	h.DstID = NormalizeNodeID(h.DstID)
+	if h.SrcID == "" && h.DstID == "" {
+		return h, fmt.Errorf("%w: src_id or dst_id is required", ErrInvalidHit)
+	}
 	h.Count = clampHitCount(h.Count)
 	h.Kind = EdgeKind(cleanHitText(string(h.Kind), MaxHitLabelLen))
 	h.SrcName = NormalizeJNIDescriptor(cleanHitText(h.SrcName, MaxHitLabelLen))
@@ -1281,14 +1688,17 @@ func metaStrings(m map[string]any, key string) []string {
 // FeatureFlow is a human-readable "feature slice": an entry -> ... -> sink
 // chain grouped by behavior, e.g. "网络通信链路".
 type FeatureFlow struct {
-	ID          string    `json:"id"`
-	Title       string    `json:"title"`
-	Summary     string    `json:"summary,omitempty"`
-	Category    string    `json:"category,omitempty"`
-	EntryNodeID string    `json:"entry_node_id,omitempty"`
-	SinkNodeIDs []string  `json:"sink_node_ids,omitempty"`
-	NodeIDs     []string  `json:"node_ids,omitempty"`
-	Steps       FlowSteps `json:"steps,omitempty"`
+	ID           string    `json:"id"`
+	Title        string    `json:"title"`
+	Summary      string    `json:"summary,omitempty"`
+	Category     string    `json:"category,omitempty"`
+	EntryNodeID  string    `json:"entry_node_id,omitempty"`
+	SinkNodeIDs  []string  `json:"sink_node_ids,omitempty"`
+	NodeIDs      []string  `json:"node_ids,omitempty"`
+	Steps        FlowSteps `json:"steps,omitempty"`
+	SourceTaskID int64     `json:"source_task_id,omitempty"`
+	TaskIDs      []int64   `json:"task_ids,omitempty"`
+	IntentIDs    []int64   `json:"intent_ids,omitempty"`
 }
 
 // FlowSteps is the ordered, human-readable step list of a FeatureFlow. It
@@ -1606,7 +2016,7 @@ func (g *Graph) scorePathLocked(st pathState) scoredPath {
 	for _, id := range st.nodes {
 		if n := g.nodes[id]; n != nil && n.HitCount > 0 {
 			sp.hitParts++
-			sp.hitTotal += n.HitCount
+			sp.hitTotal = addHitCount(sp.hitTotal, n.HitCount)
 		}
 	}
 	for _, k := range st.edges {
@@ -1614,7 +2024,7 @@ func (g *Graph) scorePathLocked(st pathState) scoredPath {
 		sp.res.Edges = append(sp.res.Edges, cloneEdge(*e))
 		if e.HitCount > 0 {
 			sp.hitParts++
-			sp.hitTotal += e.HitCount
+			sp.hitTotal = addHitCount(sp.hitTotal, e.HitCount)
 		}
 	}
 	return sp
@@ -1822,7 +2232,13 @@ func (g *Graph) Merge(nodes []Node, edges []Edge) (nodesAdded, edgesAdded int) {
 		}
 		for _, id := range []string{e.SrcID, e.DstID} {
 			if _, ok := g.nodes[id]; !ok {
-				g.upsertNodeLocked(Node{ID: id, Name: id})
+				g.upsertNodeLocked(Node{
+					ID:           id,
+					Name:         id,
+					SourceTaskID: e.SourceTaskID,
+					TaskIDs:      cloneInt64Slice(e.TaskIDs),
+					IntentIDs:    cloneInt64Slice(e.IntentIDs),
+				})
 				nodesAdded++
 			}
 		}
@@ -1834,7 +2250,16 @@ func (g *Graph) Merge(nodes []Node, edges []Edge) (nodesAdded, edgesAdded int) {
 	return nodesAdded, edgesAdded
 }
 
+// MergeNode merges incoming node fields, task/intent attribution, hit count,
+// and metadata into existing while preserving non-empty fields, unioning list
+// metadata, protecting human-reviewed symbol names, and clamping HitCount.
+// Exported so PostgreSQL and memory stores share identical merge semantics.
+func MergeNode(existing *Node, in Node) {
+	mergeNodeInto(existing, in)
+}
+
 func mergeNodeInto(existing *Node, in Node) {
+	normalizeNodeFields(&in)
 	if in.Name != "" && (existing.Name == "" || existing.Name == existing.ID) {
 		existing.Name = in.Name
 	}
@@ -1853,24 +2278,46 @@ func mergeNodeInto(existing *Node, in Node) {
 	if in.HitCount > existing.HitCount {
 		existing.HitCount = in.HitCount
 	}
+	if existing.HitCount > MaxHitCount {
+		existing.HitCount = MaxHitCount
+	}
+	if existing.SourceTaskID == 0 && in.SourceTaskID > 0 {
+		existing.SourceTaskID = in.SourceTaskID
+	}
+	existing.TaskIDs = MergeInt64IDs(existing.TaskIDs, in.TaskIDs, existing.SourceTaskID, in.SourceTaskID)
+	existing.IntentIDs = MergeInt64IDs(existing.IntentIDs, in.IntentIDs)
 	if len(in.Meta) == 0 {
 		return
 	}
 	if existing.Meta == nil {
 		existing.Meta = make(map[string]any, len(in.Meta))
 	}
+	existingReviewed := metaBool(existing.Meta, "symbol_reviewed") || metaBool(existing.Meta, "human_reviewed")
+	incomingReviewed := metaBool(in.Meta, "symbol_reviewed") || metaBool(in.Meta, "human_reviewed")
 	for k, v := range in.Meta {
 		if isEmptyMetaValue(v) {
+			continue
+		}
+		// Never downgrade human-reviewed flags or overwrite a human-reviewed
+		// semantic_name with an unreviewed incoming value.
+		if (k == "symbol_reviewed" || k == "human_reviewed") && existingReviewed && !metaBool(in.Meta, k) {
+			continue
+		}
+		if k == "semantic_name" && existingReviewed && !incomingReviewed && metaString(existing.Meta, "semantic_name") != "" {
 			continue
 		}
 		old, has := existing.Meta[k]
 		switch {
 		case !has || isEmptyMetaValue(old):
-			existing.Meta[k] = v
+			existing.Meta[k] = DeepCopyValue(v)
 		case listMergeKeys[k]:
 			existing.Meta[k] = mergeMetaList(old, v)
 		case semanticOverrideKeys[k]:
-			existing.Meta[k] = v
+			existing.Meta[k] = DeepCopyValue(v)
+		case k == "symbol_reviewed" || k == "human_reviewed":
+			if metaBool(in.Meta, k) {
+				existing.Meta[k] = true
+			}
 		}
 	}
 }
@@ -1948,7 +2395,7 @@ func mergeMetaList(oldV, newV any) any {
 			continue
 		}
 		seen[k] = struct{}{}
-		merged = append(merged, v)
+		merged = append(merged, DeepCopyValue(v))
 	}
 	if len(merged) > maxMetaListLen {
 		merged = merged[len(merged)-maxMetaListLen:]
@@ -2143,7 +2590,7 @@ func (g *Graph) ToMarkdownReport(targetLabel string, flows []FeatureFlow, flowID
 			var hits int64
 			var names, ev []string
 			for _, n := range ns {
-				hits += n.HitCount
+				hits = addHitCount(hits, n.HitCount)
 				names = append(names, nodeDisplayName(n))
 				for _, s := range metaStrings(n.Meta, "static_evidence") {
 					if len(ev) < 2 {
@@ -2506,4 +2953,425 @@ func (g *Graph) autoFlowsFromPaths(byID map[string]Node) []FeatureFlow {
 		})
 	}
 	return flows
+}
+
+// ---------------------------------------------------------------------------
+// Task-scoped & protection-category subgraph extraction
+// ---------------------------------------------------------------------------
+
+// SubgraphFilter narrows a target's accumulated call graph to a specific
+// ARTEX task, intent, and/or protection posture categories without mutating g.
+type SubgraphFilter struct {
+	TaskID               int64    `json:"task_id,omitempty"`
+	IntentID             int64    `json:"intent_id,omitempty"`
+	ProtectionCategories []string `json:"protection_categories,omitempty"`
+	IncludeContextHops   int      `json:"include_context_hops,omitempty"`
+}
+
+// SubgraphMeta reports match statistics and legacy attribution state for a
+// FilterSubgraph call.
+type SubgraphMeta struct {
+	TaskID               int64    `json:"task_id,omitempty"`
+	IntentID             int64    `json:"intent_id,omitempty"`
+	ProtectionCategories []string `json:"protection_categories,omitempty"`
+	MatchedNodes         int      `json:"matched_nodes"`
+	MatchedEdges         int      `json:"matched_edges"`
+	TotalTargetNodes     int      `json:"total_target_nodes"`
+	TotalTargetEdges     int      `json:"total_target_edges"`
+	UnattributedLegacy   bool     `json:"unattributed_legacy"`
+}
+
+// FilterSubgraph extracts a task/intent/protection-scoped subgraph from g.
+//
+// When TaskID > 0:
+//   - Core nodes are all nodes with TaskID in TaskIDs (or SourceTaskID == TaskID).
+//   - Core edges are all edges with TaskID in TaskIDs (or SourceTaskID == TaskID);
+//     their endpoints are always pulled in and marked meta["inherited_anchor"]=true
+//     when not themselves attributed to TaskID so no edge ever dangles.
+//   - Unattributed static/shared edges (no task attribution) whose BOTH endpoints
+//     belong to the task's core node set are included, while edges attributed
+//     exclusively to another task are NEVER pulled in.
+//   - If MatchedNodes == 0 and TotalTargetNodes > 0, an empty subgraph is
+//     returned with UnattributedLegacy = true (never silently dumping the whole
+//     target graph).
+func (g *Graph) FilterSubgraph(opts SubgraphFilter) (*Graph, SubgraphMeta) {
+	cats := normalizeFilterCategories(opts.ProtectionCategories)
+	meta := SubgraphMeta{
+		TaskID:               opts.TaskID,
+		IntentID:             opts.IntentID,
+		ProtectionCategories: cats,
+	}
+	if g == nil {
+		return New(""), meta
+	}
+
+	snap := g.Snapshot()
+	meta.TotalTargetNodes = len(snap.Nodes)
+	meta.TotalTargetEdges = len(snap.Edges)
+
+	if opts.TaskID <= 0 && opts.IntentID <= 0 && len(cats) == 0 {
+		out := New(snap.TargetID)
+		out.MergeStatic(snap.Nodes, snap.Edges)
+		meta.MatchedNodes = len(snap.Nodes)
+		meta.MatchedEdges = len(snap.Edges)
+		return out, meta
+	}
+
+	nodeByID := make(map[string]Node, len(snap.Nodes))
+	for _, n := range snap.Nodes {
+		nodeByID[n.ID] = n
+	}
+
+	catSet := make(map[string]bool, len(cats))
+	for _, c := range cats {
+		catSet[c] = true
+	}
+	nodeMatchesProt := func(n Node) bool {
+		if len(catSet) == 0 {
+			return true
+		}
+		for _, c := range ClassifyNodeProtectionCategories(n) {
+			if catSet[c] {
+				return true
+			}
+		}
+		return false
+	}
+
+	edgeAllowedForTask := func(e Edge) bool {
+		if opts.TaskID <= 0 {
+			return true
+		}
+		if edgeMatchesTask(e, opts.TaskID) {
+			return true
+		}
+		// Static/shared edges with no task ownership are allowed; edges owned
+		// exclusively by another task are strictly excluded.
+		return e.SourceTaskID == 0 && len(e.TaskIDs) == 0
+	}
+
+	edgeAllowedForIntent := func(e Edge) bool {
+		if opts.IntentID <= 0 {
+			return true
+		}
+		if edgeMatchesIntent(e, opts.IntentID) {
+			return true
+		}
+		return len(e.IntentIDs) == 0
+	}
+
+	coreNodes := make(map[string]bool)
+	inheritedAnchors := make(map[string]bool)
+	includedEdges := make(map[EdgeKey]Edge)
+
+	// 1. Select core nodes & core edges from TaskID / IntentID / ProtectionCategories.
+	if opts.TaskID > 0 || opts.IntentID > 0 {
+		for _, n := range snap.Nodes {
+			if opts.TaskID > 0 && !nodeMatchesTask(n, opts.TaskID) {
+				continue
+			}
+			if opts.IntentID > 0 && !nodeMatchesIntent(n, opts.IntentID) {
+				continue
+			}
+			if !nodeMatchesProt(n) {
+				continue
+			}
+			coreNodes[n.ID] = true
+		}
+
+		for _, e := range snap.Edges {
+			taskHit := opts.TaskID <= 0 || edgeMatchesTask(e, opts.TaskID)
+			intentHit := opts.IntentID <= 0 || edgeMatchesIntent(e, opts.IntentID)
+			if !taskHit || !intentHit {
+				continue
+			}
+			// If protection categories are also requested, keep attributed edges
+			// that touch at least one matching protection node.
+			if len(catSet) > 0 {
+				src, okS := nodeByID[e.SrcID]
+				dst, okD := nodeByID[e.DstID]
+				if (!okS || !nodeMatchesProt(src)) && (!okD || !nodeMatchesProt(dst)) {
+					continue
+				}
+			}
+			includedEdges[EdgeKey{SrcID: e.SrcID, DstID: e.DstID, Kind: e.Kind}] = e
+			if !coreNodes[e.SrcID] {
+				inheritedAnchors[e.SrcID] = true
+			}
+			if !coreNodes[e.DstID] {
+				inheritedAnchors[e.DstID] = true
+			}
+		}
+
+		// Include static/shared edges whose BOTH endpoints are in the core node set.
+		for _, e := range snap.Edges {
+			key := EdgeKey{SrcID: e.SrcID, DstID: e.DstID, Kind: e.Kind}
+			if _, exists := includedEdges[key]; exists {
+				continue
+			}
+			if !coreNodes[e.SrcID] || !coreNodes[e.DstID] {
+				continue
+			}
+			if !edgeAllowedForTask(e) || !edgeAllowedForIntent(e) {
+				continue
+			}
+			includedEdges[key] = e
+		}
+	} else {
+		// ProtectionCategories-only filter.
+		for _, n := range snap.Nodes {
+			if nodeMatchesProt(n) {
+				coreNodes[n.ID] = true
+			}
+		}
+		for _, e := range snap.Edges {
+			if coreNodes[e.SrcID] && coreNodes[e.DstID] {
+				includedEdges[EdgeKey{SrcID: e.SrcID, DstID: e.DstID, Kind: e.Kind}] = e
+			}
+		}
+	}
+
+	includedNodes := make(map[string]bool, len(coreNodes)+len(inheritedAnchors))
+	for id := range coreNodes {
+		includedNodes[id] = true
+	}
+	for id := range inheritedAnchors {
+		includedNodes[id] = true
+	}
+
+	// 2. Optional k-hop context expansion (never crossing edges exclusive to another task).
+	hops := opts.IncludeContextHops
+	if hops > 3 {
+		hops = 3
+	}
+	if hops > 0 && len(includedNodes) > 0 {
+		outAdj := make(map[string][]Edge)
+		inAdj := make(map[string][]Edge)
+		for _, e := range snap.Edges {
+			if !edgeAllowedForTask(e) || !edgeAllowedForIntent(e) {
+				continue
+			}
+			outAdj[e.SrcID] = append(outAdj[e.SrcID], e)
+			inAdj[e.DstID] = append(inAdj[e.DstID], e)
+		}
+		frontier := make([]string, 0, len(includedNodes))
+		for id := range includedNodes {
+			frontier = append(frontier, id)
+		}
+		sort.Strings(frontier)
+		for step := 0; step < hops && len(frontier) > 0; step++ {
+			var nextFrontier []string
+			seenNext := make(map[string]bool)
+			for _, id := range frontier {
+				for _, e := range outAdj[id] {
+					includedEdges[EdgeKey{SrcID: e.SrcID, DstID: e.DstID, Kind: e.Kind}] = e
+					if !includedNodes[e.DstID] {
+						includedNodes[e.DstID] = true
+						inheritedAnchors[e.DstID] = true
+						if !seenNext[e.DstID] {
+							seenNext[e.DstID] = true
+							nextFrontier = append(nextFrontier, e.DstID)
+						}
+					}
+				}
+				for _, e := range inAdj[id] {
+					includedEdges[EdgeKey{SrcID: e.SrcID, DstID: e.DstID, Kind: e.Kind}] = e
+					if !includedNodes[e.SrcID] {
+						includedNodes[e.SrcID] = true
+						inheritedAnchors[e.SrcID] = true
+						if !seenNext[e.SrcID] {
+							seenNext[e.SrcID] = true
+							nextFrontier = append(nextFrontier, e.SrcID)
+						}
+					}
+				}
+			}
+			sort.Strings(nextFrontier)
+			frontier = nextFrontier
+		}
+	}
+
+	// Legacy empty guard: ONLY flag UnattributedLegacy when a pure task/intent
+	// filter (without protection_category narrowing) matched zero nodes AND the
+	// full target graph actually contains unattributed legacy nodes (so a
+	// category filter returning 0 nodes or a graph whose nodes all belong to
+	// other tasks never falsely sets UnattributedLegacy).
+	if len(includedNodes) == 0 {
+		if (opts.TaskID > 0 || opts.IntentID > 0) && len(cats) == 0 {
+			for _, n := range snap.Nodes {
+				if n.SourceTaskID == 0 && len(n.TaskIDs) == 0 && len(metaInt64Slice(n.Meta, "task_ids")) == 0 {
+					meta.UnattributedLegacy = true
+					break
+				}
+			}
+		}
+		return New(snap.TargetID), meta
+	}
+
+	outNodes := make([]Node, 0, len(includedNodes))
+	nodeIDs := make([]string, 0, len(includedNodes))
+	for id := range includedNodes {
+		nodeIDs = append(nodeIDs, id)
+	}
+	sort.Strings(nodeIDs)
+	for _, id := range nodeIDs {
+		n, ok := nodeByID[id]
+		if !ok {
+			n = Node{ID: id, Name: id}
+		} else {
+			n = cloneNode(n)
+		}
+		if inheritedAnchors[id] && !coreNodes[id] {
+			if n.Meta == nil {
+				n.Meta = make(map[string]any, 1)
+			}
+			n.Meta["inherited_anchor"] = true
+		}
+		outNodes = append(outNodes, n)
+	}
+
+	outEdges := make([]Edge, 0, len(includedEdges))
+	for _, e := range includedEdges {
+		outEdges = append(outEdges, cloneEdge(e))
+	}
+	sort.Slice(outEdges, func(i, j int) bool {
+		if outEdges[i].SrcID != outEdges[j].SrcID {
+			return outEdges[i].SrcID < outEdges[j].SrcID
+		}
+		if outEdges[i].DstID != outEdges[j].DstID {
+			return outEdges[i].DstID < outEdges[j].DstID
+		}
+		return outEdges[i].Kind < outEdges[j].Kind
+	})
+
+	sub := New(snap.TargetID)
+	sub.MergeStatic(outNodes, outEdges)
+	meta.MatchedNodes = sub.NodeCount()
+	meta.MatchedEdges = sub.EdgeCount()
+	return sub, meta
+}
+
+// FilterFlowsForSubgraph filters feature flows to match opts (strictly matching
+// TaskID / IntentID when specified, and intersecting sub when only protection
+// categories are specified).
+func FilterFlowsForSubgraph(flows []FeatureFlow, opts SubgraphFilter, sub *Graph) []FeatureFlow {
+	if len(flows) == 0 {
+		return nil
+	}
+	cats := normalizeFilterCategories(opts.ProtectionCategories)
+	if opts.TaskID <= 0 && opts.IntentID <= 0 && len(cats) == 0 {
+		out := make([]FeatureFlow, len(flows))
+		copy(out, flows)
+		return out
+	}
+
+	var subNodes map[string]bool
+	if sub != nil {
+		ns := sub.Nodes()
+		subNodes = make(map[string]bool, len(ns))
+		for _, n := range ns {
+			subNodes[n.ID] = true
+		}
+	}
+
+	out := make([]FeatureFlow, 0, len(flows))
+	for _, f := range flows {
+		if opts.TaskID > 0 {
+			if f.SourceTaskID != opts.TaskID && !containsInt64(f.TaskIDs, opts.TaskID) {
+				continue
+			}
+		}
+		if opts.IntentID > 0 {
+			if !containsInt64(f.IntentIDs, opts.IntentID) {
+				continue
+			}
+		}
+		if len(cats) > 0 && subNodes != nil {
+			touches := false
+			if f.EntryNodeID != "" && subNodes[NormalizeNodeID(f.EntryNodeID)] {
+				touches = true
+			}
+			for _, id := range f.NodeIDs {
+				if subNodes[NormalizeNodeID(id)] {
+					touches = true
+					break
+				}
+			}
+			if !touches {
+				for _, id := range f.SinkNodeIDs {
+					if subNodes[NormalizeNodeID(id)] {
+						touches = true
+						break
+					}
+				}
+			}
+			if !touches {
+				continue
+			}
+		}
+		out = append(out, f)
+	}
+	return out
+}
+
+func nodeMatchesTask(n Node, taskID int64) bool {
+	if taskID <= 0 {
+		return true
+	}
+	if n.SourceTaskID == taskID || containsInt64(n.TaskIDs, taskID) {
+		return true
+	}
+	return containsInt64(metaInt64Slice(n.Meta, "task_ids"), taskID)
+}
+
+func edgeMatchesTask(e Edge, taskID int64) bool {
+	if taskID <= 0 {
+		return true
+	}
+	if e.SourceTaskID == taskID || containsInt64(e.TaskIDs, taskID) {
+		return true
+	}
+	return containsInt64(metaInt64Slice(e.Meta, "task_ids"), taskID)
+}
+
+func nodeMatchesIntent(n Node, intentID int64) bool {
+	if intentID <= 0 {
+		return true
+	}
+	if containsInt64(n.IntentIDs, intentID) {
+		return true
+	}
+	return containsInt64(metaInt64Slice(n.Meta, "intent_ids"), intentID)
+}
+
+func edgeMatchesIntent(e Edge, intentID int64) bool {
+	if intentID <= 0 {
+		return true
+	}
+	if containsInt64(e.IntentIDs, intentID) {
+		return true
+	}
+	return containsInt64(metaInt64Slice(e.Meta, "intent_ids"), intentID)
+}
+
+func normalizeFilterCategories(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, raw := range in {
+		c := strings.ToLower(strings.TrimSpace(raw))
+		c = strings.ReplaceAll(c, "-", "_")
+		if c == "" || seen[c] {
+			continue
+		}
+		seen[c] = true
+		out = append(out, c)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Strings(out)
+	return out
 }

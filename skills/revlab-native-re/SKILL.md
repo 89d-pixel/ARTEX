@@ -1,7 +1,7 @@
 ---
 name: revlab-native-re
-description: "Deep native binary reverse engineering for ELF (.so), Mach-O (.dylib/iOS/macOS), and Windows PE (.exe/.dll/.sys) using host-native IDA Pro 9.5 (idalib/idat/ida-mcp with built-in goomba), ARM64 Ghidra or Ghidra sidecar, radare2, YARA, and LIEF via revlab-hostd and ghidra. Invoke to resolve JNI_OnLoad and RegisterNatives, decompile core native routines, inspect Obj-C/Swift and PE imports/xrefs, and build static native call graphs."
-mcps: revlab-hostd, ghidra
+description: "Deep native binary reverse engineering for ELF (.so), Mach-O (.dylib/iOS/macOS), and Windows PE (.exe/.dll/.sys) using host-native NeverD CLI, IDA Pro 9.5 (idat/idalib), Ghidra analyzeHeadless (or native ghidra_* sidecar tools), radare2, YARA, and LIEF via revlab-hostd. Invoke to resolve JNI_OnLoad and RegisterNatives, decompile core native routines, inspect Obj-C/Swift and PE imports/xrefs, and build static native call graphs."
+mcps: revlab-hostd
 ---
 
 # revlab-native-re (Native / PE / Mach-O 深度静态逆向)
@@ -16,8 +16,8 @@ mcps: revlab-hostd, ghidra
 
 ## 0. 五层调用图实时回写（必须）
 
-1. 拿到 `target_id` 后先读取 Planner 的骨架；若尚未建图，调 `revlab_callgraph_analyze_static`（`target_id`；无数据库兼容模式可额外 `task_id`）。把本 Skill 的精确模块/偏移分析用于补齐 `bridge`、`native`、`sink`，而不是另建一份孤立结果。
-2. 每确认一个函数业务语义、`RegisterNatives`/FFI 映射、静态调用边或最小可读伪代码，立刻调 `revlab_callgraph_upsert`（`target_id`, `nodes`, `edges`, `flows`；无数据库兼容模式可额外 `task_id`）。禁止等整个 IDA/Ghidra 任务结束才批量补图。
+1. 拿到 `target_id` 后先调 `revlab_callgraph_summary(target_id)` 检查当前五层调用图摘要；仅当图中为空或确实未建图时，才调 `revlab_callgraph_analyze_static`（`target_id`；无数据库兼容模式可额外 `task_id`），避免重复重跑静态骨架。把本 Skill 的精确模块/偏移分析用于补齐 `bridge`、`native`、`sink`，而不是另建一份孤立结果。
+2. 每确认一个函数业务语义、`RegisterNatives`/FFI 映射、静态调用边或最小可读伪代码，立刻调 `revlab_callgraph_upsert`（`target_id`, `nodes`, `edges`, `flows`；无数据库兼容模式可额外 `task_id`）。每还原出二进制协议头、C/C++ 结构体、`JNINativeMethod` 布局或自定义加密帧格式，立刻调用 `revlab_struct_upsert(target_id, ...)` 持久化沉淀。禁止等整个 IDA/Ghidra 任务结束才批量补图。
 3. `nodes` 保留稳定 `id` 和 `module!symbol+offset` 依据，填写中文 `semantic_name`、中文 `summary`、`layer`、`behavior`、`process_zone`、`static_evidence`、`pseudocode`、`trace_samples`。`behavior` 仅用 `memory|process|hook|network|crypto|storage|ipc|device|ui_render|kernel_driver`；没有动态样本时 `trace_samples` 留空，不伪造命中。
 4. `edges` 使用真实 `source`, `target`, `kind`，区分静态调用与 JNI/FFI 桥接；`static_evidence` 指向导出表、xref、反编译片段或注册数组位点。完整功能链路同时写原生 `FeatureFlow` 结构的 `flows`，字段为 `id`, `title`, `summary`, `category`, `entry_node_id`, `sink_node_ids`, `node_ids`, `steps`，`title` 必填。
 5. 对还原出的入口到敏感 API 链路调 `revlab_callgraph_paths`（`target_id`, `from`, `to`, `max_depth`, `limit`）验证连通性；缺边就补证据充分的边并复验，不能凭伪代码猜测宣称路径已验证。
@@ -28,24 +28,25 @@ mcps: revlab-hostd, ghidra
 
 | 工具 | 参数 | 实际用途 |
 | --- | --- | --- |
-| `revlab_static_triage` | `task_id`, `rel_path` | magic、SHA256、大小及可用的 aapt2/otool/UPX 检测 |
-| `revlab_neverd_analyze` | `task_id`, `rel_path`, `command`, 可选 `target`/`query`/`offset`/`size`/`limit` | 本机 NeverD CLI 高速只读原生反汇编/反编译/段表/符号/导入导出/字符串/交叉引用/CFG/熵与加壳扫描（毫秒级冷启动，无需重型数据库） |
-| `revlab_ida_analyze` | `task_id`, `rel_path`, 可选 `script` | 经 `REVLAB_IDA_PATH` 或宿主配置中心配置的 IDA 批处理；`script` 也是任务内相对路径 |
-| `revlab_ghidra_analyze` | `task_id`, `rel_path` | host-native Ghidra headless 只读分析 |
-| `revlab_deobf_run` | `task_id`, `rel_path`, `engine=auto/r2/yara/sandbox_hint` | r2/YARA 分诊与沙箱路由建议 |
+| `revlab_static_triage` | `task_id`, `rel_path` | magic、SHA256、大小及可用的 aapt2/otool/UPX/YARA 检测 |
+| `revlab_neverd_analyze` | `task_id`, `rel_path`, `action`（`info|funcs|disasm|decompile|callgraph|cfg|strings|imports|exports|headers|sections|mobile`）, 可选 `func`/`callees` | 本机 NeverD CLI 高速只读原生反汇编/反编译/段表/函数表/导入导出/字符串/调用图/CFG/移动端拆包（毫秒级冷启动，无需重型数据库） |
+| `revlab_ida_analyze` | `task_id`, `rel_path`, 可选 `script` | 自动发现本机授权 IDA Pro（`tools.json` 覆盖 / `REVLAB_IDA_PATH` / 自动探测）；省略 `script` 时使用内置只读调用图导出脚本 |
+| `revlab_ghidra_analyze` | `task_id`, `rel_path` | host-native Ghidra headless + 内置只读 postScript（导出函数、导入/导出/JNI、字符串与调用边） |
+| `revlab_deobf_run` | `task_id`, `rel_path`, `engine=auto/r2/yara/sandbox_hint` | radare2/YARA 分诊与沙箱路由建议 |
 | `revlab_custom_tool_run` | `tool_id`, `task_id`, `rel_path`, 可选 `extra_args` | 调用操作员在宿主配置中心注册的自定义只读逆向 CLI 工具 |
 
 1. **高速快筛与即时反汇编（首选快路径：本机 `NeverD CLI`）**：
-   - 当 `revlab_host_probe` 显示宿主存在 `neverd` 时，优先用 `revlab_neverd_analyze` 毫秒级完成 `info`、`sections`、`imports`、`exports`、`symbols`、`strings`、`packers`/`entropy` 分诊，以及对重点函数直接执行 `disasm` / `decompile` / `xrefs` / `cfg`（全部结构化 `--json` 输出），无需等待 IDA/Ghidra 建库。
+   - 当 `revlab_host_probe` 显示宿主存在 `neverd` 时，优先用 `revlab_neverd_analyze` 毫秒级完成 `action=info|headers|sections|imports|exports|funcs|strings|callgraph|mobile` 分诊，以及对重点函数传 `action=disasm|decompile|cfg` + `func=<name_or_0xaddr>`（`decompile` 可选 `callees=true`），全部结构化 `--json` 输出，无需等待 IDA/Ghidra 建库。
    - 若遇到复杂重度混淆、大型 C++ 虚表或需要自定义 IDAPython 导出全图，再升级到 IDA Pro 或 Ghidra。
 2. **深度全量反编译：本机 IDA Pro（`revlab-hostd`）**：
-   - 将仓库模板 `revlab/scripts/ida/batch_export_callgraph.py` 同步到任务目录（例如 `work/ida/batch_export_callgraph.py`），再调用 `revlab_ida_analyze`，传 `task_id`、样本 `rel_path` 和 `script="work/ida/batch_export_callgraph.py"`。
-   - 模板实际导出函数、JNI 导出、字符串、静态调用边及 JNI 入口伪代码；不会自动解析 `RegisterNatives` 数组。IDA 9.5 的 goomba 是否生效取决于本机 IDA 配置，不能把它当作独立 MCP 工具。
-   - 未配置 IDA 时返回 `unconfigured`，可在 Web「环境配置中心」填写路径或降级使用 NeverD / Ghidra，不要调用未注册的 `ida-mcp` 工具。
+   - 直接调用 `revlab_ida_analyze(task_id, rel_path)` 即可自动发现本机 IDA Pro 并运行内置只读导出脚本（通过 `REVLAB_IDA_OUT` 导出函数、JNI 导出、字符串、静态调用边与 JNI 伪代码，路径含空格亦安全）；如需自定义脚本，再传任务内相对路径 `script`。
+   - 内置导出不会自动解析 `RegisterNatives` 动态数组。IDA 9.5 的 goomba 是否生效取决于本机 IDA 配置，不能把它当作独立 MCP 工具。
+   - 未探测到 IDA 时返回 `unconfigured`，可在 Web「环境配置中心」填写路径或降级使用 NeverD / Ghidra，不要调用未注册的 `ida-mcp` 工具。
 3. **次选：host-native Ghidra 或 Ghidra Sidecar (`ghidra_*`)**：
    - hostd 使用 `revlab_ghidra_analyze`；Sidecar 遵循 `skills/ghidra` 生命周期（`ghidra_status` → `ghidra_analyze` → `ghidra_job` 轮询 → 定向 `ghidra_decompile`）。
-4. **符号复用与研究笔记沉淀（ARTEX 原生工具）**：
+4. **符号、结构体复用与研究笔记沉淀（ARTEX 原生工具）**：
    - 深度分析前先调 `revlab_symbols_query(target_id)` 读取人工已复核或历史继承的中文符号映射，避免重复命名或覆盖人工审查结果。
+   - 还原出的二进制协议头、C 结构体、TLV/帧格式和密钥结构调用 `revlab_struct_upsert(target_id, ...)` 持久化。
    - 每确认一个关键结论、反编译证据、待办或矛盾点，除回写调用图外，调用 `revlab_research_append(target_id, ...)` 沉淀到项目研究线中，便于 Web 工作台和综合报告直接追溯。
 5. **轻量补充扫描与自定义工具**：
    - 按需使用 `revlab_static_triage`、`revlab_deobf_run(engine="r2")` 或操作员通过 `revlab_custom_tool_run` 扩展的只读 CLI 工具。沙箱路由建议中的工具属于 `revlab-static`，其参数是 `path`，不能套成 hostd 的 `task_id`/`rel_path`。

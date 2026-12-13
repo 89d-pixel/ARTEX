@@ -8,7 +8,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { locale, t } from "@/i18n";
+import { t } from "@/i18n";
 
 import { searchTargetWorkbench } from "./api";
 import type { RevlabSearchResult } from "./types";
@@ -17,41 +17,47 @@ export interface GlobalSearchDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   targetId: string;
+  businessProjectId?: string;
   onJumpResult: (res: RevlabSearchResult) => void;
 }
 
 function searchKindLabel(kind: string): string {
-  const isZh = locale === "zh-CN";
   switch (kind) {
     case "node":
-      return isZh ? "节点" : "Node";
+      return t("Node");
     case "symbol":
-      return isZh ? "符号" : "Symbol";
+      return t("Symbol");
     case "struct":
-      return isZh ? "结构体" : "Struct";
+      return t("Struct");
     case "struct_field":
-      return isZh ? "结构字段" : "Struct Field";
+      return t("Struct Field");
     case "research_line":
-      return isZh ? "研究线" : "Research Line";
+      return t("Research Line");
     case "research_entry":
-      return isZh ? "研究记录" : "Research Entry";
+      return t("Research Entry");
     case "evidence":
-      return isZh ? "时间线/证据" : "Timeline / Evidence";
+      return t("Timeline / Evidence");
     default:
       return kind;
   }
 }
 
-export function GlobalSearchDialog({ open, onOpenChange, targetId, onJumpResult }: GlobalSearchDialogProps) {
+export function GlobalSearchDialog({
+  open,
+  onOpenChange,
+  targetId,
+  businessProjectId,
+  onJumpResult,
+}: GlobalSearchDialogProps) {
   const [query, setQuery] = React.useState("");
   const [scope, setScope] = React.useState("all");
   const [status, setStatus] = React.useState<"idle" | "loading" | "ready" | "error">("idle");
   const [errorMsg, setErrorMsg] = React.useState<string | null>(null);
   const [results, setResults] = React.useState<RevlabSearchResult[]>([]);
+  const [partialErrors, setPartialErrors] = React.useState<Record<string, string> | null>(null);
   const [retrySeq, setRetrySeq] = React.useState(0);
 
   const reqSeqRef = React.useRef(0);
-  const isZh = locale === "zh-CN";
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: retrySeq is an explicit retry trigger.
   React.useEffect(() => {
@@ -61,26 +67,33 @@ export function GlobalSearchDialog({ open, onOpenChange, targetId, onJumpResult 
       setStatus("idle");
       setErrorMsg(null);
       setResults([]);
+      setPartialErrors(null);
       return;
     }
     const seq = ++reqSeqRef.current;
     const ac = new AbortController();
     setStatus("loading");
     setErrorMsg(null);
+    setPartialErrors(null);
     const timer = window.setTimeout(async () => {
       try {
-        const res = await searchTargetWorkbench(targetId, trimmed, scope, ac.signal);
+        const res = await searchTargetWorkbench(targetId, trimmed, scope, ac.signal, businessProjectId);
         if (seq === reqSeqRef.current && !ac.signal.aborted) {
           setResults(res.results ?? []);
+          const pe =
+            res.partial_errors && typeof res.partial_errors === "object" && Object.keys(res.partial_errors).length > 0
+              ? res.partial_errors
+              : null;
+          setPartialErrors(pe);
           setStatus("ready");
           setErrorMsg(null);
         }
       } catch (e) {
         if (seq === reqSeqRef.current && !ac.signal.aborted) {
           setResults([]);
+          setPartialErrors(null);
           setStatus("error");
-          const fallback = isZh ? "搜索请求失败" : "Search request failed";
-          setErrorMsg(e instanceof Error ? e.message : fallback);
+          setErrorMsg(e instanceof Error ? e.message : t("Search request failed"));
         }
       }
     }, 180);
@@ -88,7 +101,7 @@ export function GlobalSearchDialog({ open, onOpenChange, targetId, onJumpResult 
       window.clearTimeout(timer);
       ac.abort();
     };
-  }, [open, query, scope, targetId, retrySeq, isZh]);
+  }, [open, query, scope, targetId, businessProjectId, retrySeq]);
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -113,7 +126,7 @@ export function GlobalSearchDialog({ open, onOpenChange, targetId, onJumpResult 
           <select
             value={scope}
             onChange={(e) => setScope(e.target.value)}
-            aria-label={isZh ? "搜索范围" : "Search scope"}
+            aria-label={t("Search scope")}
             className="h-9 rounded-md border border-input bg-background px-2 text-xs"
           >
             <option value="all">{t("All")}</option>
@@ -128,9 +141,7 @@ export function GlobalSearchDialog({ open, onOpenChange, targetId, onJumpResult 
         <div className="max-h-80 space-y-1.5 overflow-auto">
           {status === "idle" && (
             <div className="py-6 text-center text-xs text-muted-foreground">
-              {isZh
-                ? "输入关键词检索节点、符号、结构体字段、研究记录或时间线证据。"
-                : "Enter a keyword to search nodes, symbols, struct fields, research entries, or timeline evidence."}
+              {t("Enter a keyword to search nodes, symbols, struct fields, research entries, or timeline evidence.")}
             </div>
           )}
           {status === "loading" && (
@@ -143,7 +154,7 @@ export function GlobalSearchDialog({ open, onOpenChange, targetId, onJumpResult 
             <div className="flex flex-col items-center justify-center gap-2 rounded-md border border-destructive/30 bg-destructive/5 px-3 py-5 text-center text-xs">
               <div className="flex items-center gap-1.5 font-medium text-destructive">
                 <AlertTriangleIcon className="size-3.5 shrink-0" />
-                <span>{isZh ? "搜索失败" : "Search failed"}</span>
+                <span>{t("Search failed")}</span>
               </div>
               {errorMsg && <div className="max-w-md break-words text-[11px] text-muted-foreground">{errorMsg}</div>}
               <Button
@@ -156,6 +167,25 @@ export function GlobalSearchDialog({ open, onOpenChange, targetId, onJumpResult 
                 <RefreshCwIcon className="size-3" />
                 {t("Retry")}
               </Button>
+            </div>
+          )}
+          {status === "ready" && partialErrors && (
+            <div
+              role="status"
+              data-testid="search-partial-errors"
+              className="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-800 dark:text-amber-300"
+            >
+              <AlertTriangleIcon className="mt-0.5 size-3.5 shrink-0" />
+              <div className="min-w-0 flex-1 space-y-0.5">
+                <div className="font-medium">
+                  {t("Some search domains failed; showing results from available domains only")}
+                </div>
+                <div className="break-words text-[10.5px] opacity-90">
+                  {Object.entries(partialErrors)
+                    .map(([k, v]) => `${searchKindLabel(k)}: ${v}`)
+                    .join(" · ")}
+                </div>
+              </div>
             </div>
           )}
           {status === "ready" && results.length === 0 && (

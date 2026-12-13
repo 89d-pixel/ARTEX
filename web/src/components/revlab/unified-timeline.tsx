@@ -40,12 +40,21 @@ import {
 } from "./timeline-utils";
 import type {
   RevlabCapabilitiesResponse,
+  RevlabCapabilityRow,
   RevlabPlaybook,
   RevlabTarget,
   RevlabTargetPolicy,
   RevlabTimelineEvent,
   RevlabTopicLens,
 } from "./types";
+
+type CapabilityRowView = RevlabCapabilityRow & {
+  arches?: string[];
+  tool?: string;
+  host_id?: string;
+};
+
+type TimelineLoadPhase = "idle" | "loading" | "loaded" | "error";
 
 export { mergeTimelineEvent };
 
@@ -137,6 +146,8 @@ function capabilityNameLabel(cap: string): string {
       return t("Frida attach");
     case "frida_spawn":
       return t("Frida spawn");
+    case "unicorn_emulation":
+      return t("Unicorn emulation");
     default:
       return cap;
   }
@@ -281,11 +292,13 @@ export function UnifiedTimelinePanel({
   refreshVersion = 0,
 }: UnifiedTimelinePanelProps) {
   const [events, setEvents] = React.useState<RevlabTimelineEvent[]>([]);
+  const [pinnedHistoricalEvent, setPinnedHistoricalEvent] = React.useState<RevlabTimelineEvent | null>(null);
   const [selectedSeq, setSelectedSeq] = React.useState<number | null>(null);
   const [highlightedSeq, setHighlightedSeq] = React.useState<number | null>(null);
   const [sseConnected, setSseConnected] = React.useState(false);
   const [sseError, setSseError] = React.useState<string | null>(null);
-  const [loadingInitial, setLoadingInitial] = React.useState(false);
+  const [loadPhase, setLoadPhase] = React.useState<TimelineLoadPhase>("idle");
+  const loadingInitial = loadPhase === "loading";
   const [initialLoadError, setInitialLoadError] = React.useState<string | null>(null);
   const [kindFilter, setKindFilter] = React.useState("all");
   const [auxTab, setAuxTab] = React.useState<"playbooks" | "policy">("playbooks");
@@ -301,6 +314,12 @@ export function UnifiedTimelinePanel({
   const mountedRef = React.useRef(true);
   const activeTargetIdRef = React.useRef(target.id);
   activeTargetIdRef.current = target.id;
+  const eventsRef = React.useRef(events);
+  eventsRef.current = events;
+  const kindFilterRef = React.useRef(kindFilter);
+  kindFilterRef.current = kindFilter;
+  const focusSeqRequestRef = React.useRef(focusSeqRequest);
+  focusSeqRequestRef.current = focusSeqRequest;
   const prevTargetIdRef = React.useRef<string>("");
   const lastConfirmedSeqRef = React.useRef<number>(0);
   const backfillChainRef = React.useRef<Promise<void>>(Promise.resolve());
@@ -309,6 +328,7 @@ export function UnifiedTimelinePanel({
   const retrySchedulerRef = React.useRef<BackfillRetryScheduler | null>(null);
   const listContainerRef = React.useRef<HTMLDivElement>(null);
   const handledFocusRequestSeqRef = React.useRef<number>(0);
+  const inFlightHistoricalFocusSeqRef = React.useRef<number>(0);
   const highlightTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
 
   React.useEffect(() => {
@@ -346,13 +366,15 @@ export function UnifiedTimelinePanel({
     pendingRecoveryTargetSeqRef.current = 0;
     pendingEventsRef.current.clear();
     backfillChainRef.current = Promise.resolve();
+    inFlightHistoricalFocusSeqRef.current = 0;
     setSseConnected(false);
     setSseError(null);
-    setLoadingInitial(true);
+    setLoadPhase("loading");
 
     if (isTargetSwitch) {
       lastConfirmedSeqRef.current = 0;
       setEvents([]);
+      setPinnedHistoricalEvent(null);
       setSelectedSeq(null);
       setHighlightedSeq(null);
       setInitialLoadError(null);
@@ -558,7 +580,6 @@ export function UnifiedTimelinePanel({
       ]);
 
       if (isStale()) return;
-      setLoadingInitial(false);
 
       if (tlRes.status === "fulfilled") {
         const tl = tlRes.value;
@@ -568,12 +589,18 @@ export function UnifiedTimelinePanel({
 
         setInitialLoadError(null);
         setEvents(mergedInitial);
+        const hasPendingFocus = Boolean(
+          focusSeqRequestRef.current && focusSeqRequestRef.current.requestSeq !== handledFocusRequestSeqRef.current,
+        );
         setSelectedSeq((prev) => {
+          if (hasPendingFocus) return prev;
           if (prev !== null && mergedInitial.some((ev) => ev.seq === prev)) return prev;
           return mergedInitial.length > 0 ? mergedInitial[mergedInitial.length - 1].seq : null;
         });
+        setLoadPhase("loaded");
       } else {
         setInitialLoadError(errMsg(tlRes.reason, t("Failed to load timeline events")));
+        setLoadPhase("error");
       }
 
       if (!compact) {
@@ -618,24 +645,79 @@ export function UnifiedTimelinePanel({
     [events, kindFilter],
   );
 
-  // P0-06: Handle cross-panel focusSeqRequest
+  // P0-06, P1-03, P1-04 & P1-2: Handle cross-panel focusSeqRequest only after loadPhase === "loaded",
+  // and attempt a targeted historical fetch (from_seq) decoupled from live SSE events updates.
   React.useEffect(() => {
     if (!focusSeqRequest || focusSeqRequest.requestSeq === handledFocusRequestSeqRef.current) return;
-    const targetEv = events.find((e) => e.seq === focusSeqRequest.seq);
-    if (!targetEv && loadingInitial) return;
+    if (loadPhase !== "loaded") return;
 
-    handledFocusRequestSeqRef.current = focusSeqRequest.requestSeq;
-    if (targetEv && kindFilter !== "all" && targetEv.kind !== kindFilter) {
-      setKindFilter("all");
+    const applyFocus = (ev: RevlabTimelineEvent, keepPinned: boolean) => {
+      handledFocusRequestSeqRef.current = focusSeqRequest.requestSeq;
+      if (kindFilterRef.current !== "all" && ev.kind !== kindFilterRef.current) {
+        setKindFilter("all");
+      }
+      setPinnedHistoricalEvent(keepPinned ? ev : null);
+      setSelectedSeq(ev.seq);
+      setHighlightedSeq(ev.seq);
+      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = setTimeout(() => {
+        setHighlightedSeq(null);
+      }, 3000);
+      scrollSeqIntoView(ev.seq);
+    };
+
+    const targetEv = eventsRef.current.find((e) => e.seq === focusSeqRequest.seq);
+    if (targetEv) {
+      applyFocus(targetEv, false);
+      return;
     }
-    setSelectedSeq(focusSeqRequest.seq);
-    setHighlightedSeq(focusSeqRequest.seq);
-    if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
-    highlightTimerRef.current = setTimeout(() => {
-      setHighlightedSeq(null);
-    }, 3000);
-    scrollSeqIntoView(focusSeqRequest.seq);
-  }, [focusSeqRequest, events, kindFilter, loadingInitial, scrollSeqIntoView]);
+
+    if (inFlightHistoricalFocusSeqRef.current === focusSeqRequest.requestSeq) return;
+    inFlightHistoricalFocusSeqRef.current = focusSeqRequest.requestSeq;
+    const reqTargetId = target.id;
+    const reqSeq = focusSeqRequest.seq;
+    const reqId = focusSeqRequest.requestSeq;
+    const ac = new AbortController();
+
+    void (async () => {
+      try {
+        const res = await getTargetTimeline(reqTargetId, {
+          from_seq: Math.max(1, reqSeq - 25),
+          limit: 60,
+          signal: ac.signal,
+        });
+        if (ac.signal.aborted || !mountedRef.current || activeTargetIdRef.current !== reqTargetId) return;
+        const fetched = res.events ?? [];
+        const found = fetched.find((e) => e.seq === reqSeq);
+        if (found) {
+          setEvents((prev) => mergeTimelineBatch(prev, fetched, MAX_TIMELINE_WINDOW));
+          applyFocus(found, true);
+        } else {
+          handledFocusRequestSeqRef.current = reqId;
+          toast.warning(
+            t("Timeline event #{seq} was not found or is outside the retained history", { seq: reqSeq }),
+          );
+        }
+      } catch {
+        if (ac.signal.aborted || !mountedRef.current || activeTargetIdRef.current !== reqTargetId) return;
+        handledFocusRequestSeqRef.current = reqId;
+        toast.warning(
+          t("Timeline event #{seq} was not found or is outside the retained history", { seq: reqSeq }),
+        );
+      } finally {
+        if (inFlightHistoricalFocusSeqRef.current === reqId) {
+          inFlightHistoricalFocusSeqRef.current = 0;
+        }
+      }
+    })();
+
+    return () => {
+      ac.abort();
+      if (inFlightHistoricalFocusSeqRef.current === reqId) {
+        inFlightHistoricalFocusSeqRef.current = 0;
+      }
+    };
+  }, [focusSeqRequest, loadPhase, target.id, scrollSeqIntoView]);
 
   const windowSelection = React.useMemo(
     () => resolveSelectedTimelineEvent(events, selectedSeq),
@@ -646,11 +728,17 @@ export function UnifiedTimelinePanel({
     [filtered, selectedSeq],
   );
 
-  const selectedEvent = filteredSelection.event;
+  const isPinnedHistoricalActive = Boolean(
+    pinnedHistoricalEvent &&
+      selectedSeq === pinnedHistoricalEvent.seq &&
+      !filteredSelection.event,
+  );
+  const selectedEvent = filteredSelection.event ?? (isPinnedHistoricalActive ? pinnedHistoricalEvent : null);
   const activeIdx = filteredSelection.index;
 
   const selectEvent = React.useCallback(
     (ev: RevlabTimelineEvent, opts?: { scroll?: boolean }) => {
+      setPinnedHistoricalEvent(null);
       setSelectedSeq(ev.seq);
       if (opts?.scroll) {
         scrollSeqIntoView(ev.seq);
@@ -792,7 +880,10 @@ export function UnifiedTimelinePanel({
         {filtered.length > 0 && (
           <div className="flex min-w-0 items-center gap-2">
             <span className="shrink-0 font-mono text-[10px] text-muted-foreground tabular-nums">
-              #{selectedEvent?.seq ?? selectedSeq ?? 0} ({activeIdx >= 0 ? activeIdx + 1 : 0}/{filtered.length})
+              #{selectedEvent?.seq ?? selectedSeq ?? 0}{" "}
+              {isPinnedHistoricalActive
+                ? `(${t("Historical")})`
+                : `(${activeIdx >= 0 ? activeIdx + 1 : 0}/${filtered.length})`}
             </span>
             <input
               type="range"
@@ -814,6 +905,14 @@ export function UnifiedTimelinePanel({
                 <Badge variant="outline" className="shrink-0 font-mono text-[10px]">
                   #{selectedEvent.seq}
                 </Badge>
+                {isPinnedHistoricalActive && (
+                  <Badge
+                    variant="outline"
+                    className="shrink-0 border-amber-500/40 bg-amber-500/10 text-[10px] text-amber-700 dark:text-amber-300"
+                  >
+                    {t("Historical")}
+                  </Badge>
+                )}
                 <Badge variant="secondary" className="shrink-0 text-[10px]">
                   {timelineKindLabel(selectedEvent.kind)}
                 </Badge>
@@ -1081,32 +1180,57 @@ export function UnifiedTimelinePanel({
                     <tr>
                       <th className="px-2 py-1.5">{t("Platform")}</th>
                       <th className="px-2 py-1.5">{t("Format")}</th>
+                      <th className="px-2 py-1.5">{t("Arch")}</th>
                       <th className="px-2 py-1.5">{t("Capability")}</th>
+                      <th className="px-2 py-1.5">{t("Available tools")}</th>
                       <th className="px-2 py-1.5">{t("Status")}</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-border/50">
-                    {(caps?.matrix ?? []).map((row, idx) => (
-                      <tr key={idx}>
-                        <td className="px-2 py-1 font-medium">{row.platform}</td>
-                        <td className="px-2 py-1 font-mono">{row.format}</td>
-                        <td className="px-2 py-1">{capabilityNameLabel(row.capability)}</td>
-                        <td className="px-2 py-1">
-                          <Badge
-                            variant={
-                              row.status === "verified" || row.status === "available"
-                                ? "secondary"
-                                : row.status === "preview_only"
-                                  ? "outline"
-                                  : "destructive"
-                            }
-                            className="text-[10px]"
-                          >
-                            {capabilityStatusLabel(row.status)}
-                          </Badge>
-                        </td>
-                      </tr>
-                    ))}
+                    {(() => {
+                      const seenKeys = new Map<string, number>();
+                      return ((caps?.matrix ?? []) as CapabilityRowView[]).map((row) => {
+                        const archText = (row.arches && row.arches.length > 0 ? row.arches.join("/") : row.arch) || "—";
+                        const toolsText =
+                          row.tool?.trim() || (row.tools && row.tools.length > 0 ? row.tools.join(", ") : "—");
+                        const missingTools = row.missing_tools ?? [];
+                        const missingTitle =
+                          missingTools.length > 0
+                            ? t("Missing tools: {tools}", { tools: missingTools.join(", ") })
+                            : row.notes || undefined;
+                        const hostScope = row.host_id || (row.host_ids ?? []).join(",");
+                        const baseKey = `${row.platform}|${row.format}|${archText}|${row.capability}|${toolsText}|${row.status}|${hostScope}`;
+                        const dupIdx = seenKeys.get(baseKey) ?? 0;
+                        seenKeys.set(baseKey, dupIdx + 1);
+                        const rowKey = dupIdx === 0 ? baseKey : `${baseKey}#${dupIdx}`;
+                        return (
+                          <tr key={rowKey} title={missingTitle}>
+                            <td className="px-2 py-1 font-medium">{row.platform}</td>
+                            <td className="px-2 py-1 font-mono">{row.format}</td>
+                            <td className="px-2 py-1 font-mono text-muted-foreground">{archText}</td>
+                            <td className="px-2 py-1">{capabilityNameLabel(row.capability)}</td>
+                            <td className="px-2 py-1 font-mono text-muted-foreground" title={missingTitle}>
+                              {toolsText}
+                            </td>
+                            <td className="px-2 py-1">
+                              <Badge
+                                variant={
+                                  row.status === "verified" || row.status === "available"
+                                    ? "secondary"
+                                    : row.status === "preview_only"
+                                      ? "outline"
+                                      : "destructive"
+                                }
+                                className="text-[10px]"
+                                title={missingTitle}
+                              >
+                                {capabilityStatusLabel(row.status)}
+                              </Badge>
+                            </td>
+                          </tr>
+                        );
+                      });
+                    })()}
                   </tbody>
                 </table>
               </div>

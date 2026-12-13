@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io/fs"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -147,6 +149,13 @@ func (t *ToolSet) ghidraAnalyze() actool.CoreTool {
 				root = tc.WorkingDir
 			}
 			f, err := openScanOutputInBase(t.workBase, root, a.Path)
+			if err != nil && errors.Is(err, fs.ErrNotExist) {
+				if taskRoot := ghidraTaskRootFallback(ctx, t.workBase, root, a.Path); taskRoot != "" {
+					if f2, err2 := openScanOutputInBase(t.workBase, taskRoot, a.Path); err2 == nil {
+						f, err = f2, nil
+					}
+				}
+			}
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
@@ -159,6 +168,49 @@ func (t *ToolSet) ghidraAnalyze() actool.CoreTool {
 			}
 			return actool.Text(clipToolJSON(res)), nil
 		})
+}
+
+// ghidraTaskRootFallback resolves the enclosing task root directory strictly
+// within workBase when a worker intent runs under <workBase>/tasks/<id>/<subDir>
+// and references a task-root relative artifact (e.g. "samples/libsign.so").
+func ghidraTaskRootFallback(ctx context.Context, workBase, workingDir, relPath string) string {
+	cleanRel := filepath.Clean(strings.TrimSpace(relPath))
+	if cleanRel == "" || cleanRel == "." || filepath.IsAbs(relPath) || !filepath.IsLocal(cleanRel) {
+		return ""
+	}
+	if strings.TrimSpace(workingDir) == "" {
+		return ""
+	}
+	absWork, err := filepath.Abs(workingDir)
+	if err != nil {
+		return ""
+	}
+	if info, ok := SandboxRunInfoFromContext(ctx); ok && strings.TrimSpace(info.TaskDir) != "" {
+		if absTask, err := filepath.Abs(info.TaskDir); err == nil && absTask != absWork {
+			if rel, err := filepath.Rel(absTask, absWork); err == nil && rel != "." && filepath.IsLocal(rel) {
+				return absTask
+			}
+		}
+	}
+	if strings.TrimSpace(workBase) == "" {
+		return ""
+	}
+	absBase, err := filepath.Abs(workBase)
+	if err != nil {
+		return ""
+	}
+	relFromBase, err := filepath.Rel(absBase, absWork)
+	if err != nil || !filepath.IsLocal(relFromBase) {
+		return ""
+	}
+	parts := strings.Split(relFromBase, string(filepath.Separator))
+	if len(parts) >= 3 && parts[0] == "tasks" && parts[1] != "" && parts[1] != "." && parts[1] != ".." {
+		candidate := filepath.Join(absBase, parts[0], parts[1])
+		if candidate != absWork {
+			return candidate
+		}
+	}
+	return ""
 }
 
 // baseName keeps the uploaded file name while refusing to send a whole path.

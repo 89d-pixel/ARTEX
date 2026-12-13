@@ -252,6 +252,7 @@ const QUICKSTART_OS: Array<{ id: QuickStartOS; label: string }> = [
 ];
 
 export const TOKEN_PLACEHOLDER = "<ARTEX access token>";
+export const REGISTER_TOKEN_PLACEHOLDER = "<ARTEX session/API token>";
 
 // The origin never changes while the page is open, so there is nothing to subscribe to.
 function subscribeNoop() {
@@ -279,11 +280,10 @@ export function isLoopbackOrigin(origin: string): boolean {
   }
 }
 
-// hostd has no separate "advertised endpoint" flag: it reports http://<-listen value>
-// in its heartbeat and ARTEX dials exactly that. So -listen must be an address the
-// ARTEX server can reach. 0.0.0.0 is rejected by the server's SSRF policy, and
-// 127.0.0.1 only works when ARTEX runs natively (not in Docker) on the same machine.
-// The commands therefore bind to this machine's primary LAN IP, detected inline.
+// hostd accepts --endpoint to decouple the listen address from the advertised URL.
+// When ARTEX runs in Docker on the same machine, binding 0.0.0.0:9100 and advertising
+// --endpoint http://host.docker.internal:9100 works out of the box; for a remote LAN
+// ARTEX server, swap --endpoint to http://<LAN-IP>:9100.
 const LAN_IP_DETECT: Record<QuickStartOS, string> = {
   darwin: 'HOSTD_IP="$(ipconfig getifaddr en0 || ipconfig getifaddr en1)"',
   linux: "HOSTD_IP=\"$(hostname -I | awk '{print $1}')\"",
@@ -304,13 +304,14 @@ export function buildHostdCommands(os: QuickStartOS, origin: string): { build: s
         "#   or: scripts/build-revlab-desktop.sh --win",
       ].join("\n"),
       run: [
-        "# Same secret as ARTEX_REVLAB_HOSTD_TOKEN on the server (an ARTEX access token).",
+        "# 1. Shared bearer secret matching ARTEX_REVLAB_HOSTD_TOKEN on the server.",
         `$env:REVLAB_HOSTD_TOKEN = '${TOKEN_PLACEHOLDER}'`,
+        "# 2. ARTEX session/API token authenticating heartbeats to /api/revlab/hosts/heartbeat.",
+        `$env:REVLAB_REGISTER_TOKEN = '${REGISTER_TOKEN_PLACEHOLDER}'`,
         LAN_IP_DETECT.windows,
-        "# ARTEX dials this address; check it is reachable from the ARTEX server.",
-        'echo "hostd will listen on $($HostdIP):9100"',
         ".\\revlab-hostd.exe -probe-only   # self-check: lists detected tools & devices",
-        '.\\revlab-hostd.exe -listen "$($HostdIP):9100" -host-name $env:COMPUTERNAME `',
+        "# Same-machine Docker ARTEX: advertise http://host.docker.internal:9100 (for remote LAN server, use http://$($HostdIP):9100).",
+        '.\\revlab-hostd.exe -listen "0.0.0.0:9100" --endpoint "http://host.docker.internal:9100" -host-name $env:COMPUTERNAME `',
         `  -register-url "${heartbeat}"`,
       ].join("\n"),
     };
@@ -323,13 +324,14 @@ export function buildHostdCommands(os: QuickStartOS, origin: string): { build: s
       ...(os === "darwin" ? ["# or the desktop sidecar: scripts/build-revlab-desktop.sh --mac"] : []),
     ].join("\n"),
     run: [
-      "# Same secret as ARTEX_REVLAB_HOSTD_TOKEN on the server (an ARTEX access token).",
+      "# 1. Shared bearer secret matching ARTEX_REVLAB_HOSTD_TOKEN on the server.",
       `export REVLAB_HOSTD_TOKEN='${TOKEN_PLACEHOLDER}'`,
+      "# 2. ARTEX session/API token authenticating heartbeats to /api/revlab/hosts/heartbeat.",
+      `export REVLAB_REGISTER_TOKEN='${REGISTER_TOKEN_PLACEHOLDER}'`,
       LAN_IP_DETECT[os],
-      "# ARTEX dials this address; check it is reachable from the ARTEX server.",
-      'echo "hostd will listen on $HOSTD_IP:9100"',
       "./revlab-hostd -probe-only   # self-check: lists detected tools & devices",
-      `./revlab-hostd -listen "$HOSTD_IP:9100" -host-name ${hostName} \\`,
+      "# Same-machine Docker ARTEX: advertise http://host.docker.internal:9100 (for remote LAN server, use http://$HOSTD_IP:9100).",
+      `./revlab-hostd -listen "0.0.0.0:9100" --endpoint "http://host.docker.internal:9100" -host-name ${hostName} \\`,
       `  -register-url "${heartbeat}"`,
     ].join("\n"),
   };
@@ -341,7 +343,7 @@ export function buildHostdCommands(os: QuickStartOS, origin: string): { build: s
 export const SERVER_ENV_SNIPPET = [
   "# ARTEX server: export in the shell that runs compose (or put KEY=value lines in .env):",
   `export ARTEX_REVLAB_HOSTD_TOKEN='${TOKEN_PLACEHOLDER}'   # same value as REVLAB_HOSTD_TOKEN on the host`,
-  "export ARTEX_REVLAB_HOST_ALLOWLIST='192.168.0.0/16'   # your hostd LAN: IPs or CIDRs, e.g. 10.0.0.0/8",
+  "export ARTEX_REVLAB_HOST_ALLOWLIST='host.docker.internal,192.168.0.0/16'   # Docker host + your hostd LAN CIDRs",
   "export ARTEX_MCP_ALLOW_LOCAL=1   # Remote HTTP MCP may reach LAN / loopback hostd (compose default)",
   "docker compose -f docker-compose.yml -f docker-compose.revlab.yml up -d",
 ].join("\n");
@@ -456,8 +458,12 @@ export function HostdQuickStart({
           <ul className="text-muted-foreground list-disc space-y-0.5 pl-4 text-[11.5px]">
             <li>
               {t(
-                "Replace {token} with one ARTEX access token and use it on both sides: hostd sends it with heartbeats, and ARTEX sends it back on every hostd call.",
-                { token: TOKEN_PLACEHOLDER },
+                "Set REVLAB_HOSTD_TOKEN (matching ARTEX_REVLAB_HOSTD_TOKEN on the server) and REVLAB_REGISTER_TOKEN (your ARTEX session/API token for heartbeat registration).",
+              )}
+            </li>
+            <li>
+              {t(
+                "Use --endpoint http://host.docker.internal:9100 when ARTEX runs in Docker on the same machine, or http://<host-lan-ip>:9100 for a remote ARTEX server.",
               )}
             </li>
             {loopback && (

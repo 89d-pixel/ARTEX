@@ -17,7 +17,7 @@ mcps: revlab-static, revlab-hostd
 
 ## 0. 还原产物、流量与五层调用图实时回写（必须）
 
-1. 以 `target_id` 和静态骨架为输入；若尚未建图，先调 `revlab_callgraph_analyze_static`（`target_id`；无数据库兼容模式可额外 `task_id`）。脱壳/框架符号产物必须回流静态分析，再补原骨架缺失节点，不能把产物路径当作闭环终点。
+1. 以 `target_id` 和静态骨架为输入；先调 `revlab_callgraph_summary(target_id)` 检查已有图，仅当尚未建图时才调 `revlab_callgraph_analyze_static`（`target_id`；无数据库兼容模式可额外 `task_id`）。脱壳/框架符号产物必须回流静态分析，再补原骨架缺失节点，不能把产物路径当作闭环终点；还原出的通信协议/Protobuf 结构通过 `revlab_struct_upsert(target_id, ...)` 沉淀。
 2. 每确认一个还原函数、跨层映射、业务端点、明文协议字段或完整功能链路，立即调 `revlab_callgraph_upsert`（`target_id`, `nodes`, `edges`, `flows`；无数据库兼容模式可额外 `task_id`）。重点补齐 `entry → app → bridge → native → network/storage sink` 的真实证据。
 3. `nodes` 保留稳定 `id`，写中文 `semantic_name`、中文 `summary`、`layer`、`behavior`、`process_zone`、`static_evidence`、`pseudocode`、`trace_samples`。`behavior` 仅用 `memory|process|hook|network|crypto|storage|ipc|device|ui_render|kernel_driver`；流量样本须脱敏并保留真实时间窗/来源，不能把未绑定或无关流量写成证据。
 4. `edges` 使用真实 `source`, `target`, `kind`，还原符号与原始 Stub 的映射必须有静态或动态依据。完整链路写原生 `FeatureFlow` 结构的 `flows`（字段为 `id`, `title`, `summary`, `category`, `entry_node_id`, `sink_node_ids`, `node_ids`, `steps`，`title` 必填），关联入口、还原节点、行为 Sink 与已核验流量/trace 证据。

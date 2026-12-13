@@ -145,15 +145,19 @@ func TestProjectTopicGraphLensesEvidenceConflictsAndGaps(t *testing.T) {
 			t.Fatalf("expected sorted deduplicated seq_numbers [1 2 3], got %v", ev.SeqNumbers)
 		}
 
-		// Verify HighlightedNodes & LensCoreNodes match nodes with Highlight == true.
+		// Verify HighlightedNodes (rel >= 0.7 || conflict) and LensCoreNodes (rel >= 0.7) are tracked separately.
 		hlCount := 0
+		coreCount := 0
 		for _, tn := range proj.Nodes {
 			if tn.Highlight {
 				hlCount++
 			}
+			if tn.Relevance >= 0.7 {
+				coreCount++
+			}
 		}
-		if proj.Stats.HighlightedNodes != hlCount || proj.Stats.LensCoreNodes != hlCount {
-			t.Fatalf("lens %s: expected highlighted_nodes=%d lens_core_nodes=%d, got %+v", lens, hlCount, hlCount, proj.Stats)
+		if proj.Stats.HighlightedNodes != hlCount || proj.Stats.LensCoreNodes != coreCount {
+			t.Fatalf("lens %s: expected highlighted_nodes=%d lens_core_nodes=%d, got %+v", lens, hlCount, coreCount, proj.Stats)
 		}
 
 		// Verify all 6 GapAnchor reasons are synthesized with structured localization hints

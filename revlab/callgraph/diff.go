@@ -74,9 +74,10 @@ func FreezeBaseline(id, label, targetSHA256 string, g *Graph, flows []FeatureFlo
 	}
 
 	if g != nil {
-		base.TargetID = g.TargetID()
-		nodes := g.Nodes()
-		edges := g.Edges()
+		snap := g.Snapshot()
+		base.TargetID = snap.TargetID
+		nodes := snap.Nodes
+		edges := snap.Edges
 		base.NodeCount = len(nodes)
 		base.EdgeCount = len(edges)
 		base.NodeHashes = make(map[string]string, len(nodes))
@@ -129,15 +130,16 @@ func DiffAgainstBaseline(
 	curEdgeSet := make(map[string]bool)
 
 	if g != nil {
+		snap := g.Snapshot()
 		if res.CurrentTargetID == "" {
-			res.CurrentTargetID = g.TargetID()
+			res.CurrentTargetID = snap.TargetID
 		}
-		for _, n := range g.Nodes() {
+		for _, n := range snap.Nodes {
 			curHashes[n.ID] = computeNodeHash(n)
 			curSigs[n.ID] = computeNodeSignature(n, metaString(n.Meta, "semantic_name"))
 			curNodesByID[n.ID] = n
 		}
-		for _, e := range g.Edges() {
+		for _, e := range snap.Edges {
 			curEdgeSet[formatEdgeKey(e)] = true
 		}
 	}

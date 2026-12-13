@@ -3,8 +3,10 @@
 package hostd
 
 import (
+	"context"
 	"os/exec"
 	"strconv"
+	"time"
 )
 
 // configureProcessTree makes a timeout kill the child's whole tree. Windows
@@ -16,7 +18,9 @@ func configureProcessTree(cmd *exec.Cmd) {
 			return nil
 		}
 		pid := strconv.Itoa(cmd.Process.Pid)
-		if err := exec.Command("taskkill", "/T", "/F", "/PID", pid).Run(); err != nil {
+		killCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := exec.CommandContext(killCtx, "taskkill", "/T", "/F", "/PID", pid).Run(); err != nil {
 			return cmd.Process.Kill()
 		}
 		return nil

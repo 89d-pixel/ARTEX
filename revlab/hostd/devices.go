@@ -359,7 +359,10 @@ func (s *Server) runningAVDs(ctx context.Context, snap ProbeResult, devices []re
 	}
 	probed := 0
 	for _, d := range devices {
-		if !d.Online || d.Kind != revlab.EmuAVD || !strings.HasPrefix(d.ID, "emulator-") || validateDeviceID(d.ID) != nil {
+		// Probe all online emulator-* serials regardless of heuristic Kind
+		// (e.g. when LDPlayer is also installed alongside Android Studio AVDs);
+		// parseAVDNameOutput safely discards non-AVD "KO: ..." responses.
+		if !d.Online || !strings.HasPrefix(d.ID, "emulator-") || validateDeviceID(d.ID) != nil {
 			continue
 		}
 		if probed >= avdNameProbeLimit {
@@ -708,9 +711,11 @@ func (s *Server) launchDetached(ctx context.Context, c emulator.Command) (ToolEx
 	// hostd in a terminal does not kill the emulator.
 	cmd := exec.CommandContext(context.Background(), c.Path, c.Args...)
 	configureProcessTree(cmd)
-	out := &limitedBuffer{limit: detachedOutputMax}
-	cmd.Stdout = out // same writer for both: os/exec then never writes concurrently
-	cmd.Stderr = out
+	// Detach stdio completely (nil attaches os.DevNull) so long-lived emulator
+	// processes never hold pipes open to hostd or receive SIGPIPE after launch.
+	cmd.Stdin = nil
+	cmd.Stdout = nil
+	cmd.Stderr = nil
 	start := time.Now()
 	if err := cmd.Start(); err != nil {
 		return ToolExecResult{ExitCode: -1}, 0, false, err
@@ -723,8 +728,7 @@ func (s *Server) launchDetached(ctx context.Context, c emulator.Command) (ToolEx
 	defer timer.Stop()
 	select {
 	case werr := <-waitCh:
-		// Wait returned, so the output copier has finished and out is safe to read.
-		res := ToolExecResult{Stdout: out.buf.String(), DurationMs: time.Since(start).Milliseconds()}
+		res := ToolExecResult{DurationMs: time.Since(start).Milliseconds()}
 		var ee *exec.ExitError
 		switch {
 		case errors.As(werr, &ee):

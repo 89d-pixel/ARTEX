@@ -23,6 +23,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/revlab/callgraph"
 	revlabstore "github.com/Autumn-27/artex/revlab/store"
 )
@@ -94,6 +95,70 @@ func writeRevlabAPIErr(w http.ResponseWriter, err error) {
 		return
 	}
 	writeErr(w, http.StatusInternalServerError, err.Error())
+}
+
+// revlabResolveTaskContext returns the authoritative (taskID, intentID) for a
+// RevLab operation. Server-attached agent.RunInfo always wins during an active
+// task run; outside an active task it falls back to explicitTaskID, then
+// target.TaskID.
+func revlabResolveTaskContext(ctx context.Context, explicitTaskID int64, target *revlabstore.TargetRecord) (taskID int64, intentID int64) {
+	if ctx != nil {
+		if ri := agent.RunInfoFrom(ctx); ri.TaskID > 0 {
+			return ri.TaskID, ri.IntentID
+		}
+		if info, ok := agent.SandboxRunInfoFromContext(ctx); ok {
+			if parsed, err := strconv.ParseInt(strings.TrimSpace(info.TaskID), 10, 64); err == nil && parsed > 0 {
+				return parsed, 0
+			}
+		}
+	}
+	if explicitTaskID > 0 {
+		return explicitTaskID, 0
+	}
+	if target != nil && target.TaskID > 0 {
+		return target.TaskID, 0
+	}
+	return 0, 0
+}
+
+// revlabSubgraphFilterFromQuery parses optional task_id, intent_id,
+// protection_category (comma-separated), and context_hops (0|1) query params.
+func revlabSubgraphFilterFromQuery(r *http.Request) (callgraph.SubgraphFilter, bool, error) {
+	q := r.URL.Query()
+	var sf callgraph.SubgraphFilter
+	if raw := strings.TrimSpace(q.Get("task_id")); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || v < 0 {
+			return sf, false, revlabErrf(http.StatusBadRequest, "invalid task_id %q: want non-negative integer", raw)
+		}
+		sf.TaskID = v
+	}
+	if raw := strings.TrimSpace(q.Get("intent_id")); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || v < 0 {
+			return sf, false, revlabErrf(http.StatusBadRequest, "invalid intent_id %q: want non-negative integer", raw)
+		}
+		sf.IntentID = v
+	}
+	if raw := strings.TrimSpace(q.Get("protection_category")); raw != "" {
+		seen := make(map[string]bool)
+		for _, part := range strings.Split(raw, ",") {
+			cat := strings.ToLower(strings.TrimSpace(part))
+			if cat != "" && !seen[cat] {
+				seen[cat] = true
+				sf.ProtectionCategories = append(sf.ProtectionCategories, cat)
+			}
+		}
+	}
+	if raw := strings.TrimSpace(q.Get("context_hops")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || (v != 0 && v != 1) {
+			return sf, false, revlabErrf(http.StatusBadRequest, "invalid context_hops %q: want 0 or 1", raw)
+		}
+		sf.IncludeContextHops = v
+	}
+	active := sf.TaskID > 0 || sf.IntentID > 0 || len(sf.ProtectionCategories) > 0
+	return sf, active, nil
 }
 
 // revlabPathTargetID accepts both the new /callgraph/{targetId} routes and the
@@ -381,6 +446,7 @@ type revlabUpsertEdge struct {
 }
 
 type revlabUpsertRequest struct {
+	TaskID  revlabFlexInt64         `json:"task_id,omitempty"`
 	Nodes   []revlabUpsertNode      `json:"nodes"`
 	Edges   []revlabUpsertEdge      `json:"edges"`
 	Flows   []callgraph.FeatureFlow `json:"flows"`
@@ -620,9 +686,15 @@ type revlabUpsertResult struct {
 
 // revlabUpsertCallGraph validates and merges one write-back batch.
 func (s *Server) revlabUpsertCallGraph(ctx context.Context, targetID string, req revlabUpsertRequest, taskHint int64) (*revlabUpsertResult, error) {
-	if _, err := s.revlabFindTarget(ctx, targetID, taskHint); err != nil {
+	target, err := s.revlabFindTarget(ctx, targetID, taskHint)
+	if err != nil {
 		return nil, err
 	}
+	explicitTaskID := taskHint
+	if explicitTaskID <= 0 && int64(req.TaskID) > 0 {
+		explicitTaskID = int64(req.TaskID)
+	}
+	taskID, intentID := revlabResolveTaskContext(ctx, explicitTaskID, &target)
 	if len(req.Nodes) > revlabMaxUpsertNodes {
 		return nil, revlabErrf(http.StatusRequestEntityTooLarge, "%d nodes in one request; send at most %d per batch", len(req.Nodes), revlabMaxUpsertNodes)
 	}
@@ -642,6 +714,13 @@ func (s *Server) revlabUpsertCallGraph(ctx context.Context, targetID string, req
 		if err != nil {
 			return nil, err
 		}
+		if taskID > 0 {
+			n.SourceTaskID = taskID
+			n.TaskIDs = callgraph.MergeInt64IDs(n.TaskIDs, nil, taskID)
+		}
+		if intentID > 0 {
+			n.IntentIDs = callgraph.MergeInt64IDs(n.IntentIDs, nil, intentID)
+		}
 		nodes = append(nodes, n)
 	}
 	edges := make([]callgraph.Edge, 0, len(req.Edges))
@@ -650,6 +729,13 @@ func (s *Server) revlabUpsertCallGraph(ctx context.Context, targetID string, req
 		if err != nil {
 			return nil, err
 		}
+		if taskID > 0 {
+			e.SourceTaskID = taskID
+			e.TaskIDs = callgraph.MergeInt64IDs(e.TaskIDs, nil, taskID)
+		}
+		if intentID > 0 {
+			e.IntentIDs = callgraph.MergeInt64IDs(e.IntentIDs, nil, intentID)
+		}
 		edges = append(edges, e)
 	}
 	flows := make([]callgraph.FeatureFlow, 0, len(req.Flows))
@@ -657,6 +743,15 @@ func (s *Server) revlabUpsertCallGraph(ctx context.Context, targetID string, req
 		cleaned, err := sanitizeRevlabFlow(f, i)
 		if err != nil {
 			return nil, err
+		}
+		if taskID > 0 {
+			if cleaned.SourceTaskID == 0 {
+				cleaned.SourceTaskID = taskID
+			}
+			cleaned.TaskIDs = callgraph.MergeInt64IDs(cleaned.TaskIDs, nil, taskID)
+		}
+		if intentID > 0 {
+			cleaned.IntentIDs = callgraph.MergeInt64IDs(cleaned.IntentIDs, nil, intentID)
 		}
 		flows = append(flows, cleaned)
 	}
@@ -734,6 +829,8 @@ func (s *Server) revlabUpsertCallGraph(ctx context.Context, targetID string, req
 			"edges_added": res.EdgesAdded,
 			"flows_saved": res.FlowsSaved,
 			"replaced":    res.Replaced,
+			"task_id":     taskID,
+			"intent_id":   intentID,
 		},
 	})
 	return res, nil
@@ -768,15 +865,18 @@ func revlabFilterFromQuery(r *http.Request) revlabGraphFilter {
 // revlabCallGraphView is the JSON shape of GET /callgraph/{targetId}. Field
 // names of the pre-semantic response are unchanged.
 type revlabCallGraphView struct {
-	TargetID    string                  `json:"target_id"`
-	TargetLabel string                  `json:"target_label"`
-	Nodes       []map[string]any        `json:"nodes"`
-	Edges       []map[string]any        `json:"edges"`
-	Flows       []callgraph.FeatureFlow `json:"flows"`
-	Truncated   bool                    `json:"truncated"`
-	Stats       map[string]any          `json:"stats"`
-	Modules     any                     `json:"modules,omitempty"`
-	Indicators  any                     `json:"indicators,omitempty"`
+	TargetID        string                  `json:"target_id"`
+	TargetLabel     string                  `json:"target_label"`
+	Nodes           []map[string]any        `json:"nodes"`
+	Edges           []map[string]any        `json:"edges"`
+	Flows           []callgraph.FeatureFlow `json:"flows"`
+	Truncated       bool                    `json:"truncated"`
+	Stats           map[string]any          `json:"stats"`
+	Modules         any                     `json:"modules,omitempty"`
+	Indicators      any                     `json:"indicators,omitempty"`
+	TaskScope       *callgraph.SubgraphMeta `json:"task_scope,omitempty"`
+	AlreadyAnalyzed bool                    `json:"already_analyzed,omitempty"`
+	Cached          bool                    `json:"cached,omitempty"`
 }
 
 func revlabMetaBool(meta map[string]any, key string) bool {
@@ -823,6 +923,15 @@ func revlabNodeJSON(n callgraph.Node) map[string]any {
 	}
 	if n.FilePath != "" {
 		obj["file_path"] = n.FilePath
+	}
+	if n.SourceTaskID > 0 {
+		obj["source_task_id"] = n.SourceTaskID
+	}
+	if len(n.TaskIDs) > 0 {
+		obj["task_ids"] = n.TaskIDs
+	}
+	if len(n.IntentIDs) > 0 {
+		obj["intent_ids"] = n.IntentIDs
 	}
 	for _, k := range revlabNodeMetaKeys {
 		if k == "label" {
@@ -911,16 +1020,27 @@ func revlabBuildCallGraphView(g *callgraph.Graph, flows []callgraph.FeatureFlow,
 		if e.SampleArgs != "" {
 			obj["sample_args"] = e.SampleArgs
 		}
+		if e.SourceTaskID > 0 {
+			obj["source_task_id"] = e.SourceTaskID
+		}
+		if len(e.TaskIDs) > 0 {
+			obj["task_ids"] = e.TaskIDs
+		}
+		if len(e.IntentIDs) > 0 {
+			obj["intent_ids"] = e.IntentIDs
+		}
 		view.Edges = append(view.Edges, obj)
 	}
 	view.Stats = map[string]any{
-		"total_nodes":   len(view.Nodes),
-		"total_edges":   len(view.Edges),
-		"dynamic_nodes": dynamicNodes,
-		"dynamic_edges": dynamicEdges,
-		"jni_bridges":   jniBridges,
-		"sink_nodes":    sinkNodes,
-		"flows_count":   len(view.Flows),
+		"total_nodes":    len(rawNodes),
+		"total_edges":    len(rawEdges),
+		"returned_nodes": len(view.Nodes),
+		"returned_edges": len(view.Edges),
+		"dynamic_nodes":  dynamicNodes,
+		"dynamic_edges":  dynamicEdges,
+		"jni_bridges":    jniBridges,
+		"sink_nodes":     sinkNodes,
+		"flows_count":    len(view.Flows),
 	}
 	return view
 }
@@ -949,11 +1069,95 @@ func (s *Server) revlabTargetLabel(ctx context.Context, targetID string) string 
 // revlabStaticOutcome bundles the persisted view with extraction metadata the
 // agent tool summarizes.
 type revlabStaticOutcome struct {
-	View       revlabCallGraphView
-	NodesAdded int
-	EdgesAdded int
-	Replaced   bool
-	Result     *callgraph.ExtractResult
+	View            revlabCallGraphView
+	NodesAdded      int
+	EdgesAdded      int
+	Replaced        bool
+	AlreadyAnalyzed bool
+	Cached          bool
+	Result          *callgraph.ExtractResult
+}
+
+func revlabMergeUniqueStrings(existing, incoming []string) []string {
+	seen := make(map[string]bool, len(existing)+len(incoming))
+	out := make([]string, 0, len(existing)+len(incoming))
+	for _, s := range existing {
+		s = strings.TrimSpace(s)
+		if s != "" && !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	for _, s := range incoming {
+		s = strings.TrimSpace(s)
+		if s != "" && !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// revlabIsStaticAnalysisCached reports whether t's current sample SHA256 has
+// already been statically extracted into a non-empty persisted call graph.
+func revlabIsStaticAnalysisCached(t *revlabstore.TargetRecord, g *callgraph.Graph) bool {
+	if t == nil || strings.TrimSpace(t.SHA256) == "" || g == nil || g.NodeCount() == 0 {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(revlabMetaString(t.Meta, "static_analyzed_sha256")), strings.TrimSpace(t.SHA256))
+}
+
+func revlabMetaInt64Slice(meta map[string]any, key string) []int64 {
+	if meta == nil {
+		return nil
+	}
+	raw, ok := meta[key]
+	if !ok || raw == nil {
+		return nil
+	}
+	var out []int64
+	switch v := raw.(type) {
+	case []int64:
+		out = append(out, v...)
+	case []int:
+		for _, n := range v {
+			out = append(out, int64(n))
+		}
+	case []float64:
+		for _, n := range v {
+			out = append(out, int64(n))
+		}
+	case []any:
+		for _, item := range v {
+			switch n := item.(type) {
+			case int64:
+				out = append(out, n)
+			case int:
+				out = append(out, int64(n))
+			case float64:
+				out = append(out, int64(n))
+			}
+		}
+	}
+	return callgraph.MergeInt64IDs(out, nil)
+}
+
+func revlabRecordStaticAnalyzedTaskID(meta map[string]any, taskID int64) (map[string]any, bool) {
+	if taskID <= 0 {
+		return meta, false
+	}
+	existing := revlabMetaInt64Slice(meta, "static_analyzed_task_ids")
+	for _, id := range existing {
+		if id == taskID {
+			return meta, false
+		}
+	}
+	cp := callgraph.DeepCopyMap(meta)
+	if cp == nil {
+		cp = make(map[string]any, 1)
+	}
+	cp["static_analyzed_task_ids"] = callgraph.MergeInt64IDs(existing, nil, taskID)
+	return cp, true
 }
 
 func (s *Server) revlabAnalyzeStatic(ctx context.Context, targetID string, replace bool, taskHint int64) (*revlabStaticOutcome, error) {
@@ -961,7 +1165,47 @@ func (s *Server) revlabAnalyzeStatic(ctx context.Context, targetID string, repla
 	if err != nil {
 		return nil, err
 	}
+	taskID, _ := revlabResolveTaskContext(ctx, taskHint, &target)
 	svc := s.revlabSvc()
+
+	// Idempotent short-circuit cache: if this exact sample SHA256 was already
+	// analyzed and the graph is non-empty, return cached metadata without
+	// re-parsing disk or spamming "+0 nodes" timeline events.
+	if !replace && target.SHA256 != "" && strings.EqualFold(strings.TrimSpace(revlabMetaString(target.Meta, "static_analyzed_sha256")), strings.TrimSpace(target.SHA256)) {
+		unlock := revlabLockGraph(targetID)
+		if freshTarget, ok, tErr := svc.store.GetTargetByID(ctx, targetID); tErr == nil && ok {
+			target = freshTarget
+		}
+		existingGraph, loadErr := svc.store.LoadCallGraph(ctx, targetID)
+		if loadErr != nil {
+			unlock()
+			return nil, loadErr
+		}
+		if revlabIsStaticAnalysisCached(&target, existingGraph) {
+			if updatedMeta, changed := revlabRecordStaticAnalyzedTaskID(target.Meta, taskID); changed {
+				target.Meta = updatedMeta
+				_ = svc.store.UpsertTarget(ctx, target)
+			}
+			flows, flowErr := s.revlabLoadFlows(ctx, targetID)
+			unlock()
+			if flowErr != nil {
+				return nil, flowErr
+			}
+			out := &revlabStaticOutcome{
+				AlreadyAnalyzed: true,
+				Cached:          true,
+			}
+			out.View = revlabBuildCallGraphView(existingGraph, flows, revlabGraphFilter{})
+			out.View.TargetLabel = target.Label
+			out.View.Modules = revlabNormalizeStringList(target.Meta["static_modules"])
+			out.View.Indicators = revlabNormalizeStringList(target.Meta["static_indicators"])
+			out.View.AlreadyAnalyzed = true
+			out.View.Cached = true
+			return out, nil
+		}
+		unlock()
+	}
+
 	absPath, err := svc.revlabTargetSamplePath(target)
 	if err != nil {
 		return nil, err
@@ -978,6 +1222,11 @@ func (s *Server) revlabAnalyzeStatic(ctx context.Context, targetID string, repla
 	unlock := revlabLockGraph(targetID)
 	defer unlock()
 
+	// Re-read target under lock to avoid clobbering concurrent metadata updates.
+	if freshTarget, ok, err := svc.store.GetTargetByID(ctx, targetID); err == nil && ok {
+		target = freshTarget
+	}
+
 	out := &revlabStaticOutcome{Result: res}
 	g := callgraph.New(targetID)
 	if replace {
@@ -990,6 +1239,10 @@ func (s *Server) revlabAnalyzeStatic(ctx context.Context, targetID string, repla
 			return nil, err
 		}
 	}
+	// Static skeleton nodes intentionally stay unattributed shared baseline
+	// (source="static_extract") so running static extraction does not dump
+	// hundreds of skeleton nodes into one task's exclusive subgraph; task
+	// auditability is tracked in target.Meta["static_analyzed_task_ids"].
 	// MergeStatic only fills empty fields, so re-running static analysis never
 	// clobbers semantic names or hit counts an AI or Frida already recorded.
 	nodesBefore, edgesBefore := g.NodeCount(), g.EdgeCount()
@@ -998,6 +1251,42 @@ func (s *Server) revlabAnalyzeStatic(ctx context.Context, targetID string, repla
 	}
 	out.NodesAdded, out.EdgesAdded = g.NodeCount()-nodesBefore, g.EdgeCount()-edgesBefore
 	if err := svc.store.SaveCallGraph(ctx, targetID, g); err != nil {
+		return nil, err
+	}
+
+	// Persist static indicators, modules, obfuscation tags, cache SHA256, and
+	// triggering task IDs on the target record so /topic protection_summary,
+	// repeat calls, and task audit trails stay accurate.
+	metaCopy := callgraph.DeepCopyMap(target.Meta)
+	if metaCopy == nil {
+		metaCopy = make(map[string]any, 4)
+	}
+	if len(res.Indicators) > 0 {
+		metaCopy["static_indicators"] = append([]string(nil), res.Indicators...)
+		target.ObfuscationTags = revlabMergeUniqueStrings(target.ObfuscationTags, res.Indicators)
+		for _, ind := range res.Indicators {
+			low := strings.ToLower(ind)
+			if strings.HasPrefix(low, "packer:") || strings.Contains(low, "packed") {
+				target.IsPacked = true
+			}
+			if strings.Contains(low, "ollvm") || strings.Contains(low, "obfus") || strings.Contains(low, "vmp") {
+				target.IsObfuscated = true
+			}
+		}
+	} else {
+		metaCopy["static_indicators"] = []string{}
+	}
+	if len(res.Modules) > 0 {
+		metaCopy["static_modules"] = append([]string(nil), res.Modules...)
+	}
+	if target.SHA256 != "" {
+		metaCopy["static_analyzed_sha256"] = target.SHA256
+	}
+	if taskID > 0 {
+		metaCopy["static_analyzed_task_ids"] = callgraph.MergeInt64IDs(revlabMetaInt64Slice(metaCopy, "static_analyzed_task_ids"), nil, taskID)
+	}
+	target.Meta = metaCopy
+	if err := svc.store.UpsertTarget(ctx, target); err != nil {
 		return nil, err
 	}
 
@@ -1044,6 +1333,7 @@ func (s *Server) revlabAnalyzeStatic(ctx context.Context, targetID string, repla
 			"nodes_added": out.NodesAdded,
 			"edges_added": out.EdgesAdded,
 			"replaced":    out.Replaced,
+			"task_id":     taskID,
 		},
 	})
 	return out, nil
@@ -1152,6 +1442,11 @@ func (s *Server) revlabCallGraphGet(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	sf, sfActive, err := revlabSubgraphFilterFromQuery(r)
+	if err != nil {
+		writeRevlabAPIErr(w, err)
+		return
+	}
 	g, err := s.revlabLoadCallGraph(r.Context(), targetID)
 	if err != nil {
 		writeRevlabAPIErr(w, err)
@@ -1162,8 +1457,16 @@ func (s *Server) revlabCallGraphGet(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	var taskScope *callgraph.SubgraphMeta
+	if sfActive {
+		sub, meta := g.FilterSubgraph(sf)
+		flows = callgraph.FilterFlowsForSubgraph(flows, sf, sub)
+		g = sub
+		taskScope = &meta
+	}
 	view := revlabBuildCallGraphView(g, flows, revlabFilterFromQuery(r))
 	view.TargetLabel = s.revlabTargetLabel(r.Context(), targetID)
+	view.TaskScope = taskScope
 	writeJSON(w, http.StatusOK, view)
 }
 

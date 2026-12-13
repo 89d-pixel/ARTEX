@@ -2,7 +2,9 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,9 +16,11 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
@@ -41,6 +45,7 @@ var (
 		"revlab_device_exec":     true,
 		"revlab_frida_run":       true,
 		"revlab_dbg_exec":        true,
+		"revlab_custom_tool_run": true,
 	}
 
 	revlabHostdArtifactToolPrefixes = []string{
@@ -75,29 +80,50 @@ type revlabSyncedArtifactMeta struct {
 	sha256  string
 }
 
+type revlabSyncInflight struct {
+	done chan struct{}
+	err  error
+}
+
 // revlabHostdArtifactSyncer automatically syncs task-workspace artifacts (such
 // as unpacked .so binaries or Frida scripts created inside a worker container)
 // to revlab-hostd's /v1/workspace/upload endpoint before forwarding hostd MCP
 // tool calls. A lightweight size+mtime cache avoids redundant uploads on repeat
-// calls to the same file.
+// calls to the same file, and per-key singleflight deduplicates concurrent uploads.
 type revlabHostdArtifactSyncer struct {
-	dataDir      string
-	fallbackAuth func(*url.URL) (string, error)
-	maxBytes     int64
+	dataDir          string
+	fallbackAuth     func(*url.URL) (string, error)
+	validateEndpoint func(string) (string, error)
+	maxBytes         int64
 
 	mu             sync.Mutex
 	cache          map[revlabSyncedArtifactKey]revlabSyncedArtifactMeta
+	inflight       map[revlabSyncedArtifactKey]*revlabSyncInflight
 	client         *http.Client
 	insecureClient *http.Client
 }
 
-func newRevlabHostdArtifactSyncer(dataDir string, fallbackAuth func(*url.URL) (string, error)) *revlabHostdArtifactSyncer {
+func newRevlabHostdArtifactSyncerWithGuards(
+	dataDir string,
+	fallbackAuth func(*url.URL) (string, error),
+	dialControl func(network, address string, c syscall.RawConn) error,
+	validateEndpoint func(string) (string, error),
+) *revlabHostdArtifactSyncer {
+	if dialControl == nil {
+		defaultSvc := &revlabService{}
+		dialControl = defaultSvc.dialControl
+	}
+	if validateEndpoint == nil {
+		defaultSvc := &revlabService{}
+		validateEndpoint = defaultSvc.validateHostdEndpoint
+	}
 	mkClient := func(insecure bool) *http.Client {
 		tr := &http.Transport{
 			Proxy: nil, // hostd traffic stays direct, matching revlab_routes.go
 			DialContext: (&net.Dialer{
 				Timeout:   15 * time.Second,
 				KeepAlive: 30 * time.Second,
+				Control:   dialControl,
 			}).DialContext,
 			ResponseHeaderTimeout: 30 * time.Second,
 		}
@@ -113,13 +139,19 @@ func newRevlabHostdArtifactSyncer(dataDir string, fallbackAuth func(*url.URL) (s
 		}
 	}
 	return &revlabHostdArtifactSyncer{
-		dataDir:        strings.TrimSpace(dataDir),
-		fallbackAuth:   fallbackAuth,
-		maxBytes:       revlabHostdAutoSyncMaxBytes,
-		cache:          make(map[revlabSyncedArtifactKey]revlabSyncedArtifactMeta),
-		client:         mkClient(false),
-		insecureClient: mkClient(true),
+		dataDir:          strings.TrimSpace(dataDir),
+		fallbackAuth:     fallbackAuth,
+		validateEndpoint: validateEndpoint,
+		maxBytes:         revlabHostdAutoSyncMaxBytes,
+		cache:            make(map[revlabSyncedArtifactKey]revlabSyncedArtifactMeta),
+		inflight:         make(map[revlabSyncedArtifactKey]*revlabSyncInflight),
+		client:           mkClient(false),
+		insecureClient:   mkClient(true),
 	}
+}
+
+func newRevlabHostdArtifactSyncer(dataDir string, fallbackAuth func(*url.URL) (string, error)) *revlabHostdArtifactSyncer {
+	return newRevlabHostdArtifactSyncerWithGuards(dataDir, fallbackAuth, nil, nil)
 }
 
 func (s *Server) revlabHostdSyncer(dataDir string) *revlabHostdArtifactSyncer {
@@ -127,7 +159,18 @@ func (s *Server) revlabHostdSyncer(dataDir string) *revlabHostdArtifactSyncer {
 	if dir == "" && s != nil && s.m != nil {
 		dir = s.m.dir
 	}
-	return newRevlabHostdArtifactSyncer(dir, func(u *url.URL) (string, error) {
+	var (
+		dialControl      func(network, address string, c syscall.RawConn) error
+		validateEndpoint func(string) (string, error)
+	)
+	if s != nil {
+		svc := s.revlabSvc()
+		if svc != nil {
+			dialControl = svc.dialControl
+			validateEndpoint = svc.validateHostdEndpoint
+		}
+	}
+	return newRevlabHostdArtifactSyncerWithGuards(dir, func(u *url.URL) (string, error) {
 		if s == nil {
 			return "", nil
 		}
@@ -136,7 +179,7 @@ func (s *Server) revlabHostdSyncer(dataDir string) *revlabHostdArtifactSyncer {
 			return "", nil
 		}
 		return svc.hostdAuthorization(u)
-	})
+	}, dialControl, validateEndpoint)
 }
 
 // isRevlabHostdArtifactTool reports whether a tool exposed by an HTTP/SSE MCP
@@ -181,8 +224,11 @@ func revlabHostdBaseURLFromMCP(mcpURL string) (string, error) {
 	u.RawQuery = ""
 	u.Fragment = ""
 	p := strings.TrimRight(u.Path, "/")
-	if strings.HasSuffix(p, "/mcp") {
+	switch {
+	case strings.HasSuffix(p, "/mcp"):
 		p = strings.TrimSuffix(p, "/mcp")
+	case strings.HasSuffix(p, "/sse"):
+		p = strings.TrimSuffix(p, "/sse")
 	}
 	u.Path = strings.TrimRight(p, "/")
 	return strings.TrimRight(u.String(), "/"), nil
@@ -286,6 +332,79 @@ func (syncer *revlabHostdArtifactSyncer) resolveLocalTaskArtifact(taskID string,
 		matchedRel, matchedFull, matchedInfo = cand, full, st
 		break
 	}
+	// Fallback: if not found at task root or current intent, scan sibling i*/<rel>
+	// directories across intents. If multiple intents contain files with different
+	// SHA-256 hashes, fail explicitly instead of guessing.
+	if matchedFull == "" {
+		entries, readErr := os.ReadDir(taskRoot)
+		if readErr == nil {
+			type intentMatch struct {
+				rel  string
+				full string
+				info os.FileInfo
+				sha  string
+			}
+			var intentDirs []string
+			for _, ent := range entries {
+				name := ent.Name()
+				if !ent.IsDir() || len(name) < 2 || name[0] != 'i' || !isNumeric(name[1:]) {
+					continue
+				}
+				if intentID > 0 && name == fmt.Sprintf("i%d", intentID) {
+					continue
+				}
+				intentDirs = append(intentDirs, name)
+			}
+			sort.Strings(intentDirs)
+			var matches []intentMatch
+			for _, dirName := range intentDirs {
+				candRel := dirName + "/" + cleanRel
+				full := filepath.Join(taskRoot, filepath.FromSlash(candRel))
+				st, stErr := os.Lstat(full)
+				if stErr != nil {
+					continue
+				}
+				if st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
+					continue
+				}
+				f, finfo, openErr := revlabOpenRegularNoFollow(full)
+				if openErr != nil {
+					continue
+				}
+				h := sha256.New()
+				_, copyErr := io.Copy(h, io.LimitReader(f, revlabHostdAutoSyncMaxBytes+1))
+				_ = f.Close()
+				if copyErr != nil {
+					continue
+				}
+				matches = append(matches, intentMatch{
+					rel:  candRel,
+					full: full,
+					info: finfo,
+					sha:  hex.EncodeToString(h.Sum(nil)),
+				})
+			}
+			if len(matches) == 1 {
+				matchedRel, matchedFull, matchedInfo = matches[0].rel, matches[0].full, matches[0].info
+			} else if len(matches) > 1 {
+				firstHash := matches[0].sha
+				conflict := false
+				rels := make([]string, 0, len(matches))
+				for _, m := range matches {
+					rels = append(rels, m.rel)
+					if m.sha != firstHash {
+						conflict = true
+					}
+				}
+				if conflict {
+					return "", cleanRel, nil, false, fmt.Errorf("ambiguous workspace artifact %q found with different contents across multiple intents (%s); specify the exact intent-prefixed path", cleanRel, strings.Join(rels, ", "))
+				}
+				// Identical content across intents: deterministically pick the last (highest intent).
+				last := matches[len(matches)-1]
+				matchedRel, matchedFull, matchedInfo = last.rel, last.full, last.info
+			}
+		}
+	}
 	if matchedFull == "" {
 		return "", cleanRel, nil, false, nil
 	}
@@ -321,7 +440,8 @@ func (syncer *revlabHostdArtifactSyncer) resolveLocalTaskArtifact(taskID string,
 
 // syncArtifact uploads localPath to <baseURL>/v1/workspace/upload at
 // (taskID, relPath) unless the size+mtime cache already confirms this exact
-// revision was uploaded. Returns cacheHit=true when skipped via cache.
+// revision was uploaded. Concurrent callers for the same key share one upload
+// via per-key singleflight. Returns cacheHit=true when skipped via cache.
 func (syncer *revlabHostdArtifactSyncer) syncArtifact(
 	ctx context.Context,
 	baseURL string,
@@ -331,46 +451,107 @@ func (syncer *revlabHostdArtifactSyncer) syncArtifact(
 	info os.FileInfo,
 	force bool,
 ) (cacheHit bool, err error) {
+	if syncer.validateEndpoint != nil {
+		validated, vErr := syncer.validateEndpoint(baseURL)
+		if vErr != nil {
+			return false, fmt.Errorf("validate hostd endpoint %q: %w", baseURL, vErr)
+		}
+		baseURL = validated
+	}
 	key := revlabSyncedArtifactKey{baseURL: baseURL, taskID: taskID, relPath: relPath}
 	modNano := info.ModTime().UnixNano()
 	size := info.Size()
 
-	if !force {
+	for {
 		syncer.mu.Lock()
-		prev, ok := syncer.cache[key]
-		syncer.mu.Unlock()
-		if ok && prev.size == size && prev.modNano == modNano {
-			return true, nil
+		if !force {
+			if prev, ok := syncer.cache[key]; ok && prev.size == size && prev.modNano == modNano {
+				syncer.mu.Unlock()
+				return true, nil
+			}
 		}
-	}
+		if call, busy := syncer.inflight[key]; busy {
+			syncer.mu.Unlock()
+			select {
+			case <-call.done:
+				if call.err != nil {
+					return false, call.err
+				}
+				if !force {
+					return true, nil
+				}
+				continue
+			case <-ctx.Done():
+				return false, ctx.Err()
+			}
+		}
+		call := &revlabSyncInflight{done: make(chan struct{})}
+		if syncer.inflight == nil {
+			syncer.inflight = make(map[revlabSyncedArtifactKey]*revlabSyncInflight)
+		}
+		syncer.inflight[key] = call
+		syncer.mu.Unlock()
 
-	shaHex, actualSize, err := revlabFileSHA256(localPath)
-	if err != nil {
-		return false, fmt.Errorf("hash workspace artifact %q: %w", relPath, err)
+		uploadErr := syncer.doSyncArtifact(ctx, key, baseURL, headers, insecure, taskID, relPath, localPath)
+
+		syncer.mu.Lock()
+		call.err = uploadErr
+		delete(syncer.inflight, key)
+		close(call.done)
+		syncer.mu.Unlock()
+		return false, uploadErr
 	}
+}
+
+func (syncer *revlabHostdArtifactSyncer) doSyncArtifact(
+	ctx context.Context,
+	key revlabSyncedArtifactKey,
+	baseURL string,
+	headers map[string]string,
+	insecure bool,
+	taskID, relPath, localPath string,
+) error {
 	limit := syncer.maxBytes
 	if limit <= 0 {
 		limit = revlabHostdAutoSyncMaxBytes
 	}
-	if actualSize > limit {
-		return false, fmt.Errorf("workspace artifact %q is %.1f MiB, exceeding the %d MiB auto-sync limit",
-			relPath, float64(actualSize)/(1024*1024), limit>>20)
-	}
 
-	f, err := os.Open(localPath)
+	// Open the regular file ONCE with O_NOFOLLOW, verify size via fstat,
+	// hash, Seek(0), and upload from that single file descriptor.
+	f, fInfo, err := revlabOpenRegularNoFollow(localPath)
 	if err != nil {
-		return false, fmt.Errorf("open workspace artifact %q: %w", relPath, err)
+		return fmt.Errorf("open workspace artifact %q: %w", relPath, err)
 	}
 	defer f.Close()
+
+	if fInfo.Size() > limit {
+		return fmt.Errorf("workspace artifact %q is %.1f MiB, exceeding the %d MiB auto-sync limit",
+			relPath, float64(fInfo.Size())/(1024*1024), limit>>20)
+	}
+
+	h := sha256.New()
+	actualSize, err := io.Copy(h, io.LimitReader(f, limit+1))
+	if err != nil {
+		return fmt.Errorf("hash workspace artifact %q: %w", relPath, err)
+	}
+	if actualSize > limit {
+		return fmt.Errorf("workspace artifact %q is %.1f MiB, exceeding the %d MiB auto-sync limit",
+			relPath, float64(actualSize)/(1024*1024), limit>>20)
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("seek workspace artifact %q: %w", relPath, err)
+	}
+	shaHex := hex.EncodeToString(h.Sum(nil))
+	modNano := fInfo.ModTime().UnixNano()
 
 	q := url.Values{"task_id": {taskID}, "rel_path": {relPath}, "sha256": {shaHex}}
 	uploadURL := strings.TrimRight(baseURL, "/") + "/v1/workspace/upload?" + q.Encode()
 
 	uploadCtx, cancel := context.WithTimeout(ctx, revlabHostdAutoSyncTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(uploadCtx, http.MethodPost, uploadURL, f)
+	req, err := http.NewRequestWithContext(uploadCtx, http.MethodPost, uploadURL, io.LimitReader(f, actualSize))
 	if err != nil {
-		return false, fmt.Errorf("build hostd upload request: %w", err)
+		return fmt.Errorf("build hostd upload request: %w", err)
 	}
 	req.ContentLength = actualSize
 	req.Header.Set("Content-Type", "application/octet-stream")
@@ -392,7 +573,11 @@ func (syncer *revlabHostdArtifactSyncer) syncArtifact(
 		req.Header.Set(clean, v)
 	}
 	if !hasAuth && syncer.fallbackAuth != nil {
-		if auth, authErr := syncer.fallbackAuth(req.URL); authErr == nil && auth != "" {
+		auth, authErr := syncer.fallbackAuth(req.URL)
+		if authErr != nil {
+			return fmt.Errorf("resolve hostd authorization for %s: %w", baseURL, authErr)
+		}
+		if auth != "" {
 			req.Header.Set("Authorization", auth)
 		}
 	}
@@ -403,15 +588,15 @@ func (syncer *revlabHostdArtifactSyncer) syncArtifact(
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return false, fmt.Errorf("upload %q to hostd %s: %w", relPath, baseURL, err)
+		return fmt.Errorf("upload %q to hostd %s: %w", relPath, baseURL, err)
 	}
 	defer resp.Body.Close()
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 8192))
 	if readErr != nil {
-		return false, fmt.Errorf("read hostd upload response: %w", readErr)
+		return fmt.Errorf("read hostd upload response: %w", readErr)
 	}
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return false, fmt.Errorf("hostd upload %q returned HTTP %d: %s", relPath, resp.StatusCode, revlabErrorText(body))
+		return fmt.Errorf("hostd upload %q returned HTTP %d: %s", relPath, resp.StatusCode, revlabErrorText(body))
 	}
 
 	syncer.mu.Lock()
@@ -425,7 +610,7 @@ func (syncer *revlabHostdArtifactSyncer) syncArtifact(
 	}
 	syncer.mu.Unlock()
 	log.Printf("[revlab-hostd-sync] task #%s synced %s (%d bytes, sha256=%s) -> %s", taskID, relPath, actualSize, shaHex[:12], baseURL)
-	return false, nil
+	return nil
 }
 
 func (syncer *revlabHostdArtifactSyncer) invalidate(baseURL, taskID, relPath string) {
@@ -467,20 +652,30 @@ func (t *revlabHostdSyncTool) Call(ctx context.Context, in json.RawMessage, tc *
 	}
 
 	ctxTaskID, intentID := revlabTaskContextIDs(ctx)
-	argTaskID := revlabExtractTaskIDArg(args["task_id"])
+	rawTaskArg, hadTaskArg := args["task_id"]
+	argTaskID := revlabExtractTaskIDArg(rawTaskArg)
 	taskID := argTaskID
+	changed := false
 	if ctxTaskID != "" {
 		if argTaskID != "" && argTaskID != ctxTaskID {
 			return actool.Errorf(fmt.Sprintf("task_id %q does not match active task %q", argTaskID, ctxTaskID)), nil
 		}
 		taskID = ctxTaskID
-		if _, had := args["task_id"]; !had || argTaskID != ctxTaskID {
+		if !hadTaskArg || argTaskID != ctxTaskID {
 			args["task_id"] = ctxTaskID
+			changed = true
+		}
+	}
+	// Always normalize numeric/non-string args["task_id"] to string so hostd's
+	// string task_id schema never rejects JSON numbers like 42.
+	if hadTaskArg && taskID != "" {
+		if strVal, isStr := rawTaskArg.(string); !isStr || strVal != taskID {
+			args["task_id"] = taskID
+			changed = true
 		}
 	}
 
 	headers := jsonStrMap(t.mcp.Env)
-	changed := false
 	var synced []revlabPendingArtifactSync
 
 	for _, field := range revlabHostdArtifactPathFields {
@@ -525,10 +720,12 @@ func (t *revlabHostdSyncTool) Call(ctx context.Context, in json.RawMessage, tc *
 	}
 
 	callIn := in
-	if changed || (ctxTaskID != "" && argTaskID == "") {
-		if marshaled, mErr := json.Marshal(args); mErr == nil {
-			callIn = marshaled
+	if changed {
+		marshaled, mErr := json.Marshal(args)
+		if mErr != nil {
+			return actool.Errorf(fmt.Sprintf("marshal normalized hostd tool arguments: %v", mErr)), nil
 		}
+		callIn = marshaled
 	}
 
 	res, err := t.CoreTool.Call(ctx, callIn, tc)

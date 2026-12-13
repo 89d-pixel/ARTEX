@@ -16,7 +16,7 @@ revlab/desktop/
 ├── package.json                     # UI 同步与 Tauri 构建命令
 └── src-tauri/
     ├── binaries/                    # 按 Rust target 命名的 hostd sidecar
-    ├── capabilities/default.json    # 主窗口、托盘和 sidecar 权限
+    ├── capabilities/default.json    # 最小前端权限（主窗口与托盘，不向前端开放 shell:*）
     ├── src/lib.rs                   # 配置持久化、hostd 生命周期与 IPC
     └── tauri.conf.json              # externalBin 与安装包配置
 ```
@@ -121,9 +121,9 @@ revlab/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/
 - macOS 通常为 `~/Library/Application Support/io.artex.revlab/config.json`
 - Windows 通常为 `%APPDATA%\\io.artex.revlab\\config.json`
 
-配置包含 `server_url`、`hostd_listen` 和 `hostd_token`。令牌在首次启动时随机生成；Unix 下配置文件在写入前即设为 `0600`，已有配置也会在启动时收紧权限，权限操作失败会阻止启动而不是静默降级。令牌不会显示在页面，也不会通过 `get_hostd_status` IPC 返回给 WebView。工作目录可用环境变量 `ARTEX_REVLAB_WORKSPACE_ROOT` 覆盖。
+配置包含 `server_url`、`hostd_listen`、`hostd_token`、`hostd_register_url`、`hostd_register_token` 和 `hostd_endpoint`。令牌在首次启动时随机生成并通过环境变量 `REVLAB_HOSTD_TOKEN`（及 `REVLAB_REGISTER_TOKEN`）注入 sidecar（不暴露在命令行参数中），同时注入 `REVLAB_PARENT_PID` 看门狗以防桌面端异常退出后残留孤儿进程。监听 `0.0.0.0:<port>` 时默认通告 `http://host.docker.internal:<port>`。Unix 下配置文件采用 `0600` 临时文件 + `sync_all` + 原子 `rename` 写入，遇到损坏配置会先备份为 `.corrupt.<ts>` 而不是静默覆盖原有配对令牌。令牌不会显示在页面，也不会通过 `get_hostd_status` IPC 返回给 WebView。工作目录可用环境变量 `ARTEX_REVLAB_WORKSPACE_ROOT` 覆盖。
 
-`get_hostd_status` 由 Rust 端请求 `http://<hostd_listen>/health`，并始终附加 `Authorization: Bearer <hostd_token>`；需要补充探测时，对 `/v1/probe` 使用同一鉴权头。因此 `index.html` 兼容启用 token 的 hostd，且不需要在 JavaScript 中保存或拼接令牌。
+`get_hostd_status` 由 Rust 端请求 `http://127.0.0.1:<port>/health`，并始终附加 `Authorization: Bearer <hostd_token>`；若 `/health` 未返回鉴权后的 `host`/`probe` 信息，则通过 `/v1/probe` 验证并在收到 `401`/`403` 或非受管响应时诚实标记 `healthy=false` 并报告端口冲突/Token 不匹配错误。因此 `index.html` 兼容启用 token 的 hostd，且不需要在 JavaScript 中保存或拼接令牌。
 
 控制面板与 Rust 端的 IPC 命令如下：
 

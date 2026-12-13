@@ -23,6 +23,7 @@ web/next-env.d.ts
 .vscode/
 *.swp
 *.swo
+*.orig
 
 # os
 .DS_Store

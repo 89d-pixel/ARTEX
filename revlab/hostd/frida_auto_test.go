@@ -534,8 +534,8 @@ func TestEnsureFridaServerPushFromHostCache(t *testing.T) {
 
 		srv := newFridaTestServer(t, runner, t.TempDir(), fakeFridaPy, nil)
 		rec, body := doJSON(t, srv, http.MethodPost, "/v1/devices/127.0.0.1:26688/frida/ensure", "test-tok", nil)
-		if rec.Code != http.StatusNotFound {
-			t.Fatalf("status = %d, want 404; body=%s", rec.Code, rec.Body.String())
+		if rec.Code != http.StatusPreconditionFailed {
+			t.Fatalf("status = %d, want 412; body=%s", rec.Code, rec.Body.String())
 		}
 		if ok, _ := body["ok"].(bool); ok {
 			t.Fatalf("expected ok=false, got %v", body)
@@ -587,7 +587,7 @@ func TestDeviceFridaTraceValidation(t *testing.T) {
 		{
 			name:     "duration too long",
 			deviceID: "emulator-5554",
-			body:     FridaTraceRequest{Package: "com.demo.app", DurationSec: 31},
+			body:     FridaTraceRequest{Package: "com.demo.app", DurationSec: 61},
 			wantCode: http.StatusBadRequest,
 		},
 		{
@@ -638,13 +638,13 @@ func TestDeviceFridaTraceValidation(t *testing.T) {
 			wantCode: http.StatusBadRequest,
 		},
 		{
-			name:     "unsupported lang",
+			name:     "control char injection in lang",
 			deviceID: "emulator-5554",
 			body: FridaTraceRequest{
 				Package: "com.demo.app",
 				Targets: []FridaTraceTarget{{
 					Name: "com.demo.App.run",
-					Lang: "javascript",
+					Lang: "java\nscript",
 				}},
 			},
 			wantCode: http.StatusBadRequest,

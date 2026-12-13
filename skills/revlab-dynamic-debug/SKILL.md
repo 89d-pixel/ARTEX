@@ -17,7 +17,7 @@ mcps: revlab-hostd
 
 ## 0. 动态证据与五层调用图实时回写（必须）
 
-1. 从 `target_id` 和 Planner 的静态骨架开始；若尚未建图，先调 `revlab_callgraph_analyze_static`（`target_id`；无数据库兼容模式可额外 `task_id`）。动态任务必须针对指定入口、候选桥接边和行为 Sink，不做无目标全进程追踪。
+1. 从 `target_id` 和 Planner 的静态骨架开始；先调 `revlab_callgraph_summary(target_id)` 检查已有图，仅当尚未建图时才调 `revlab_callgraph_analyze_static`（`target_id`；无数据库兼容模式可额外 `task_id`）。动态任务必须针对指定入口、候选桥接边和行为 Sink，不做无目标全进程追踪。
 2. 每确认一个运行时函数语义、跨层边、脱敏入参/返回值或完整功能链路，立即调 `revlab_callgraph_upsert`（`target_id`, `nodes`, `edges`, `flows`；无数据库兼容模式可额外 `task_id`），不得等 Frida/LLDB 会话结束。原始命中 REST 回写不能替代这次语义与 `FeatureFlow` 回写。
 3. `nodes` 保留静态骨架稳定 `id`，更新中文 `semantic_name`、中文 `summary`、`layer`、`behavior`、`process_zone`、`static_evidence`、`pseudocode`、`trace_samples`。`trace_samples` 记录时间窗、设备/模拟环境、命中次数及脱敏参数/返回值；密钥、令牌、隐私数据不得原文入库。`behavior` 仅用 `memory|process|hook|network|crypto|storage|ipc|device|ui_render|kernel_driver`。
 4. 动态边使用真实 `source`, `target`, `kind` 并附运行时证据；运行时新类、反射目标和 Native 地址要关联静态位点或明确标为仅动态发现。完整链路写原生 `FeatureFlow` 结构的 `flows`（字段为 `id`, `title`, `summary`, `category`, `entry_node_id`, `sink_node_ids`, `node_ids`, `steps`，`title` 必填），串联真实入口、已命中边和 Sink。

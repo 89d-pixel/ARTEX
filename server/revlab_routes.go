@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -127,12 +128,63 @@ type revlabService struct {
 	bridges  map[string]*revlabBridge
 	closed   bool
 
+	proxyStateMu sync.RWMutex
+	proxyState   map[string]revlabDeviceProxyState
+
 	eventBusMu sync.Mutex
 	eventBus   *revlabEventBus
 
 	// tasks overrides the ARTEX task bridge (tests); zero fields fall back
 	// to the real manager, see revlabTasks.
 	tasks revlabTaskBackend
+}
+
+type revlabDeviceProxyState struct {
+	Enabled bool
+	Addr    string
+}
+
+type revlabControlStateJSON struct {
+	revlabstream.ControlState
+	ProxyEnabled bool   `json:"proxy_enabled,omitempty"`
+	ProxyAddr    string `json:"proxy_addr,omitempty"`
+}
+
+func (svc *revlabService) setDeviceProxyState(key string, enabled bool, addr string) {
+	svc.proxyStateMu.Lock()
+	if svc.proxyState == nil {
+		svc.proxyState = make(map[string]revlabDeviceProxyState)
+	}
+	svc.proxyState[key] = revlabDeviceProxyState{Enabled: enabled, Addr: addr}
+	svc.proxyStateMu.Unlock()
+}
+
+func (svc *revlabService) getDeviceProxyState(key string) revlabDeviceProxyState {
+	svc.proxyStateMu.RLock()
+	st := svc.proxyState[key]
+	svc.proxyStateMu.RUnlock()
+	return st
+}
+
+func (svc *revlabService) controlStateJSON(key string, st revlabstream.ControlState) revlabControlStateJSON {
+	ps := svc.getDeviceProxyState(key)
+	return revlabControlStateJSON{
+		ControlState: st,
+		ProxyEnabled: ps.Enabled,
+		ProxyAddr:    ps.Addr,
+	}
+}
+
+func (svc *revlabService) stopHostStreamBridge(key string) {
+	svc.bridgeMu.Lock()
+	b, ok := svc.bridges[key]
+	if ok {
+		delete(svc.bridges, key)
+	}
+	svc.bridgeMu.Unlock()
+	if ok && b != nil && b.cancel != nil {
+		b.cancel()
+	}
 }
 
 type revlabBridge struct {
@@ -248,7 +300,8 @@ func (s *Server) registerRevlabRoutes(mux *apiMux) {
 	handle("GET /api/revlab/catalog", s.revlabCatalog)
 	handle("GET /api/revlab/targets", s.revlabListTargets)
 	handle("POST /api/revlab/targets/upload", s.revlabUploadSample)
-	// Project workbench: edit/delete a project, launch tasks from it, list its tasks.
+	// Project workbench: inspect/edit/delete a project, launch tasks from it, list its tasks.
+	handle("GET /api/revlab/targets/{id}", s.revlabGetTarget)
 	handle("PATCH /api/revlab/targets/{id}", s.revlabPatchTarget)
 	handle("DELETE /api/revlab/targets/{id}", s.revlabDeleteTarget)
 	handle("POST /api/revlab/targets/{id}/launch-task", s.revlabLaunchTask)
@@ -432,6 +485,64 @@ func (s *Server) revlabListHosts(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"hosts": out})
 }
 
+var revlabCGNATPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
+func revlabIsInternalHeartbeatEndpoint(u *url.URL) bool {
+	host := strings.ToLower(strings.Trim(strings.TrimSpace(u.Hostname()), "[]"))
+	if host == "" {
+		return true
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		addr = addr.Unmap()
+		return addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || revlabCGNATPrefix.Contains(addr)
+	}
+	if host == "localhost" ||
+		strings.HasSuffix(host, ".localhost") ||
+		strings.HasSuffix(host, ".local") ||
+		strings.HasSuffix(host, ".internal") ||
+		!strings.Contains(host, ".") {
+		// Bare single-label names (e.g. "postgres", "redis", "artex", "revlab-static")
+		// resolve to internal Docker/Kubernetes service containers.
+		return true
+	}
+	return false
+}
+
+func (svc *revlabService) hasValidHostdTokenHeader(r *http.Request) bool {
+	if svc.hostdToken == "" || r == nil {
+		return false
+	}
+	for _, cand := range []string{
+		strings.TrimSpace(r.Header.Get("X-Revlab-Hostd-Token")),
+		strings.TrimSpace(r.Header.Get("X-Hostd-Token")),
+	} {
+		if cand != "" && subtle.ConstantTimeCompare([]byte(cand), []byte(svc.hostdToken)) == 1 {
+			return true
+		}
+	}
+	return false
+}
+
+func (svc *revlabService) checkHeartbeatEndpointAllowed(r *http.Request, endpoint string) error {
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return err
+	}
+	if !revlabIsInternalHeartbeatEndpoint(u) {
+		return nil
+	}
+	if svc.isConfiguredOrigin(u) {
+		return nil
+	}
+	if !svc.allowlist.empty() && svc.allowlist.matchesHost(u.Hostname(), revlabEffectivePort(u)) {
+		return nil
+	}
+	if svc.hasValidHostdTokenHeader(r) {
+		return nil
+	}
+	return fmt.Errorf("%w: internal/loopback/private/container heartbeat endpoint %q requires %s or registered hostd token", errRevlabEndpointRejected, u.Host, revlabHostAllowlistEnv)
+}
+
 func (s *Server) revlabHostHeartbeat(w http.ResponseWriter, r *http.Request) {
 	svc := s.revlabSvc()
 	var node revlab.HostNode
@@ -445,6 +556,10 @@ func (s *Server) revlabHostHeartbeat(w http.ResponseWriter, r *http.Request) {
 	rec, err := svc.hostRecordFromNode(node)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := svc.checkHeartbeatEndpointAllowed(r, rec.Endpoint); err != nil {
+		writeErr(w, http.StatusForbidden, err.Error())
 		return
 	}
 	if err := svc.store.UpsertHost(r.Context(), rec); err != nil {
@@ -466,18 +581,13 @@ func (s *Server) revlabProbeHost(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	endpoint := ""
-	switch {
-	case ok && rec.Endpoint != "":
-		endpoint, err = svc.validateHostdEndpoint(rec.Endpoint)
-		if err != nil {
-			writeErr(w, http.StatusBadGateway, err.Error())
-			return
-		}
-	case svc.hostdURL != "":
-		endpoint = svc.hostdURL
-	default:
-		writeErr(w, http.StatusNotFound, fmt.Sprintf("host %q not found and ARTEX_REVLAB_HOSTD_URL is not set", hostID))
+	if !ok || strings.TrimSpace(rec.Endpoint) == "" {
+		writeErr(w, http.StatusNotFound, fmt.Sprintf("host %q not found", hostID))
+		return
+	}
+	endpoint, err := svc.validateHostdEndpoint(rec.Endpoint)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
 	updated, err := svc.probeRemoteHost(r.Context(), endpoint)
@@ -496,18 +606,52 @@ func (s *Server) revlabListTargets(w http.ResponseWriter, r *http.Request) {
 			taskID = parsed
 		}
 	}
+	includeFixtures := queryTruthy(r.URL.Query().Get("include_fixtures"))
 	targets, err := svc.store.ListTargetsByTask(r.Context(), taskID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if !includeFixtures {
+		filtered := make([]revlabstore.TargetRecord, 0, len(targets))
+		for _, t := range targets {
+			if revlabIsE2EFixture(t) {
+				continue
+			}
+			filtered = append(filtered, t)
+		}
+		targets = filtered
+	}
+	projectID := revlabResearchProjectID(r)
+	if projectID != "" && !revlabToolProjectID.MatchString(projectID) {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("invalid project_id %q", projectID))
+		return
+	}
 	// Same list and order as before; each entry gains the project card fields.
-	out, err := s.revlabProjectSummaries(r.Context(), targets)
+	out, err := s.revlabProjectSummariesScoped(r.Context(), targets, projectID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"targets": out})
+}
+
+// GET /api/revlab/targets/{id}
+func (s *Server) revlabGetTarget(w http.ResponseWriter, r *http.Request) {
+	t, ok := s.revlabLoadTargetOr404(w, r)
+	if !ok {
+		return
+	}
+	projectID := revlabResearchProjectID(r)
+	if !s.revlabRequireProjectTargetBinding(w, r, projectID, t.ID) {
+		return
+	}
+	summaries, err := s.revlabProjectSummariesScoped(r.Context(), []revlabstore.TargetRecord{t}, projectID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, summaries[0])
 }
 
 // revlabUploadSample streams one multipart sample to disk.
@@ -638,6 +782,10 @@ func (s *Server) revlabUploadSample(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if found {
+		if revlabIsTestModeRequest(r) && !revlabIsE2EFixture(existing) {
+			writeErr(w, http.StatusForbidden, fmt.Sprintf("X-Revlab-Test-Mode: 1 refuses modifying non-fixture target %q", existing.ID))
+			return
+		}
 		rec, consumed, err := s.revlabAdoptDuplicate(r.Context(), existing, revlabSampleImport{
 			stagedPath: staged.path, filename: safeName, label: label, notes: notes, taskID: taskID,
 		})
@@ -666,21 +814,25 @@ func (s *Server) revlabUploadSample(w http.ResponseWriter, r *http.Request) {
 		kind = revlab.KindELF
 	}
 
+	meta := map[string]any{
+		"filename":          safeName,
+		"original_filename": revlabCleanText(staged.originalName, 256),
+		"size_bytes":        staged.size,
+		"notes":             notes,
+		"phase":             string(revlab.PhaseStaticTriage),
+	}
+	if revlabIsTestModeRequest(r) {
+		meta["is_e2e_fixture"] = true
+	}
 	rec := revlabstore.TargetRecord{
-		ID:       "tgt-" + staged.sha256[:12] + "-" + randomHex(4),
-		TaskID:   taskID,
-		Kind:     kind,
-		Platform: revlab.PlatformFor(kind),
-		SHA256:   staged.sha256,
-		Label:    label,
-		RelPath:  relPath,
-		Meta: map[string]any{
-			"filename":          safeName,
-			"original_filename": revlabCleanText(staged.originalName, 256),
-			"size_bytes":        staged.size,
-			"notes":             notes,
-			"phase":             string(revlab.PhaseStaticTriage),
-		},
+		ID:        "tgt-" + staged.sha256[:12] + "-" + randomHex(4),
+		TaskID:    taskID,
+		Kind:      kind,
+		Platform:  revlab.PlatformFor(kind),
+		SHA256:    staged.sha256,
+		Label:     label,
+		RelPath:   relPath,
+		Meta:      meta,
 		CreatedAt: time.Now().UTC(),
 	}
 	if err := svc.store.UpsertTarget(r.Context(), rec); err != nil {
@@ -707,7 +859,8 @@ func (s *Server) revlabRecordHits(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Hits []callgraph.DynamicHit `json:"hits"`
+		TaskID revlabFlexInt64        `json:"task_id"`
+		Hits   []callgraph.DynamicHit `json:"hits"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid hits payload: "+err.Error())
@@ -718,7 +871,7 @@ func (s *Server) revlabRecordHits(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Hits for never-uploaded targets would grow callgraph rows without bound.
-	exists, err := svc.store.TargetExists(r.Context(), targetID)
+	tRec, exists, err := svc.store.GetTargetByID(r.Context(), targetID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -726,6 +879,21 @@ func (s *Server) revlabRecordHits(w http.ResponseWriter, r *http.Request) {
 	if !exists {
 		writeErr(w, http.StatusNotFound, fmt.Sprintf("target %q not found; upload the sample before reporting hits", targetID))
 		return
+	}
+	explicitTaskID := int64(req.TaskID)
+	if explicitTaskID <= 0 {
+		explicitTaskID = revlabTaskHint(r)
+	}
+	hitTaskID, hitIntentID := revlabResolveTaskContext(r.Context(), explicitTaskID, &tRec)
+	if hitTaskID > 0 || hitIntentID > 0 {
+		for i := range req.Hits {
+			if req.Hits[i].TaskID == 0 && hitTaskID > 0 {
+				req.Hits[i].TaskID = hitTaskID
+			}
+			if req.Hits[i].IntentID == 0 && hitIntentID > 0 {
+				req.Hits[i].IntentID = hitIntentID
+			}
+		}
 	}
 	if err := svc.store.RecordDynamicHits(r.Context(), targetID, req.Hits); err != nil {
 		status := http.StatusInternalServerError
@@ -799,22 +967,23 @@ func (s *Server) revlabListDevices(w http.ResponseWriter, r *http.Request) {
 		}
 		for _, d := range results[i].devices {
 			key := revlabstream.DeviceKey(h.ID, d.ID)
-			ctrl := svc.hub.State(key)
+			ctrl := svc.controlStateJSON(key, svc.hub.State(key))
 			devices = append(devices, map[string]any{
-				"id":        d.ID,
-				"host_id":   h.ID,
-				"host_name": h.Name,
-				"host_os":   h.OS,
-				"name":      d.Name,
-				"kind":      d.Kind,
-				"platform":  d.Platform,
-				"abi":       d.ABI,
-				"online":    h.Online && results[i].live && d.Online,
-				"adb_addr":  d.ADBAddr,
-				"live":      results[i].live,
-				"width":     ctrl.Width,
-				"height":    ctrl.Height,
-				"control":   ctrl,
+				"id":            d.ID,
+				"host_id":       h.ID,
+				"host_name":     h.Name,
+				"host_os":       h.OS,
+				"name":          d.Name,
+				"kind":          d.Kind,
+				"platform":      d.Platform,
+				"abi":           d.ABI,
+				"online":        h.Online && results[i].live && d.Online,
+				"adb_addr":      d.ADBAddr,
+				"live":          results[i].live,
+				"width":         ctrl.Width,
+				"height":        ctrl.Height,
+				"proxy_enabled": ctrl.ProxyEnabled,
+				"control":       ctrl,
 			})
 		}
 	}
@@ -933,6 +1102,7 @@ func (s *Server) revlabDeviceControl(w http.ResponseWriter, r *http.Request) {
 			st.Running = true
 		})
 	case "stop":
+		svc.stopHostStreamBridge(key)
 		state, err = svc.hub.UpdateState(key, func(st *revlabstream.ControlState) {
 			st.Running = false
 		})
@@ -965,7 +1135,7 @@ func (s *Server) revlabDeviceControl(w http.ResponseWriter, r *http.Request) {
 		log.Printf("[revlab] persist device controller for %s: %v", key, err)
 	}
 
-	writeJSON(w, http.StatusOK, state)
+	writeJSON(w, http.StatusOK, svc.controlStateJSON(key, state))
 }
 
 func (s *Server) revlabDeviceInput(w http.ResponseWriter, r *http.Request) {
@@ -1060,18 +1230,32 @@ func (s *Server) revlabDeviceProxy(w http.ResponseWriter, r *http.Request) {
 		action = "set"
 	}
 	targetURL := fmt.Sprintf("%s/v1/devices/%s/proxy", endpoint, url.PathEscape(deviceID))
+	var hostdResp map[string]any
 	if err := svc.forwardJSON(r.Context(), http.MethodPost, targetURL, map[string]any{
 		"action": action,
 		"host":   "127.0.0.1",
 		"port":   8788,
-	}, nil); err != nil {
+	}, &hostdResp); err != nil {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"proxy_enabled": req.Enable,
-		"proxy_addr":    "127.0.0.1:8788",
-	})
+	effectiveAddr := "127.0.0.1:8788"
+	if p, ok := hostdResp["proxy"].(string); ok && strings.TrimSpace(p) != "" && req.Enable {
+		effectiveAddr = strings.TrimSpace(p)
+	}
+	key := revlabstream.DeviceKey(req.HostID, deviceID)
+	if req.Enable {
+		svc.setDeviceProxyState(key, true, effectiveAddr)
+	} else {
+		svc.setDeviceProxyState(key, false, "")
+	}
+	out := make(map[string]any, len(hostdResp)+2)
+	for k, v := range hostdResp {
+		out[k] = v
+	}
+	out["proxy_enabled"] = req.Enable
+	out["proxy_addr"] = effectiveAddr
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) revlabDeviceStream(w http.ResponseWriter, r *http.Request) {
@@ -2203,6 +2387,96 @@ func (s *Server) revlabProjectMeta(ctx context.Context, targetID string) (map[st
 	return nil, nil
 }
 
+// revlabReadResearchGoal resolves the target's research goal strictly scoped by
+// projectID: non-empty projectID reads meta["research_goals_by_project"][projectID]
+// (never leaking the unscoped goal or another project's goal), while empty
+// projectID reads the legacy unscoped meta["research_goal"].
+func revlabReadResearchGoal(meta, targetMeta map[string]any, projectID string) string {
+	projectID = strings.TrimSpace(projectID)
+	if projectID != "" {
+		if byProj, ok := meta["research_goals_by_project"].(map[string]any); ok {
+			if g, ok := byProj[projectID].(string); ok {
+				return g
+			}
+		}
+		if byProj, ok := targetMeta["research_goals_by_project"].(map[string]any); ok {
+			if g, ok := byProj[projectID].(string); ok {
+				return g
+			}
+		}
+		return ""
+	}
+	if g, ok := meta["research_goal"].(string); ok && g != "" {
+		return g
+	}
+	if g, ok := targetMeta["research_goal"].(string); ok && g != "" {
+		return g
+	}
+	return ""
+}
+
+// revlabUpdateResearchGoalMeta persists a target's research goal scoped by
+// projectID (using deep-cloned research_goals_by_project when projectID != ""
+// and legacy research_goal when projectID == "").
+func (s *Server) revlabUpdateResearchGoalMeta(ctx context.Context, targetID, projectID, goal string) (map[string]any, error) {
+	projectID = strings.TrimSpace(projectID)
+	unlock := revlabLockGraph("project-meta:" + targetID)
+	defer unlock()
+	cur, err := s.revlabProjectMeta(ctx, targetID)
+	if err != nil {
+		return nil, err
+	}
+	attrs := callgraph.DeepCopyMap(cur)
+	if attrs == nil {
+		attrs = make(map[string]any, 2)
+	}
+	changed := cur == nil
+	if projectID == "" {
+		if goal == "" {
+			if _, ok := attrs["research_goal"]; ok {
+				delete(attrs, "research_goal")
+				changed = true
+			}
+		} else if prev, _ := attrs["research_goal"].(string); prev != goal {
+			attrs["research_goal"] = goal
+			changed = true
+		}
+	} else {
+		var byProj map[string]any
+		if raw, ok := attrs["research_goals_by_project"].(map[string]any); ok && raw != nil {
+			byProj = callgraph.DeepCopyMap(raw)
+		} else {
+			byProj = make(map[string]any, 1)
+		}
+		if goal == "" {
+			if _, ok := byProj[projectID]; ok {
+				delete(byProj, projectID)
+				changed = true
+			}
+		} else if prev, _ := byProj[projectID].(string); prev != goal {
+			byProj[projectID] = goal
+			changed = true
+		}
+		if len(byProj) == 0 {
+			delete(attrs, "research_goals_by_project")
+		} else {
+			attrs["research_goals_by_project"] = byProj
+		}
+	}
+	if !changed {
+		return attrs, nil
+	}
+	attrs["updated_at"] = time.Now().UTC().Format(time.RFC3339)
+	err = s.revlabSvc().store.UpsertEntities(ctx, []revlabstore.EntityRecord{{
+		ID:       revlabProjectMetaEntityID(targetID),
+		TargetID: targetID,
+		Kind:     revlabstore.ProjectMetaEntityKind,
+		Name:     revlabstore.ProjectMetaName,
+		Attrs:    attrs,
+	}})
+	return attrs, err
+}
+
 // revlabUpdateProjectMeta merges set into project_meta: a non-empty value
 // overwrites, an empty value clears the key. Keys are device_id, host_id,
 // package_name.
@@ -2213,9 +2487,9 @@ func (s *Server) revlabUpdateProjectMeta(ctx context.Context, targetID string, s
 	if err != nil {
 		return nil, err
 	}
-	attrs := make(map[string]any, len(cur)+len(set)+1)
-	for k, v := range cur {
-		attrs[k] = v
+	attrs := callgraph.DeepCopyMap(cur)
+	if attrs == nil {
+		attrs = make(map[string]any, len(set)+1)
 	}
 	changed := cur == nil
 	for k, v := range set {
@@ -2610,6 +2884,10 @@ func revlabActiveTask(tasks []revlabLinkedTask) (string, string) {
 // a constant number of store queries (entities, graph counts) plus one task
 // list, whatever the number of targets.
 func (s *Server) revlabProjectSummaries(ctx context.Context, targets []revlabstore.TargetRecord) ([]map[string]any, error) {
+	return s.revlabProjectSummariesScoped(ctx, targets, "")
+}
+
+func (s *Server) revlabProjectSummariesScoped(ctx context.Context, targets []revlabstore.TargetRecord, projectID string) ([]map[string]any, error) {
 	out := make([]map[string]any, 0, len(targets))
 	if len(targets) == 0 {
 		return out, nil
@@ -2645,7 +2923,7 @@ func (s *Server) revlabProjectSummaries(ctx context.Context, targets []revlabsto
 	}
 	idx := s.revlabBuildTaskIndex()
 	for _, t := range targets {
-		summary := revlabProjectSummary(t, metaByTarget[t.ID], counts[t.ID], idx.linked(t, linksByTarget[t.ID]))
+		summary := revlabProjectSummaryScoped(t, metaByTarget[t.ID], counts[t.ID], idx.linked(t, linksByTarget[t.ID]), projectID)
 		rc := researchCounts[t.ID]
 		summary["research_line_count"] = rc.Lines
 		summary["research_entry_count"] = rc.Entries
@@ -2656,6 +2934,10 @@ func (s *Server) revlabProjectSummaries(ctx context.Context, targets []revlabsto
 }
 
 func revlabProjectSummary(t revlabstore.TargetRecord, meta map[string]any, c revlabstore.GraphCounts, tasks []revlabLinkedTask) map[string]any {
+	return revlabProjectSummaryScoped(t, meta, c, tasks, "")
+}
+
+func revlabProjectSummaryScoped(t revlabstore.TargetRecord, meta map[string]any, c revlabstore.GraphCounts, tasks []revlabLinkedTask, projectID string) map[string]any {
 	out := revlabTargetJSON(t)
 	pick := func(metaKey, legacyKey string) string {
 		if v, _ := meta[metaKey].(string); v != "" {
@@ -2667,7 +2949,7 @@ func revlabProjectSummary(t revlabstore.TargetRecord, meta map[string]any, c rev
 	out["device_id"] = pick("device_id", "source_device_id")
 	out["host_id"] = pick("host_id", "source_host_id")
 	out["package_name"] = pick("package_name", "package")
-	if goal, _ := meta["research_goal"].(string); goal != "" {
+	if goal := revlabReadResearchGoal(meta, t.Meta, projectID); goal != "" {
 		out["research_goal"] = goal
 	}
 	out["node_count"] = c.Nodes
@@ -2696,6 +2978,10 @@ func (s *Server) revlabLoadTargetOr404(w http.ResponseWriter, r *http.Request) (
 	}
 	if !ok {
 		writeErr(w, http.StatusNotFound, fmt.Sprintf("project %q not found (deleted or never imported)", id))
+		return revlabstore.TargetRecord{}, false
+	}
+	if revlabIsTestModeRequest(r) && revlabIsWriteMethod(r.Method) && !revlabIsE2EFixture(t) {
+		writeErr(w, http.StatusForbidden, fmt.Sprintf("X-Revlab-Test-Mode: 1 refuses writes against non-fixture target %q", id))
 		return revlabstore.TargetRecord{}, false
 	}
 	return t, true
@@ -2751,6 +3037,19 @@ func (s *Server) revlabDeleteTarget(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if !queryTruthy(r.URL.Query().Get("force")) {
+		excludeProject := strings.TrimSpace(r.URL.Query().Get("project_id"))
+		hasRefs, refErr := svc.store.HasOtherProjectReferences(r.Context(), t.ID, excludeProject)
+		if refErr != nil {
+			writeErr(w, http.StatusInternalServerError, "check business project references: "+refErr.Error())
+			return
+		}
+		if hasRefs {
+			writeErr(w, http.StatusConflict, fmt.Sprintf("target %q is still referenced by one or more business projects; detach it first or pass force=1", t.ID))
+			return
+		}
+	}
+
 	samplePath := svc.revlabUnboundUploadPath(t)
 	deleted, err := svc.store.DeleteTarget(r.Context(), t.ID)
 	if err != nil {
@@ -2762,6 +3061,11 @@ func (s *Server) revlabDeleteTarget(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	svc.cleanupTargetEvents(t.ID)
+	if decompDir := revlabDecompiledDir(svc.baseDataDir(), t.ID); decompDir != "" {
+		if rmErr := os.RemoveAll(decompDir); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			log.Printf("[revlab] target %s deleted but decompiled dir %s could not be removed: %v", t.ID, decompDir, rmErr)
+		}
+	}
 	fileRemoved := false
 	if samplePath != "" {
 		stillUsed := false
@@ -2835,7 +3139,11 @@ func (s *Server) revlabPatchTarget(w http.ResponseWriter, r *http.Request) {
 	defer unlock()
 	// Re-read under the lock so a concurrent re-import's metadata survives.
 	t, ok, err := svc.store.GetTargetByID(r.Context(), t.ID)
-	if err != nil || !ok {
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !ok {
 		writeErr(w, http.StatusNotFound, fmt.Sprintf("project %q not found (deleted concurrently)", r.PathValue("id")))
 		return
 	}
@@ -2902,9 +3210,17 @@ func (s *Server) revlabLaunchTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Serialize preparation with project deletion, including the interval
-	// between creating the task and publishing its project link.
+	// between creating the task and publishing its project link, then release
+	// the sample lock BEFORE any network upload to hostd.
 	unlockSample := revlabLockSample(t.SHA256)
-	defer unlockSample()
+	sampleLocked := true
+	releaseSampleLock := func() {
+		if sampleLocked {
+			sampleLocked = false
+			unlockSample()
+		}
+	}
+	defer releaseSampleLock()
 	t, ok = s.revlabLoadTargetOr404(w, r)
 	if !ok {
 		return
@@ -2958,13 +3274,16 @@ func (s *Server) revlabLaunchTask(w http.ResponseWriter, r *http.Request) {
 		failPreparation("workspace preparation", err)
 		return
 	}
-	var warnings []string
-	if warn := s.revlabSyncSampleToHostd(r.Context(), hostID, taskNum, gotRel); warn != "" {
-		warnings = append(warnings, warn)
-	}
 	if err := s.revlabLinkTask(r.Context(), t.ID, taskNum, "launch-task"); err != nil {
 		failPreparation("project association", err)
 		return
+	}
+	// Release the per-sample mutex before network I/O so large hostd uploads
+	// never block unrelated target mutations.
+	releaseSampleLock()
+	var warnings []string
+	if warn := s.revlabSyncSampleToHostd(r.Context(), hostID, taskNum, gotRel); warn != "" {
+		warnings = append(warnings, warn)
 	}
 	if req.DeviceID != "" || req.HostID != "" {
 		set := map[string]string{}
@@ -3032,8 +3351,8 @@ func revlabBuildLaunchSpec(t revlabstore.TargetRecord, name, desc, goal, rel, de
 			fmt.Fprintf(&b, "\n绑定设备: %s", deviceID)
 		}
 	}
-	fmt.Fprintf(&b, "\n\n[执行提示] 先调用 revlab_callgraph_analyze_static（target_id=%s）生成调用图骨架，并用 revlab_symbols_query 读取人工已复核符号名；"+
-		"分析结论用 revlab_callgraph_upsert 实时回写（flows[].steps 传字符串数组），关键事实/检查点用 revlab_research_append 记入研究线。"+
+	fmt.Fprintf(&b, "\n\n[执行提示] 先调用 revlab_callgraph_summary（target_id=%s）检查已有调用图、模块与防护态势；若尚未建立骨架再调用 revlab_callgraph_analyze_static，并用 revlab_symbols_query 读取人工已复核符号名、revlab_structs_query 读取已有结构体；"+
+		"分析结论用 revlab_callgraph_upsert 实时回写（flows[].steps 传字符串数组），发现的二进制结构体/协议头/TLV/Protobuf 字段用 revlab_struct_upsert 持久化（可附 sample_hex 即时解码校验），关键事实/检查点用 revlab_research_append 记入研究线。"+
 		"Native 汇编/反编译可优先使用 hostd 的 revlab_neverd_analyze（高速 disasm/decompile/funcs/callgraph）配合 IDA/Ghidra；"+
 		"需要设备操作、Frida/动态调试或 revlab-static 容器工具时，先执行 Skill(\"revlab-hybrid-orchestrator\") 或用 ToolSearch 解锁 revlab-hostd 与 revlab-static 工具。", t.ID)
 	b.WriteString("\n\n[路径规则]\n" +
@@ -3079,9 +3398,18 @@ func (s *Server) revlabTargetTasks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	linked := s.revlabBuildTaskIndex().linked(t, links)
+	subgraphStats, _ := svc.store.CountTaskSubgraphStats(r.Context(), t.ID)
 	out := make([]map[string]any, 0, len(linked))
 	for _, lt := range linked {
 		item := map[string]any{"id": lt.ID, "linked_via": lt.Via, "status": ""}
+		if tid, pErr := strconv.ParseInt(lt.ID, 10, 64); pErr == nil && tid > 0 {
+			st := subgraphStats[tid]
+			item["subgraph_node_count"] = st.Nodes
+			item["subgraph_edge_count"] = st.Edges
+		} else {
+			item["subgraph_node_count"] = 0
+			item["subgraph_edge_count"] = 0
+		}
 		if d := lt.DTO; d != nil {
 			item["name"] = d.Name
 			item["status"] = d.Status

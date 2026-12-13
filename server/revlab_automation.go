@@ -16,7 +16,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -27,7 +26,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
-	"os"
+	"path"
 	"regexp"
 	"sort"
 	"strconv"
@@ -40,12 +39,13 @@ import (
 )
 
 const (
-	// revlabHostdSyncMaxBytes caps automatic POST /v1/workspace/sync uploads
-	// (matching hostd's 64 MiB sync limit and avoiding OOM on huge samples).
-	revlabHostdSyncMaxBytes = 64 << 20
-	revlabHostdSyncTimeout  = 15 * time.Second
+	// revlabHostdSyncMaxBytes caps automatic POST /v1/workspace/upload streams
+	// (matching revlabMaxUploadBytes = 256 MiB without buffering/base64 OOM).
+	revlabHostdSyncMaxBytes = revlabMaxUploadBytes
+	revlabHostdSyncTimeout  = 2 * time.Minute
 
 	revlabFridaEnsureTimeout    = 90 * time.Second
+	revlabMinDynamicTraceS      = 3
 	revlabDefaultDynamicTraceS  = 10
 	revlabMaxDynamicTraceS      = 60
 	revlabDynamicTraceOverheadS = 35
@@ -79,8 +79,9 @@ var (
 	}
 )
 
-// revlabSyncSampleToHostd best-effort pushes a newly materialized task sample
-// to the bound (or first online) revlab-hostd workspace via POST /v1/workspace/sync.
+// revlabSyncSampleToHostd best-effort streams a newly materialized task sample
+// to the bound (or first online) revlab-hostd workspace via POST /v1/workspace/upload
+// up to 256 MiB without base64 JSON memory amplification.
 // Returns a non-empty warning string when a sync was attempted and skipped/failed;
 // returns "" on success or when no online hostd node is available.
 func (s *Server) revlabSyncSampleToHostd(ctx context.Context, hostID string, taskNum int64, relPath string) string {
@@ -99,52 +100,47 @@ func (s *Server) revlabSyncSampleToHostd(ctx context.Context, hostID string, tas
 		log.Printf("[revlab] task #%d: skip hostd sample sync (%s): %v", taskNum, hostLabel, err)
 		return fmt.Sprintf("hostd sample sync skipped (cannot locate local sample): %v", err)
 	}
-	info, err := os.Stat(localPath)
-	if err != nil {
-		log.Printf("[revlab] task #%d: skip hostd sample sync (%s): stat %s: %v", taskNum, hostLabel, localPath, err)
-		return fmt.Sprintf("hostd sample sync skipped (stat failed): %v", err)
-	}
-	if info.Size() > revlabHostdSyncMaxBytes {
-		msg := fmt.Sprintf("hostd sample sync skipped: %s is %.1f MiB (limit 64 MiB); sync manually if hostd tools need it",
-			cleanRel, float64(info.Size())/(1024*1024))
-		log.Printf("[revlab] task #%d: %s", taskNum, msg)
-		return msg
-	}
-
-	f, err := os.Open(localPath)
+	f, info, err := revlabOpenRegularNoFollow(localPath)
 	if err != nil {
 		log.Printf("[revlab] task #%d: skip hostd sample sync (%s): open %s: %v", taskNum, hostLabel, localPath, err)
 		return fmt.Sprintf("hostd sample sync skipped (open failed): %v", err)
 	}
-	data, readErr := io.ReadAll(io.LimitReader(f, revlabHostdSyncMaxBytes+1))
-	_ = f.Close()
-	if readErr != nil {
-		log.Printf("[revlab] task #%d: skip hostd sample sync (%s): read %s: %v", taskNum, hostLabel, localPath, readErr)
-		return fmt.Sprintf("hostd sample sync skipped (read failed): %v", readErr)
-	}
-	if int64(len(data)) > revlabHostdSyncMaxBytes {
-		msg := fmt.Sprintf("hostd sample sync skipped: %s exceeds 64 MiB sync limit; sync manually if hostd tools need it", cleanRel)
+	defer f.Close()
+
+	if info.Size() > revlabHostdSyncMaxBytes {
+		msg := fmt.Sprintf("hostd sample sync skipped: %s is %.1f MiB (limit %d MiB); sync manually if hostd tools need it",
+			cleanRel, float64(info.Size())/(1024*1024), revlabHostdSyncMaxBytes>>20)
 		log.Printf("[revlab] task #%d: %s", taskNum, msg)
 		return msg
 	}
 
-	sum := sha256.Sum256(data)
-	shaHex := hex.EncodeToString(sum[:])
-	payload, err := json.Marshal(map[string]any{
-		"task_id":        strconv.FormatInt(taskNum, 10),
-		"rel_path":       cleanRel,
-		"content_base64": base64.StdEncoding.EncodeToString(data),
-		"sha256":         shaHex,
-	})
-	if err != nil {
-		return fmt.Sprintf("hostd sample sync skipped (encode payload): %v", err)
+	h := sha256.New()
+	actualSize, hashErr := io.Copy(h, io.LimitReader(f, revlabHostdSyncMaxBytes+1))
+	if hashErr != nil {
+		log.Printf("[revlab] task #%d: skip hostd sample sync (%s): hash %s: %v", taskNum, hostLabel, localPath, hashErr)
+		return fmt.Sprintf("hostd sample sync skipped (hash failed): %v", hashErr)
+	}
+	if actualSize > revlabHostdSyncMaxBytes {
+		msg := fmt.Sprintf("hostd sample sync skipped: %s exceeds %d MiB sync limit; sync manually if hostd tools need it", cleanRel, revlabHostdSyncMaxBytes>>20)
+		log.Printf("[revlab] task #%d: %s", taskNum, msg)
+		return msg
+	}
+	if _, seekErr := f.Seek(0, io.SeekStart); seekErr != nil {
+		log.Printf("[revlab] task #%d: skip hostd sample sync (%s): seek %s: %v", taskNum, hostLabel, localPath, seekErr)
+		return fmt.Sprintf("hostd sample sync skipped (seek failed): %v", seekErr)
+	}
+	shaHex := hex.EncodeToString(h.Sum(nil))
+	q := url.Values{
+		"task_id":  {strconv.FormatInt(taskNum, 10)},
+		"rel_path": {cleanRel},
+		"sha256":   {shaHex},
 	}
 
 	syncCtx, cancel := context.WithTimeout(ctx, revlabHostdSyncTimeout)
 	defer cancel()
 	status, body, err := svc.callHostd(
 		syncCtx, svc.streamClient, http.MethodPost, endpoint,
-		"/v1/workspace/sync", bytes.NewReader(payload), "application/json", int64(len(payload)),
+		"/v1/workspace/upload?"+q.Encode(), io.LimitReader(f, actualSize), "application/octet-stream", actualSize,
 	)
 	if err != nil {
 		log.Printf("[revlab] task #%d: sync sample %s to hostd %s failed: %v", taskNum, cleanRel, hostLabel, err)
@@ -155,7 +151,7 @@ func (s *Server) revlabSyncSampleToHostd(ctx context.Context, hostID string, tas
 		log.Printf("[revlab] task #%d: sync sample %s to hostd %s returned HTTP %d: %s", taskNum, cleanRel, hostLabel, status, errText)
 		return fmt.Sprintf("hostd sample sync to %s failed (HTTP %d): %s", hostLabel, status, errText)
 	}
-	log.Printf("[revlab] task #%d: synced sample %s (%d bytes, sha256=%s) to hostd %s", taskNum, cleanRel, len(data), shaHex[:12], hostLabel)
+	log.Printf("[revlab] task #%d: streamed sample %s (%d bytes, sha256=%s) to hostd %s", taskNum, cleanRel, actualSize, shaHex[:12], hostLabel)
 	return ""
 }
 
@@ -294,7 +290,7 @@ func (s *Server) revlabDeviceFridaEnsure(w http.ResponseWriter, r *http.Request)
 		bytes.NewReader(payload), "application/json", int64(len(payload)),
 	)
 	hostLabel := firstNonEmpty(hostID, endpoint)
-	if err == nil && status == http.StatusNotFound {
+	if err == nil && status == http.StatusNotFound && !revlabIsStructuredJSONError(body) {
 		writeErr(w, http.StatusNotImplemented, fmt.Sprintf("host %s does not support POST /v1/devices/%s/frida/ensure (HTTP 404): upgrade revlab-hostd", hostLabel, deviceID))
 		return
 	}
@@ -302,6 +298,18 @@ func (s *Server) revlabDeviceFridaEnsure(w http.ResponseWriter, r *http.Request)
 		body = revlabAnnotate(body, map[string]any{"host_id": hostID})
 	}
 	revlabRelay(w, hostLabel, status, body, err)
+}
+
+// revlabIsStructuredJSONError reports whether body is a valid JSON object
+// (e.g. hostd's structured {"error": ...} response), as opposed to Go
+// ServeMux's plain-text "404 page not found" returned by an older hostd.
+func revlabIsStructuredJSONError(body []byte) bool {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) < 2 || trimmed[0] != '{' || !json.Valid(trimmed) {
+		return false
+	}
+	var obj map[string]any
+	return json.Unmarshal(trimmed, &obj) == nil && len(obj) > 0
 }
 
 // --- One-click dynamic trace + call-graph write-back ---
@@ -333,6 +341,7 @@ type revlabHostdTraceHit struct {
 	Count        int64    `json:"count,omitempty"`
 	Samples      []string `json:"samples,omitempty"`
 	SampleArgs   string   `json:"sample_args,omitempty"`
+	SampleRet    string   `json:"sample_ret,omitempty"`
 	TraceSamples []any    `json:"trace_samples,omitempty"`
 	Args         []string `json:"args,omitempty"`
 	Ret          string   `json:"ret,omitempty"`
@@ -340,17 +349,21 @@ type revlabHostdTraceHit struct {
 }
 
 type revlabHostdTraceResponse struct {
-	DiffPhase    string                `json:"diff_phase,omitempty"`
-	OK           bool                  `json:"ok"`
-	DeviceID     string                `json:"device_id,omitempty"`
-	Package      string                `json:"package,omitempty"`
-	PID          int                   `json:"pid,omitempty"`
-	FridaStarted bool                  `json:"frida_started,omitempty"`
-	HookedCount  int                   `json:"hooked_count,omitempty"`
-	DurationMs   int64                 `json:"duration_ms,omitempty"`
-	Hits         []revlabHostdTraceHit `json:"hits"`
-	Error        string                `json:"error,omitempty"`
-	Message      string                `json:"message,omitempty"`
+	DiffPhase       string                `json:"diff_phase,omitempty"`
+	OK              bool                  `json:"ok"`
+	DeviceID        string                `json:"device_id,omitempty"`
+	Package         string                `json:"package,omitempty"`
+	PID             int                   `json:"pid,omitempty"`
+	FridaStarted    bool                  `json:"frida_started,omitempty"`
+	HookedCount     int                   `json:"hooked_count,omitempty"`
+	DurationMs      int64                 `json:"duration_ms,omitempty"`
+	Hits            []revlabHostdTraceHit `json:"hits"`
+	SkippedTargets  []any                 `json:"skipped_targets,omitempty"`
+	Warnings        []string              `json:"warnings,omitempty"`
+	JavaBridgeReady bool                  `json:"java_bridge_ready"`
+	JavaHookedCount int                   `json:"java_hooked_count,omitempty"`
+	Error           string                `json:"error,omitempty"`
+	Message         string                `json:"message,omitempty"`
 }
 
 type revlabDynamicTraceHitOut struct {
@@ -365,13 +378,14 @@ func (s *Server) revlabTargetDynamicTrace(w http.ResponseWriter, r *http.Request
 	svc := s.revlabSvc()
 
 	var req struct {
-		HostID          string `json:"host_id"`
-		DeviceID        string `json:"device_id"`
-		Package         string `json:"package"`
-		Mode            string `json:"mode"`
-		DiffPhase       string `json:"diff_phase"`
-		DurationSec     int    `json:"duration_sec"`
-		LaunchIfStopped *bool  `json:"launch_if_stopped"`
+		HostID          string          `json:"host_id"`
+		DeviceID        string          `json:"device_id"`
+		Package         string          `json:"package"`
+		Mode            string          `json:"mode"`
+		DiffPhase       string          `json:"diff_phase"`
+		DurationSec     int             `json:"duration_sec"`
+		LaunchIfStopped *bool           `json:"launch_if_stopped"`
+		TaskID          revlabFlexInt64 `json:"task_id"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 8192)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
 		writeErr(w, http.StatusBadRequest, "invalid dynamic-trace JSON: "+err.Error())
@@ -408,16 +422,13 @@ func (s *Server) revlabTargetDynamicTrace(w http.ResponseWriter, r *http.Request
 			return
 		}
 	}
-	if req.DurationSec < 0 {
-		writeErr(w, http.StatusBadRequest, "duration_sec must be a positive integer")
-		return
-	}
 	durationSec := req.DurationSec
 	if durationSec == 0 {
 		durationSec = revlabDefaultDynamicTraceS
 	}
-	if durationSec > revlabMaxDynamicTraceS {
-		durationSec = revlabMaxDynamicTraceS
+	if durationSec < revlabMinDynamicTraceS || durationSec > revlabMaxDynamicTraceS {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("duration_sec must be between %d and %d", revlabMinDynamicTraceS, revlabMaxDynamicTraceS))
+		return
 	}
 	launchIfStopped := true
 	if req.LaunchIfStopped != nil {
@@ -496,7 +507,7 @@ func (s *Server) revlabTargetDynamicTrace(w http.ResponseWriter, r *http.Request
 		"/v1/devices/"+url.PathEscape(deviceID)+"/frida/trace",
 		bytes.NewReader(payload), "application/json", int64(len(payload)),
 	)
-	if err == nil && status == http.StatusNotFound {
+	if err == nil && status == http.StatusNotFound && !revlabIsStructuredJSONError(body) {
 		writeErr(w, http.StatusNotImplemented, fmt.Sprintf("host %s does not support POST /v1/devices/%s/frida/trace (HTTP 404): upgrade revlab-hostd", hostLabel, deviceID))
 		return
 	}
@@ -515,8 +526,14 @@ func (s *Server) revlabTargetDynamicTrace(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	explicitTaskID := int64(req.TaskID)
+	if explicitTaskID <= 0 {
+		explicitTaskID = revlabTaskHint(r)
+	}
+	traceTaskID, traceIntentID := revlabResolveTaskContext(r.Context(), explicitTaskID, &t)
+
 	// (f) Persist dynamic hits and redacted trace_samples into the target call graph.
-	hitsOut, totalHits, crossFlowUpdated, crossFlowID, err := s.revlabApplyDynamicTraceHits(r.Context(), t.ID, deviceID, hostdResp.Hits)
+	hitsOut, totalHits, crossFlowUpdated, crossFlowID, err := s.revlabApplyDynamicTraceHits(r.Context(), t.ID, deviceID, traceTaskID, traceIntentID, hostdResp.Hits)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "persist dynamic trace hits: "+err.Error())
 		return
@@ -529,18 +546,29 @@ func (s *Server) revlabTargetDynamicTrace(w http.ResponseWriter, r *http.Request
 
 	// (g) Return structured summary.
 	resp := map[string]any{
-		"ok":            true,
-		"target_id":     t.ID,
-		"host_id":       hostID,
-		"device_id":     deviceID,
-		"package":       pkg,
-		"pid":           hostdResp.PID,
-		"frida_started": hostdResp.FridaStarted,
-		"hooked_count":  hostdResp.HookedCount,
-		"hit_nodes":     len(hitsOut),
-		"total_hits":    totalHits,
-		"duration_ms":   durationMs,
-		"hits":          hitsOut,
+		"ok":                true,
+		"target_id":         t.ID,
+		"host_id":           hostID,
+		"device_id":         deviceID,
+		"package":           pkg,
+		"pid":               hostdResp.PID,
+		"frida_started":     hostdResp.FridaStarted,
+		"hooked_count":      hostdResp.HookedCount,
+		"java_bridge_ready": hostdResp.JavaBridgeReady,
+		"java_hooked_count": hostdResp.JavaHookedCount,
+		"hit_nodes":         len(hitsOut),
+		"total_hits":        totalHits,
+		"duration_ms":       durationMs,
+		"hits":              hitsOut,
+	}
+	if traceTaskID > 0 {
+		resp["task_id"] = traceTaskID
+	}
+	if len(hostdResp.Warnings) > 0 {
+		resp["warnings"] = hostdResp.Warnings
+	}
+	if len(hostdResp.SkippedTargets) > 0 {
+		resp["skipped_targets"] = hostdResp.SkippedTargets
 	}
 	if req.Mode != "" {
 		resp["mode"] = req.Mode
@@ -552,20 +580,33 @@ func (s *Server) revlabTargetDynamicTrace(w http.ResponseWriter, r *http.Request
 		resp["cross_flows_updated"] = true
 		resp["cross_flow_id"] = crossFlowID
 	}
+	eventPayload := map[string]any{
+		"device_id":         deviceID,
+		"package":           pkg,
+		"mode":              firstNonEmpty(req.Mode, "attach"),
+		"diff_phase":        firstNonEmpty(hostdResp.DiffPhase, req.DiffPhase),
+		"hit_nodes":         len(hitsOut),
+		"total_hits":        totalHits,
+		"duration_ms":       durationMs,
+		"hooked_count":      hostdResp.HookedCount,
+		"java_bridge_ready": hostdResp.JavaBridgeReady,
+		"java_hooked_count": hostdResp.JavaHookedCount,
+	}
+	if traceTaskID > 0 {
+		eventPayload["task_id"] = traceTaskID
+	}
+	if len(hostdResp.Warnings) > 0 {
+		eventPayload["warnings"] = hostdResp.Warnings
+	}
+	if len(hostdResp.SkippedTargets) > 0 {
+		eventPayload["skipped_targets"] = hostdResp.SkippedTargets
+	}
 	s.revlabEmitEvent(r.Context(), revlabstore.TimelineEvent{
 		TargetID: t.ID,
 		Kind:     "dynamic_trace",
 		Title:    fmt.Sprintf("Dynamic trace completed on %s (%d hit nodes)", pkg, len(hitsOut)),
 		Summary:  fmt.Sprintf("total_hits=%d duration_ms=%d mode=%s diff_phase=%s", totalHits, durationMs, firstNonEmpty(req.Mode, "attach"), firstNonEmpty(hostdResp.DiffPhase, req.DiffPhase, "none")),
-		Payload: map[string]any{
-			"device_id":   deviceID,
-			"package":     pkg,
-			"mode":        firstNonEmpty(req.Mode, "attach"),
-			"diff_phase":  firstNonEmpty(hostdResp.DiffPhase, req.DiffPhase),
-			"hit_nodes":   len(hitsOut),
-			"total_hits":  totalHits,
-			"duration_ms": durationMs,
-		},
+		Payload:  eventPayload,
 	})
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -694,6 +735,90 @@ func revlabLooksLikeAndroidPackage(s string) bool {
 	return true
 }
 
+var revlabNonHookableNodePrefixes = []string{
+	"dex:", "entry:", "sink:", "ui:", "pkg:", "module:", "lib:", "apk:", "manifest:", "cluster:", "gap:", "container:", "file:", "asset:",
+}
+
+func revlabIsHookableTraceNode(n callgraph.Node) bool {
+	id := strings.TrimSpace(n.ID)
+	name := strings.TrimSpace(n.Name)
+	if id == "" || name == "" {
+		return false
+	}
+	lowID := strings.ToLower(id)
+	for _, pref := range revlabNonHookableNodePrefixes {
+		if strings.HasPrefix(lowID, pref) {
+			return false
+		}
+	}
+	if revlabMetaBool(n.Meta, "is_container") || revlabMetaBool(n.Meta, "synthetic") {
+		return false
+	}
+	lowName := strings.ToLower(name)
+	if lowName == "<clinit>" || strings.Contains(lowName, ".<clinit>") || strings.HasSuffix(lowName, "-><clinit>") {
+		return false
+	}
+	if strings.HasSuffix(lowName, ".dex") || strings.HasSuffix(lowName, ".apk") || strings.HasSuffix(lowName, ".jar") || strings.HasSuffix(lowName, ".so") {
+		return false
+	}
+	return true
+}
+
+func revlabIsNativeModuleName(s string) bool {
+	low := strings.ToLower(strings.TrimSpace(s))
+	if low == "" || strings.HasPrefix(low, "l") && strings.HasSuffix(low, ";") {
+		return false
+	}
+	return strings.HasSuffix(low, ".so") || strings.HasSuffix(low, ".dylib") || strings.HasSuffix(low, ".dll") || strings.HasSuffix(low, ".exe") || strings.HasSuffix(low, ".elf")
+}
+
+func revlabExtractNativeModule(n callgraph.Node) string {
+	candidates := []string{
+		revlabMetaString(n.Meta, "module_name"),
+		n.Pkg,
+		n.FilePath,
+	}
+	if lowID := strings.TrimPrefix(strings.TrimPrefix(n.ID, "native:"), "pe_native:"); lowID != n.ID {
+		if bang := strings.IndexByte(lowID, '!'); bang > 0 {
+			candidates = append(candidates, lowID[:bang])
+		}
+	}
+	for _, c := range candidates {
+		c = strings.TrimSpace(c)
+		if c == "" {
+			continue
+		}
+		base := path.Base(strings.ReplaceAll(c, `\`, "/"))
+		if revlabIsNativeModuleName(base) {
+			return base
+		}
+	}
+	return ""
+}
+
+func revlabNormalizeDalvikClassName(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || revlabIsNativeModuleName(s) {
+		return ""
+	}
+	if strings.HasPrefix(s, "L") && strings.HasSuffix(s, ";") && len(s) > 2 {
+		s = strings.ReplaceAll(s[1:len(s)-1], "/", ".")
+	} else if strings.Contains(s, "/") && !strings.Contains(s, " ") {
+		s = strings.ReplaceAll(strings.TrimSuffix(strings.TrimPrefix(s, "L"), ";"), "/", ".")
+	}
+	return strings.TrimSpace(s)
+}
+
+func revlabIsNativeTraceNode(n callgraph.Node) bool {
+	if n.Lang == callgraph.LangNative || n.Lang == callgraph.LangPENative {
+		return true
+	}
+	if strings.HasPrefix(strings.ToLower(n.ID), "native:") || strings.HasPrefix(strings.ToLower(n.ID), "pe_native:") {
+		return true
+	}
+	return strings.HasPrefix(n.Name, "Java_") || n.Name == "JNI_OnLoad"
+}
+
 // revlabSelectTraceTargets picks up to limit high-value nodes from g across
 // entry / bridge / sink / native / app layers, giving each layer representation
 // before filling remaining slots in priority order.
@@ -715,7 +840,7 @@ func revlabSelectTraceTargets(g *callgraph.Graph, appPkg string, limit int) []re
 	}
 	buckets := make(map[callgraph.NodeLayer][]callgraph.Node, len(layerOrder))
 	for _, n := range nodes {
-		if strings.TrimSpace(n.ID) == "" || strings.TrimSpace(n.Name) == "" {
+		if !revlabIsHookableTraceNode(n) {
 			continue
 		}
 		layer := callgraph.InferLayer(n)
@@ -780,11 +905,24 @@ func revlabSelectTraceTargets(g *callgraph.Graph, appPkg string, limit int) []re
 
 	out := make([]revlabTraceTarget, 0, len(picked))
 	for _, n := range picked {
-		pkg := firstNonEmpty(n.Pkg, revlabMetaString(n.Meta, "class_name"), revlabMetaString(n.Meta, "module_name"))
+		isNative := revlabIsNativeTraceNode(n)
+		lang := string(n.Lang)
+		var pkg string
+		if isNative {
+			if lang == "" {
+				lang = string(callgraph.LangNative)
+			}
+			pkg = revlabExtractNativeModule(n)
+		} else {
+			if lang == "" {
+				lang = string(callgraph.LangJava)
+			}
+			pkg = revlabNormalizeDalvikClassName(firstNonEmpty(revlabMetaString(n.Meta, "class_name"), n.Pkg))
+		}
 		out = append(out, revlabTraceTarget{
 			NodeID: n.ID,
 			Name:   n.Name,
-			Lang:   string(n.Lang),
+			Lang:   lang,
 			Pkg:    pkg,
 			Addr:   n.Addr,
 		})
@@ -800,7 +938,7 @@ func revlabSelectTraceTargets(g *callgraph.Graph, appPkg string, limit int) []re
 //     nodes with HitCount > 0 so "dynamic_only=1" immediately shows them.
 //   - Best-effort upserts the cross-verification FeatureFlow entity linking
 //     dynamic hits with their 1-hop static callers/callees.
-func (s *Server) revlabApplyDynamicTraceHits(ctx context.Context, targetID, deviceID string, hits []revlabHostdTraceHit) ([]revlabDynamicTraceHitOut, int64, bool, string, error) {
+func (s *Server) revlabApplyDynamicTraceHits(ctx context.Context, targetID, deviceID string, taskID, intentID int64, hits []revlabHostdTraceHit) ([]revlabDynamicTraceHitOut, int64, bool, string, error) {
 	if len(hits) == 0 {
 		return []revlabDynamicTraceHitOut{}, 0, false, "", nil
 	}
@@ -918,6 +1056,15 @@ func (s *Server) revlabApplyDynamicTraceHits(ctx context.Context, targetID, devi
 		}
 		if node.Lang == "" && cleanLang != "" {
 			node.Lang = cleanLang
+		}
+		if taskID > 0 {
+			if node.SourceTaskID == 0 {
+				node.SourceTaskID = taskID
+			}
+			node.TaskIDs = callgraph.MergeInt64IDs(node.TaskIDs, nil, taskID)
+		}
+		if intentID > 0 {
+			node.IntentIDs = callgraph.MergeInt64IDs(node.IntentIDs, nil, intentID)
 		}
 
 		newSamples := revlabBuildTraceSamples(h, delta, deviceID, nowStr, nowUnixMs, &sampleSeq)
@@ -1255,8 +1402,9 @@ func revlabBuildTraceSamples(h revlabHostdTraceHit, delta int64, deviceID, nowSt
 		out = append(out, sample)
 	}
 
-	// Single args/sample_args/ret observation.
-	if len(out) == 0 && (len(h.Args) > 0 || strings.TrimSpace(h.SampleArgs) != "" || strings.TrimSpace(h.Ret) != "") {
+	// Single args/sample_args/sample_ret/ret observation.
+	retRaw := firstNonEmpty(strings.TrimSpace(h.SampleRet), strings.TrimSpace(h.Ret))
+	if len(out) == 0 && (len(h.Args) > 0 || strings.TrimSpace(h.SampleArgs) != "" || retRaw != "") {
 		args := make([]string, 0, len(h.Args)+1)
 		for _, a := range h.Args {
 			if len(args) >= 8 {
@@ -1277,7 +1425,7 @@ func revlabBuildTraceSamples(h revlabHostdTraceHit, delta int64, deviceID, nowSt
 		if len(args) > 0 {
 			sample["args"] = args
 		}
-		if ret := revlabRedactTraceText(h.Ret, revlabMaxTraceSampleStrLen); ret != "" {
+		if ret := revlabRedactTraceText(retRaw, revlabMaxTraceSampleStrLen); ret != "" {
 			sample["ret"] = ret
 		}
 		if h.Thread != "" {

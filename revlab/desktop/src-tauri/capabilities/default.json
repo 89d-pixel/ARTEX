@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Minimal capability for ARTEX RevLab desktop shell: main window controls, system tray, and embedded revlab-hostd sidecar execution.",
+  "description": "Minimal capability for ARTEX RevLab desktop shell: main window controls and system tray only. Sidecar execution is strictly confined to Rust backend commands.",
   "windows": [
     "main"
   ],
@@ -11,27 +11,6 @@
     "core:window:allow-hide",
     "core:window:allow-unminimize",
     "core:window:allow-set-focus",
-    "core:tray:default",
-    {
-      "identifier": "shell:allow-execute",
-      "allow": [
-        {
-          "name": "binaries/revlab-hostd",
-          "sidecar": true,
-          "args": true
-        }
-      ]
-    },
-    {
-      "identifier": "shell:allow-spawn",
-      "allow": [
-        {
-          "name": "binaries/revlab-hostd",
-          "sidecar": true,
-          "args": true
-        }
-      ]
-    },
-    "shell:allow-kill"
+    "core:tray:default"
   ]
 }

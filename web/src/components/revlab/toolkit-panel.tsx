@@ -3,12 +3,15 @@
 import * as React from "react";
 
 import {
+  AlertTriangleIcon,
   BoxIcon,
   CheckCircle2Icon,
   ExternalLinkIcon,
   FilterIcon,
   LayersIcon,
+  Loader2Icon,
   LockIcon,
+  RefreshCwIcon,
   SearchIcon,
   ServerIcon,
   ShieldCheckIcon,
@@ -29,8 +32,12 @@ interface ToolkitPanelProps {
   tools: RevlabTool[];
   hosts?: RevlabHost[];
   loading?: boolean;
+  error?: string | null;
+  onRetry?: () => void;
   className?: string;
 }
+
+type ToolkitCatalogState = "server" | "loading" | "server-empty" | "request-failed" | "built-in-fallback";
 
 interface DeobfTier {
   level: "L1" | "L2" | "L3";
@@ -458,15 +465,39 @@ const APPROVAL_FILTERS: Array<{ value: RevlabToolApprovalTier | "all"; label: ()
   { value: "mutating", label: () => t("Mutating (approval required)") },
 ];
 
-export function ToolkitPanel({ tools, hosts = [], loading = false, className }: ToolkitPanelProps) {
+export function ToolkitPanel({
+  tools,
+  hosts = [],
+  loading = false,
+  error = null,
+  onRetry,
+  className,
+}: ToolkitPanelProps) {
   const [plane, setPlane] = React.useState<RevlabExecutionPlane | "all">("all");
   const [toolClass, setToolClass] = React.useState<RevlabToolClass | "all">("all");
   const [approval, setApproval] = React.useState<RevlabToolApprovalTier | "all">("all");
   const [activeTier, setActiveTier] = React.useState<"L1" | "L2" | "L3" | null>(null);
   const [query, setQuery] = React.useState("");
+  const [useBuiltinFallback, setUseBuiltinFallback] = React.useState(false);
 
-  const catalog = tools.length > 0 ? tools : FALLBACK_CATALOG;
-  const usingFallback = tools.length === 0;
+  React.useEffect(() => {
+    if (tools.length > 0 && useBuiltinFallback) {
+      setUseBuiltinFallback(false);
+    }
+  }, [tools.length, useBuiltinFallback]);
+
+  const catalogState: ToolkitCatalogState =
+    tools.length > 0
+      ? "server"
+      : loading
+        ? "loading"
+        : useBuiltinFallback
+          ? "built-in-fallback"
+          : error
+            ? "request-failed"
+            : "server-empty";
+
+  const catalog = catalogState === "server" ? tools : catalogState === "built-in-fallback" ? FALLBACK_CATALOG : [];
 
   // Map tool ID -> online host names where it was detected
   const detectedHostMap = React.useMemo(() => {
@@ -598,14 +629,41 @@ export function ToolkitPanel({ tools, hosts = [], loading = false, className }: 
               onChange={(e) => setQuery(e.target.value)}
             />
           </div>
-          <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+          <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
             <FilterIcon className="size-3.5" />
             <span className="font-mono">
               {t("{shown}/{total} tools", { shown: filtered.length, total: catalog.length })}
             </span>
-            {usingFallback && !loading && (
+            {catalogState === "server" && (
+              <Badge
+                variant="outline"
+                className="border-emerald-500/40 bg-emerald-500/10 text-[10px] text-emerald-700 dark:text-emerald-300"
+              >
+                {t("Live server catalog")}
+              </Badge>
+            )}
+            {catalogState === "loading" && (
+              <Badge variant="outline" className="gap-1 text-[10px]">
+                <Loader2Icon className="size-2.5 animate-spin" />
+                {t("Loading catalog…")}
+              </Badge>
+            )}
+            {catalogState === "built-in-fallback" && (
+              <Badge
+                variant="outline"
+                className="border-amber-500/40 bg-amber-500/10 text-[10px] text-amber-700 dark:text-amber-300"
+              >
+                {t("Built-in fallback catalog")}
+              </Badge>
+            )}
+            {catalogState === "request-failed" && (
+              <Badge variant="destructive" className="text-[10px]">
+                {t("Catalog request failed")}
+              </Badge>
+            )}
+            {catalogState === "server-empty" && (
               <Badge variant="outline" className="text-[10px]">
-                {t("Offline Catalog")}
+                {t("Server catalog empty")}
               </Badge>
             )}
             {hasFilters && (
@@ -666,8 +724,75 @@ export function ToolkitPanel({ tools, hosts = [], loading = false, className }: 
         </div>
       </section>
 
+      {/* Explicit Fallback Notice when user opted in */}
+      {catalogState === "built-in-fallback" && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-200">
+          <span className="flex items-center gap-2">
+            <AlertTriangleIcon className="size-4 shrink-0" />
+            <span>
+              {error
+                ? t("Viewing built-in fallback catalog because the server request failed: {error}", { error })
+                : t("Viewing built-in fallback catalog (not fetched from live server).")}
+            </span>
+          </span>
+          <div className="flex items-center gap-1.5">
+            {onRetry && (
+              <Button size="xs" variant="outline" onClick={onRetry}>
+                <RefreshCwIcon className="size-3" />
+                {t("Retry")}
+              </Button>
+            )}
+            <Button size="xs" variant="ghost" onClick={() => setUseBuiltinFallback(false)}>
+              {t("Hide fallback")}
+            </Button>
+          </div>
+        </div>
+      )}
+
       {/* Catalog Grid */}
-      {filtered.length === 0 ? (
+      {catalogState === "loading" ? (
+        <div className="flex items-center justify-center gap-2 rounded-xl border border-dashed p-10 text-sm text-muted-foreground">
+          <Loader2Icon className="size-4 animate-spin" />
+          {t("Loading server tool catalog…")}
+        </div>
+      ) : catalogState === "request-failed" ? (
+        <div
+          role="alert"
+          className="flex flex-col items-center gap-3 rounded-xl border border-red-500/40 bg-red-500/5 p-8 text-center text-sm"
+        >
+          <div className="flex items-center gap-2 font-medium text-red-600 dark:text-red-400">
+            <AlertTriangleIcon className="size-4 shrink-0" />
+            <span>{t("Failed to load server tool catalog")}</span>
+          </div>
+          {error && <p className="max-w-xl break-words text-xs text-muted-foreground">{error}</p>}
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            {onRetry && (
+              <Button size="sm" variant="outline" onClick={onRetry}>
+                <RefreshCwIcon className="size-3.5" />
+                {t("Retry")}
+              </Button>
+            )}
+            <Button size="sm" variant="secondary" onClick={() => setUseBuiltinFallback(true)}>
+              {t("Load built-in fallback catalog")}
+            </Button>
+          </div>
+        </div>
+      ) : catalogState === "server-empty" ? (
+        <div className="flex flex-col items-center gap-3 rounded-xl border border-dashed p-8 text-center text-sm text-muted-foreground">
+          <p>{t("The server returned an empty tool catalog.")}</p>
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            {onRetry && (
+              <Button size="sm" variant="outline" onClick={onRetry}>
+                <RefreshCwIcon className="size-3.5" />
+                {t("Retry")}
+              </Button>
+            )}
+            <Button size="sm" variant="secondary" onClick={() => setUseBuiltinFallback(true)}>
+              {t("Load built-in fallback catalog")}
+            </Button>
+          </div>
+        </div>
+      ) : filtered.length === 0 ? (
         <div className="rounded-xl border border-dashed p-8 text-center text-sm text-muted-foreground">
           {t("No tools match the active filters.")}
         </div>

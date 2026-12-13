@@ -35,6 +35,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { Textarea } from "@/components/ui/textarea";
+import { intlLocale, t } from "@/i18n";
 import { cn } from "@/lib/utils";
 
 import {
@@ -58,54 +59,57 @@ import type {
 
 const KIND_ORDER: readonly RevlabResearchKind[] = ["fact", "hypothesis", "conflict", "todo", "checkpoint"];
 
-const KIND_META: Record<
-  RevlabResearchKind,
-  { label: string; hint: string; icon: LucideIcon; tone: string; dot: string }
-> = {
+const KIND_STYLE: Record<RevlabResearchKind, { icon: LucideIcon; tone: string; dot: string }> = {
   fact: {
-    label: "事实",
-    hint: "已核实的观察或定位，建议附证据路径",
     icon: BadgeCheckIcon,
     tone: "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
     dot: "bg-emerald-500",
   },
   hypothesis: {
-    label: "假设",
-    hint: "待静态或动态验证的推测",
     icon: LightbulbIcon,
     tone: "border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300",
     dot: "bg-sky-500",
   },
   conflict: {
-    label: "矛盾",
-    hint: "与已有结论冲突的观测或反例",
     icon: TriangleAlertIcon,
     tone: "border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300",
     dot: "bg-rose-500",
   },
   todo: {
-    label: "待办",
-    hint: "下一步验证动作（可直接带入 AI 任务）",
     icon: ListTodoIcon,
     tone: "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300",
     dot: "bg-amber-500",
   },
   checkpoint: {
-    label: "检查点",
-    hint: "阶段性结论或已对拍验证的里程碑",
     icon: FlagIcon,
     tone: "border-violet-500/30 bg-violet-500/10 text-violet-700 dark:text-violet-300",
     dot: "bg-violet-500",
   },
 };
 
-const dayFmt = new Intl.DateTimeFormat("zh-CN", {
+function kindMeta(kind: RevlabResearchKind): { label: string; hint: string; icon: LucideIcon; tone: string; dot: string } {
+  const base = KIND_STYLE[kind];
+  switch (kind) {
+    case "fact":
+      return { ...base, label: t("Fact"), hint: t("Verified observation or finding; attach evidence paths when possible") };
+    case "hypothesis":
+      return { ...base, label: t("Hypothesis"), hint: t("Inference awaiting static or dynamic verification") };
+    case "conflict":
+      return { ...base, label: t("Conflict"), hint: t("Observation or counterexample contradicting an existing conclusion") };
+    case "todo":
+      return { ...base, label: t("To-do"), hint: t("Next verification step (can be passed directly to an AI task)") };
+    case "checkpoint":
+      return { ...base, label: t("Checkpoint"), hint: t("Milestone conclusion or cross-validated result") };
+  }
+}
+
+const dayFmt = new Intl.DateTimeFormat(intlLocale, {
   year: "numeric",
   month: "long",
   day: "numeric",
   weekday: "short",
 });
-const timeFmt = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+const timeFmt = new Intl.DateTimeFormat(intlLocale, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
 
 function sourceList(source: string): string[] {
   return [
@@ -141,6 +145,7 @@ function latestCheckpoint(line: RevlabResearchLine): RevlabResearchEntry | undef
 
 export interface ProjectResearchProps {
   project: RevlabTarget;
+  businessProjectId?: string;
   workspace: RevlabResearchWorkspace | null;
   loading: boolean;
   error: string | null;
@@ -156,6 +161,7 @@ export interface ProjectResearchProps {
 
 export function ProjectResearch({
   project,
+  businessProjectId,
   workspace,
   loading,
   error,
@@ -166,9 +172,8 @@ export function ProjectResearch({
   onReload,
   onLaunchTask,
   focusRequest = null,
-  refreshVersion = 0,
 }: ProjectResearchProps) {
-  const lines = workspace?.lines ?? [];
+  const lines = React.useMemo(() => workspace?.lines ?? [], [workspace]);
   const [internalLineId, setInternalLineId] = React.useState<string>("");
   const activeLineId = controlledLineId !== undefined ? controlledLineId : internalLineId;
   const setActiveLineId = React.useCallback(
@@ -214,9 +219,6 @@ export function ProjectResearch({
   const entriesContainerRef = React.useRef<HTMLDivElement>(null);
   const handledFocusSeqRef = React.useRef<number>(0);
   const focusTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
-  const prevRefreshVersionRef = React.useRef(refreshVersion);
-  const onReloadRef = React.useRef(onReload);
-  onReloadRef.current = onReload;
 
   React.useEffect(
     () => () => {
@@ -225,44 +227,53 @@ export function ProjectResearch({
     [],
   );
 
-  // Trigger workspace refresh cleanly when refreshVersion increments
-  React.useEffect(() => {
-    if (prevRefreshVersionRef.current === refreshVersion) return;
-    prevRefreshVersionRef.current = refreshVersion;
-    onReloadRef.current();
-  }, [refreshVersion]);
-
-  // P0-05: Handle cross-panel focusRequest (switch line, clear blocking filters, highlight & scroll entry)
+  // P0-05 & P1-02: Handle cross-panel focusRequest only after scoped workspace settles;
+  // confirm target existence before consuming and surface an explicit toast if missing/out-of-scope.
   React.useEffect(() => {
     if (!focusRequest || focusRequest.seq === handledFocusSeqRef.current) return;
-    if (!workspace && loading) return;
+    if (loading || (!workspace && !error) || (workspace && workspace.target_id !== project.id)) return;
 
-    const targetEntryId = focusRequest.entryId;
-    let targetLineId = focusRequest.lineId;
-    if (!targetLineId && targetEntryId) {
-      targetLineId = lines.find((l) => l.entries.some((e) => e.id === targetEntryId))?.id;
+    const targetEntryId = focusRequest.entryId?.trim() || undefined;
+    let targetLineId = focusRequest.lineId?.trim() || undefined;
+    let matchedLine = targetLineId ? lines.find((l) => l.id === targetLineId) : undefined;
+    let matchedEntry: RevlabResearchEntry | undefined;
+
+    if (targetEntryId) {
+      if (matchedLine) {
+        matchedEntry = matchedLine.entries.find((e) => e.id === targetEntryId);
+      }
+      if (!matchedEntry) {
+        for (const l of lines) {
+          const found = l.entries.find((e) => e.id === targetEntryId);
+          if (found) {
+            matchedLine = l;
+            matchedEntry = found;
+            targetLineId = l.id;
+            break;
+          }
+        }
+      }
     }
 
-    // If workspace is still loading and target line/entry hasn't arrived yet, wait for data
-    const hasTargetLine = Boolean(targetLineId && lines.some((l) => l.id === targetLineId));
-    const hasTargetEntry = Boolean(targetEntryId && lines.some((l) => l.entries.some((e) => e.id === targetEntryId)));
-    if (loading && ((targetLineId && !hasTargetLine) || (targetEntryId && !hasTargetEntry))) {
+    const foundTarget = targetEntryId ? Boolean(matchedEntry) : targetLineId ? Boolean(matchedLine) : true;
+    if (!foundTarget) {
+      handledFocusSeqRef.current = focusRequest.seq;
+      toast.warning(t("Research entry not found in the current project scope"));
       return;
     }
 
-    handledFocusSeqRef.current = focusRequest.seq;
-
-    if (targetLineId && lines.some((l) => l.id === targetLineId)) {
-      setActiveLineId(targetLineId);
+    if (matchedLine) {
+      setActiveLineId(matchedLine.id);
     }
     setSearch("");
     setKindFilter("all");
     setCompactFilesOpen(false);
 
-    if (targetEntryId) {
-      setSelectedEntryId(targetEntryId);
+    if (matchedEntry) {
+      const entryIdToFocus = matchedEntry.id;
+      setSelectedEntryId(entryIdToFocus);
       setSideTab("detail");
-      setFocusedEntryId(targetEntryId);
+      setFocusedEntryId(entryIdToFocus);
       if (focusTimerRef.current) clearTimeout(focusTimerRef.current);
       focusTimerRef.current = setTimeout(() => {
         setFocusedEntryId(null);
@@ -273,7 +284,7 @@ export function ProjectResearch({
           if (!container) return;
           const cards = container.querySelectorAll<HTMLElement>("[data-research-entry-id]");
           for (const card of cards) {
-            if (card.dataset.researchEntryId === targetEntryId) {
+            if (card.dataset.researchEntryId === entryIdToFocus) {
               card.scrollIntoView({ behavior: "smooth", block: "center" });
               break;
             }
@@ -281,7 +292,9 @@ export function ProjectResearch({
         });
       });
     }
-  }, [focusRequest, lines, workspace, loading, setActiveLineId]);
+
+    handledFocusSeqRef.current = focusRequest.seq;
+  }, [focusRequest, lines, workspace, loading, error, project.id, setActiveLineId]);
 
   // Keep active line valid.
   React.useEffect(() => {
@@ -319,14 +332,18 @@ export function ProjectResearch({
     if (!title) return;
     setBusyLine(true);
     try {
-      const created = await createResearchLine(project.id, { title });
+      const created = await createResearchLine(
+        project.id,
+        { title, ...(businessProjectId ? { project_id: businessProjectId } : {}) },
+        businessProjectId,
+      );
       updateWS([...lines, created]);
       setActiveLineId(created.id);
       setNewLineTitle("");
       setAddingLine(false);
-      toast.success(`已创建研究线「${created.title}」`);
+      toast.success(t("Created research line “{title}”", { title: created.title }));
     } catch (e) {
-      toast.error(`创建研究线失败：${e instanceof Error ? e.message : String(e)}`);
+      toast.error(t("Failed to create research line: {error}", { error: e instanceof Error ? e.message : String(e) }));
     } finally {
       setBusyLine(false);
     }
@@ -337,31 +354,38 @@ export function ProjectResearch({
     if (!title) return;
     setBusyLine(true);
     try {
-      const updated = await updateResearchLine(project.id, lineId, { title });
+      const updated = await updateResearchLine(project.id, lineId, { title }, businessProjectId);
       updateWS(lines.map((l) => (l.id === lineId ? { ...l, ...updated } : l)));
       setRenamingLineId(null);
-      toast.success("已重命名研究线");
+      toast.success(t("Research line renamed"));
     } catch (e) {
-      toast.error(`重命名失败：${e instanceof Error ? e.message : String(e)}`);
+      toast.error(t("Failed to rename research line: {error}", { error: e instanceof Error ? e.message : String(e) }));
     } finally {
       setBusyLine(false);
     }
   };
 
   const handleDeleteLine = async (line: RevlabResearchLine) => {
-    if (!window.confirm(`确定删除研究线「${line.title}」及其 ${line.entries.length} 条记录吗？此操作不可撤销。`)) {
+    if (
+      !window.confirm(
+        t("Delete research line “{title}” and its {count} entries? This cannot be undone.", {
+          title: line.title,
+          count: line.entries.length,
+        }),
+      )
+    ) {
       return;
     }
     setBusyLine(true);
     try {
-      await deleteResearchLine(project.id, line.id);
+      await deleteResearchLine(project.id, line.id, businessProjectId);
       const next = lines.filter((l) => l.id !== line.id);
       updateWS(next);
       if (activeLineId === line.id) setActiveLineId(next[0]?.id ?? "");
       if (selectedEntry?.line_id === line.id) setSelectedEntryId("");
-      toast.success(`已删除研究线「${line.title}」`);
+      toast.success(t("Deleted research line “{title}”", { title: line.title }));
     } catch (e) {
-      toast.error(`删除失败：${e instanceof Error ? e.message : String(e)}`);
+      toast.error(t("Failed to delete research line: {error}", { error: e instanceof Error ? e.message : String(e) }));
     } finally {
       setBusyLine(false);
     }
@@ -370,17 +394,22 @@ export function ProjectResearch({
   const handleCreateEntry = async () => {
     if (!activeLine) return;
     if (!compTitle.trim() && !compBody.trim()) {
-      toast.error("请填写记录标题或内容");
+      toast.error(t("Enter a title or details for the entry"));
       return;
     }
     setCreatingEntry(true);
     try {
-      const created = await createResearchEntry(project.id, activeLine.id, {
-        kind: compKind,
-        title: compTitle.trim(),
-        body: compBody.trim(),
-        source: compSource.trim(),
-      });
+      const created = await createResearchEntry(
+        project.id,
+        activeLine.id,
+        {
+          kind: compKind,
+          title: compTitle.trim(),
+          body: compBody.trim(),
+          source: compSource.trim(),
+        },
+        businessProjectId,
+      );
       updateWS(lines.map((l) => (l.id === activeLine.id ? { ...l, entries: [...l.entries, created] } : l)));
       setCompTitle("");
       setCompBody("");
@@ -388,7 +417,7 @@ export function ProjectResearch({
       setSelectedEntryId(created.id);
       setSideTab("detail");
     } catch (e) {
-      toast.error(`保存记录失败：${e instanceof Error ? e.message : String(e)}`);
+      toast.error(t("Failed to save entry: {error}", { error: e instanceof Error ? e.message : String(e) }));
     } finally {
       setCreatingEntry(false);
     }
@@ -407,13 +436,18 @@ export function ProjectResearch({
     const nextSource = overrideSource ?? editSource;
     setSavingEntry(true);
     try {
-      const updated = await updateResearchEntry(project.id, selectedEntry.id, {
-        line_id: editLineId || selectedEntry.line_id,
-        kind: editKind,
-        title: editTitle.trim(),
-        body: editBody.trim(),
-        source: nextSource.trim(),
-      });
+      const updated = await updateResearchEntry(
+        project.id,
+        selectedEntry.id,
+        {
+          line_id: editLineId || selectedEntry.line_id,
+          kind: editKind,
+          title: editTitle.trim(),
+          body: editBody.trim(),
+          source: nextSource.trim(),
+        },
+        businessProjectId,
+      );
       const moved = updated.line_id !== selectedEntry.line_id;
       const nextLines = lines.map((l) => {
         if (moved && l.id === selectedEntry.line_id) {
@@ -429,26 +463,26 @@ export function ProjectResearch({
       });
       updateWS(nextLines);
       if (moved) setActiveLineId(updated.line_id);
-      toast.success("记录已保存到服务端");
+      toast.success(t("Entry saved to server"));
     } catch (e) {
-      toast.error(`更新记录失败：${e instanceof Error ? e.message : String(e)}`);
+      toast.error(t("Failed to update entry: {error}", { error: e instanceof Error ? e.message : String(e) }));
     } finally {
       setSavingEntry(false);
     }
   };
 
   const handleDeleteEntry = async (entry: RevlabResearchEntry) => {
-    if (!window.confirm(`确定删除记录「${entry.title || "未命名记录"}」吗？`)) return;
+    if (!window.confirm(t("Delete entry “{title}”?", { title: entry.title || t("Untitled entry") }))) return;
     setSavingEntry(true);
     try {
-      await deleteResearchEntry(project.id, entry.id);
+      await deleteResearchEntry(project.id, entry.id, businessProjectId);
       updateWS(
         lines.map((l) => (l.id === entry.line_id ? { ...l, entries: l.entries.filter((e) => e.id !== entry.id) } : l)),
       );
       if (selectedEntryId === entry.id) setSelectedEntryId("");
-      toast.success("记录已删除");
+      toast.success(t("Entry deleted"));
     } catch (e) {
-      toast.error(`删除记录失败：${e instanceof Error ? e.message : String(e)}`);
+      toast.error(t("Failed to delete entry: {error}", { error: e instanceof Error ? e.message : String(e) }));
     } finally {
       setSavingEntry(false);
     }
@@ -460,10 +494,10 @@ export function ProjectResearch({
       const next = appendSource(editSource, relativePath);
       setEditSource(next);
       void handleSaveEntry(next);
-      toast.success(`已引用证据：${relativePath}`);
+      toast.success(t("Cited evidence: {path}", { path: relativePath }));
     } else {
       setCompSource((prev) => appendSource(prev, relativePath));
-      toast.success(`已写入新记录证据来源：${relativePath}`);
+      toast.success(t("Added evidence source to new entry: {path}", { path: relativePath }));
     }
   };
 
@@ -494,9 +528,9 @@ export function ProjectResearch({
       a.click();
       a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 10_000);
-      toast.success("研究快照 JSON 已导出");
+      toast.success(t("Research snapshot JSON exported"));
     } catch (e) {
-      toast.error(`导出失败：${e instanceof Error ? e.message : String(e)}`);
+      toast.error(t("Export failed: {error}", { error: e instanceof Error ? e.message : String(e) }));
     }
   };
 
@@ -511,14 +545,21 @@ export function ProjectResearch({
       } catch {
         payload = JSON.parse(text);
       }
-      const res = await importResearchSnapshot(project.id, payload);
-      onWorkspaceChange(res.workspace);
-      if (res.workspace.lines.length > 0) {
-        setActiveLineId(res.workspace.lines[res.workspace.lines.length - 1].id);
-      }
-      toast.success(`已导入 ${res.imported_lines} 条研究线、${res.imported_entries} 条记录`);
+      const res = await importResearchSnapshot(project.id, payload, businessProjectId);
+      onReload();
+      toast.success(
+        businessProjectId
+          ? t("Imported {lines} research lines and {entries} entries (current business project scope)", {
+              lines: res.imported_lines,
+              entries: res.imported_entries,
+            })
+          : t("Imported {lines} research lines and {entries} entries", {
+              lines: res.imported_lines,
+              entries: res.imported_entries,
+            }),
+      );
     } catch (e) {
-      toast.error(`导入快照失败：${e instanceof Error ? e.message : String(e)}`);
+      toast.error(t("Failed to import snapshot: {error}", { error: e instanceof Error ? e.message : String(e) }));
     }
   };
 
@@ -530,7 +571,7 @@ export function ProjectResearch({
       .filter((e) => kindFilter === "all" || e.kind === kindFilter)
       .filter((e) => {
         if (tokens.length === 0) return true;
-        const hay = `${e.title}\n${e.body}\n${e.source}\n${KIND_META[e.kind].label}`.toLowerCase();
+        const hay = `${e.title}\n${e.body}\n${e.source}\n${kindMeta(e.kind).label}`.toLowerCase();
         return tokens.every((tk) => hay.includes(tk));
       })
       .sort((a, b) => {
@@ -567,7 +608,7 @@ export function ProjectResearch({
     return (
       <div className="flex min-h-[320px] items-center justify-center gap-2 text-sm text-muted-foreground">
         <Loader2Icon className="size-4 animate-spin" />
-        加载研究线与证据笔记…
+        {t("Loading research lines and evidence notes…")}
       </div>
     );
   }
@@ -580,7 +621,7 @@ export function ProjectResearch({
           <div className="flex min-w-0 items-center gap-1.5">
             {lines.length > 0 ? (
               <NativeSelect
-                aria-label="研究线"
+                aria-label={t("Research line")}
                 value={activeLine?.id ?? ""}
                 onChange={(e) => {
                   setActiveLineId(e.target.value);
@@ -600,18 +641,18 @@ export function ProjectResearch({
                 variant="outline"
                 className="h-7 flex-1 text-xs"
                 disabled={busyLine}
-                onClick={() => void handleCreateLine("主线")}
+                onClick={() => void handleCreateLine(t("Main line"))}
               >
                 <PlusIcon className="size-3" />
-                创建「主线」
+                {t("Create main line")}
               </Button>
             )}
             <Button
               size="icon-xs"
               variant="outline"
               onClick={() => setAddingLine((v) => !v)}
-              aria-label="新增研究线"
-              title="新增研究线"
+              aria-label={t("New research line")}
+              title={t("New research line")}
             >
               <PlusIcon />
             </Button>
@@ -619,8 +660,8 @@ export function ProjectResearch({
               size="icon-xs"
               variant={compactFilesOpen ? "secondary" : "outline"}
               onClick={() => setCompactFilesOpen((v) => !v)}
-              aria-label="本地目录接管"
-              title="本地目录接管"
+              aria-label={t("Local directory takeover")}
+              title={t("Local directory takeover")}
             >
               <FileSearchIcon />
             </Button>
@@ -628,8 +669,8 @@ export function ProjectResearch({
               <Button
                 size="icon-xs"
                 className="bg-indigo-600 text-white hover:bg-indigo-600/90"
-                title="基于当前研究线启动 AI 任务"
-                aria-label="基于当前研究线启动 AI 任务"
+                title={t("Launch AI task from current research line")}
+                aria-label={t("Launch AI task from current research line")}
                 onClick={() =>
                   onLaunchTask({
                     target: project,
@@ -656,7 +697,7 @@ export function ProjectResearch({
                 autoFocus
                 value={newLineTitle}
                 onChange={(e) => setNewLineTitle(e.target.value)}
-                placeholder="例如：登录签名主线"
+                placeholder={t("e.g. Login signature thread")}
                 className="h-7 min-w-0 flex-1 text-xs"
               />
               <Button type="submit" size="icon-xs" variant="ghost" disabled={busyLine || !newLineTitle.trim()}>
@@ -674,14 +715,14 @@ export function ProjectResearch({
               <Input
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="搜索研究记录或证据…"
+                placeholder={t("Search research entries or evidence…")}
                 className="h-7 min-w-0 pl-7 text-xs"
               />
             </div>
             <Button
               size="icon-xs"
               variant="ghost"
-              title={order === "desc" ? "最新在前" : "最早在前"}
+              title={order === "desc" ? t("Newest first") : t("Oldest first")}
               onClick={() => setOrder((o) => (o === "desc" ? "asc" : "desc"))}
             >
               <ArrowDownUpIcon className="size-3" />
@@ -700,25 +741,28 @@ export function ProjectResearch({
                     : "border-transparent text-muted-foreground hover:bg-muted",
                 )}
               >
-                全部 <span className="tabular-nums">{activeLine.entries.length}</span>
+                {t("All")} <span className="tabular-nums">{activeLine.entries.length}</span>
               </button>
-              {KIND_ORDER.map((kind) => (
-                <button
-                  key={kind}
-                  type="button"
-                  onClick={() => setKindFilter(kind)}
-                  className={cn(
-                    "inline-flex h-5 items-center gap-1 rounded-full border px-1.5 text-[11px]",
-                    kindFilter === kind
-                      ? "border-primary/40 bg-primary/10 text-foreground"
-                      : "border-transparent text-muted-foreground hover:bg-muted",
-                  )}
-                >
-                  <span className={cn("size-1.5 rounded-full", KIND_META[kind].dot)} />
-                  {KIND_META[kind].label}
-                  <span className="tabular-nums">{kindCounts[kind]}</span>
-                </button>
-              ))}
+              {KIND_ORDER.map((kind) => {
+                const km = kindMeta(kind);
+                return (
+                  <button
+                    key={kind}
+                    type="button"
+                    onClick={() => setKindFilter(kind)}
+                    className={cn(
+                      "inline-flex h-5 items-center gap-1 rounded-full border px-1.5 text-[11px]",
+                      kindFilter === kind
+                        ? "border-primary/40 bg-primary/10 text-foreground"
+                        : "border-transparent text-muted-foreground hover:bg-muted",
+                    )}
+                  >
+                    <span className={cn("size-1.5 rounded-full", km.dot)} />
+                    {km.label}
+                    <span className="tabular-nums">{kindCounts[kind]}</span>
+                  </button>
+                );
+              })}
             </div>
           )}
         </div>
@@ -727,7 +771,7 @@ export function ProjectResearch({
           <div className="flex min-w-0 items-center justify-between gap-2 rounded-lg border border-red-500/40 bg-red-500/5 px-2.5 py-1.5 text-xs text-red-600 dark:text-red-400">
             <span className="min-w-0 truncate">{error}</span>
             <Button size="sm" variant="outline" className="h-6 shrink-0 text-[11px]" onClick={onReload}>
-              重试
+              {t("Retry")}
             </Button>
           </div>
         )}
@@ -753,11 +797,13 @@ export function ProjectResearch({
           {!activeLine ? (
             <div className="flex flex-col items-center justify-center gap-2 py-8 text-center text-xs text-muted-foreground">
               <NotebookPenIcon className="size-6 opacity-40" />
-              <p>点击上方按钮创建研究线开始记录。</p>
+              <p>{t("Click the button above to create a research line and start recording.")}</p>
             </div>
           ) : dayGroups.length === 0 ? (
             <p className="py-8 text-center text-xs text-muted-foreground">
-              {activeLine.entries.length === 0 ? "本条研究线暂无记录。" : "没有符合当前筛选条件的记录。"}
+              {activeLine.entries.length === 0
+                ? t("No entries in this research line yet.")
+                : t("No entries match the current filters.")}
             </p>
           ) : (
             <div className="flex min-w-0 flex-col gap-3">
@@ -766,7 +812,7 @@ export function ProjectResearch({
                   <h4 className="text-[10.5px] font-medium text-muted-foreground">{group.label}</h4>
                   <div className="flex min-w-0 flex-col gap-1.5">
                     {group.entries.map((entry) => {
-                      const meta = KIND_META[entry.kind];
+                      const meta = kindMeta(entry.kind);
                       const Icon = meta.icon;
                       const selected = entry.id === selectedEntry?.id;
                       const focused = entry.id === focusedEntryId;
@@ -803,9 +849,9 @@ export function ProjectResearch({
                               </span>
                               <span
                                 className="min-w-0 flex-1 truncate text-xs font-semibold"
-                                title={entry.title || "未命名记录"}
+                                title={entry.title || t("Untitled entry")}
                               >
-                                {entry.title || "未命名记录"}
+                                {entry.title || t("Untitled entry")}
                               </span>
                               <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
                                 {timeFmt.format(new Date(Date.parse(entry.created_at) || Date.now()))}
@@ -854,7 +900,7 @@ export function ProjectResearch({
                                 onChange={(e) => setEditSource(e.target.value)}
                                 rows={2}
                                 className="min-w-0 font-mono text-[11px]"
-                                placeholder="证据来源（每行一条）"
+                                placeholder={t("Evidence sources (one per line)")}
                               />
                               <div className="flex items-center justify-between gap-1.5">
                                 <Button
@@ -865,7 +911,7 @@ export function ProjectResearch({
                                   onClick={() => void handleDeleteEntry(selectedEntry)}
                                 >
                                   <Trash2Icon className="size-3" />
-                                  删除
+                                  {t("Delete")}
                                 </Button>
                                 <Button
                                   size="sm"
@@ -878,7 +924,7 @@ export function ProjectResearch({
                                   ) : (
                                     <SaveIcon className="size-3" />
                                   )}
-                                  保存修改
+                                  {t("Save changes")}
                                 </Button>
                               </div>
                             </div>
@@ -903,17 +949,17 @@ export function ProjectResearch({
             >
               <span className="flex items-center gap-1.5">
                 <PlusIcon className="size-3.5 text-primary" />
-                新增研究记录
+                {t("Add research entry")}
               </span>
               <Badge variant="outline" className="text-[10px]">
-                {KIND_META[compKind].label}
+                {kindMeta(compKind).label}
               </Badge>
             </button>
             {compactComposerOpen && (
               <div className="flex flex-col gap-2 border-t bg-muted/15 p-2.5">
                 <div className="flex flex-wrap items-center gap-1">
                   {KIND_ORDER.map((kind) => {
-                    const meta = KIND_META[kind];
+                    const meta = kindMeta(kind);
                     const Icon = meta.icon;
                     const active = compKind === kind;
                     return (
@@ -937,21 +983,21 @@ export function ProjectResearch({
                 <Input
                   value={compTitle}
                   onChange={(e) => setCompTitle(e.target.value)}
-                  placeholder={`记录一条「${KIND_META[compKind].label}」标题`}
+                  placeholder={t("Record a “{kind}” title", { kind: kindMeta(compKind).label })}
                   className="h-7 min-w-0 text-xs"
                 />
                 <Textarea
                   value={compBody}
                   onChange={(e) => setCompBody(e.target.value)}
                   rows={2}
-                  placeholder="详细说明、反编译偏移、抓包现象或验证结果…"
+                  placeholder={t("Details, decompiled offsets, captured traffic, or verification findings…")}
                   className="min-w-0 text-xs"
                 />
                 <div className="flex items-center gap-1.5">
                   <Input
                     value={compSource}
                     onChange={(e) => setCompSource(e.target.value)}
-                    placeholder="证据来源…"
+                    placeholder={t("Evidence sources…")}
                     className="h-7 min-w-0 flex-1 font-mono text-[11px]"
                   />
                   <Button
@@ -964,7 +1010,7 @@ export function ProjectResearch({
                     }}
                   >
                     {creatingEntry ? <Loader2Icon className="size-3 animate-spin" /> : <PlusIcon className="size-3" />}
-                    保存
+                    {t("Save")}
                   </Button>
                 </div>
               </div>
@@ -984,7 +1030,7 @@ export function ProjectResearch({
           <Input
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="搜索本条研究线内容或证据路径"
+            placeholder={t("Search entries or evidence paths in this line")}
             className="h-8 pl-8 text-xs"
           />
         </div>
@@ -1002,7 +1048,7 @@ export function ProjectResearch({
             }
           >
             <SparklesIcon className="size-3.5" />
-            基于当前研究线启动 AI 任务
+            {t("Launch AI task from current research line")}
           </Button>
         )}
         <div className="ml-auto flex flex-wrap items-center gap-1.5">
@@ -1022,10 +1068,16 @@ export function ProjectResearch({
             variant="outline"
             className="h-8 text-xs"
             onClick={() => importRef.current?.click()}
-            title="导入 Studio 导出的研究快照 JSON，追加为本项目的服务端研究线"
+            title={
+              businessProjectId
+                ? t("Import Studio research snapshot JSON into server-persisted research lines for project {id}", {
+                    id: businessProjectId,
+                  })
+                : t("Import Studio research snapshot JSON into server-persisted research lines for this sample")
+            }
           >
             <UploadIcon className="size-3.5" />
-            导入快照
+            {businessProjectId ? t("Import snapshot (project)") : t("Import snapshot")}
           </Button>
           <Button
             size="sm"
@@ -1035,7 +1087,7 @@ export function ProjectResearch({
             onClick={handleExportSnapshot}
           >
             <DownloadIcon className="size-3.5" />
-            导出 JSON
+            {t("Export JSON")}
           </Button>
         </div>
       </div>
@@ -1044,7 +1096,7 @@ export function ProjectResearch({
         <div className="flex items-center justify-between rounded-lg border border-red-500/40 bg-red-500/5 px-3 py-2 text-xs text-red-600 dark:text-red-400">
           <span>{error}</span>
           <Button size="sm" variant="outline" className="h-7 text-xs" onClick={onReload}>
-            重试
+            {t("Retry")}
           </Button>
         </div>
       )}
@@ -1052,15 +1104,17 @@ export function ProjectResearch({
       {/* Three-column workspace: Lines | Timeline + Composer | Detail + FileIndex */}
       <div className="grid min-h-[580px] min-w-0 gap-3 lg:grid-cols-[240px_minmax(0,1fr)_360px]">
         {/* Left: Research Lines */}
-        <nav aria-label="研究线" className="flex min-h-0 min-w-0 flex-col overflow-hidden rounded-xl border bg-card">
+        <nav aria-label={t("Research lines")} className="flex min-h-0 min-w-0 flex-col overflow-hidden rounded-xl border bg-card">
           <div className="flex h-10 shrink-0 items-center justify-between border-b px-3">
-            <span className="text-xs font-medium text-muted-foreground">研究线 · {lines.length}</span>
+            <span className="text-xs font-medium text-muted-foreground">
+              {t("Research lines")} · {lines.length}
+            </span>
             <Button
               size="icon-xs"
               variant="ghost"
               onClick={() => setAddingLine(true)}
-              aria-label="新增研究线"
-              title="新增研究线"
+              aria-label={t("New research line")}
+              title={t("New research line")}
             >
               <PlusIcon />
             </Button>
@@ -1078,7 +1132,7 @@ export function ProjectResearch({
                   autoFocus
                   value={newLineTitle}
                   onChange={(e) => setNewLineTitle(e.target.value)}
-                  placeholder="例如：登录签名主线"
+                  placeholder={t("e.g. Login signature thread")}
                   className="h-7 text-xs"
                 />
                 <Button type="submit" size="icon-xs" variant="ghost" disabled={busyLine || !newLineTitle.trim()}>
@@ -1094,16 +1148,18 @@ export function ProjectResearch({
               <div className="flex flex-col items-center gap-2 px-3 py-8 text-center">
                 <GitBranchIcon className="size-6 text-muted-foreground/60" />
                 <p className="text-xs leading-relaxed text-muted-foreground">
-                  按逆向专题拆分研究线（如“登录签名”“反调试绕过”“Native 协议”），记录会持久保存在服务端。
+                  {t(
+                    "Split reverse-engineering topics into research lines (e.g. Login Signature, Anti-Debug Bypass, Native Protocol). Notes persist on the server.",
+                  )}
                 </p>
                 <Button
                   size="sm"
                   variant="outline"
                   className="h-7 text-xs"
-                  onClick={() => void handleCreateLine("主线")}
+                  onClick={() => void handleCreateLine(t("Main line"))}
                 >
                   <PlusIcon className="size-3" />
-                  创建「主线」
+                  {t("Create main line")}
                 </Button>
               </div>
             ) : (
@@ -1185,7 +1241,7 @@ export function ProjectResearch({
                             setRenamingLineId(line.id);
                             setRenameLineTitle(line.title);
                           }}
-                          title="重命名"
+                          title={t("Rename")}
                         >
                           <PencilIcon />
                         </Button>
@@ -1194,7 +1250,7 @@ export function ProjectResearch({
                           variant="ghost"
                           className="hover:text-red-600"
                           onClick={() => void handleDeleteLine(line)}
-                          title="删除研究线"
+                          title={t("Delete research line")}
                         >
                           <Trash2Icon />
                         </Button>
@@ -1212,10 +1268,10 @@ export function ProjectResearch({
           {!activeLine ? (
             <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center text-sm text-muted-foreground">
               <NotebookPenIcon className="size-8 opacity-40" />
-              <p>先在左侧创建一条研究线，再记录事实、假设、矛盾、待办或检查点。</p>
-              <Button size="sm" onClick={() => void handleCreateLine("主线")}>
+              <p>{t("Create a research line on the left to record facts, hypotheses, conflicts, to-dos, or checkpoints.")}</p>
+              <Button size="sm" onClick={() => void handleCreateLine(t("Main line"))}>
                 <PlusIcon className="size-3.5" />
-                新建「主线」并开始记录
+                {t("Create main line and start recording")}
               </Button>
             </div>
           ) : (
@@ -1224,7 +1280,7 @@ export function ProjectResearch({
               <div className="border-b bg-muted/20 p-3">
                 <div className="mb-2 flex flex-wrap items-center gap-1">
                   {KIND_ORDER.map((kind) => {
-                    const meta = KIND_META[kind];
+                    const meta = kindMeta(kind);
                     const Icon = meta.icon;
                     const active = compKind === kind;
                     return (
@@ -1250,7 +1306,9 @@ export function ProjectResearch({
                   <Input
                     value={compTitle}
                     onChange={(e) => setCompTitle(e.target.value)}
-                    placeholder={`记录一条「${KIND_META[compKind].label}」标题（Ctrl/⌘+Enter 保存）`}
+                    placeholder={t("Record a “{kind}” title (Ctrl/⌘+Enter to save)", {
+                      kind: kindMeta(compKind).label,
+                    })}
                     className="h-8 text-xs"
                     onKeyDown={(e) => {
                       if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
@@ -1263,7 +1321,7 @@ export function ProjectResearch({
                     value={compBody}
                     onChange={(e) => setCompBody(e.target.value)}
                     rows={2}
-                    placeholder="详细说明、反编译偏移、抓包现象或验证结果…"
+                    placeholder={t("Details, decompiled offsets, captured traffic, or verification findings…")}
                     className="text-xs"
                     onKeyDown={(e) => {
                       if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
@@ -1278,7 +1336,7 @@ export function ProjectResearch({
                       <Input
                         value={compSource}
                         onChange={(e) => setCompSource(e.target.value)}
-                        placeholder="证据来源（文件路径、偏移或右侧本地目录点「引用」自动填入）"
+                        placeholder={t("Evidence source (file path, offset, or cite from Local Directory on the right)")}
                         className="h-7 pl-7 font-mono text-[11px]"
                       />
                     </div>
@@ -1293,7 +1351,7 @@ export function ProjectResearch({
                       ) : (
                         <PlusIcon className="size-3" />
                       )}
-                      保存记录
+                      {t("Save entry")}
                     </Button>
                   </div>
                 </div>
@@ -1311,25 +1369,28 @@ export function ProjectResearch({
                       : "border-transparent text-muted-foreground hover:bg-muted",
                   )}
                 >
-                  全部 <span className="tabular-nums">{activeLine.entries.length}</span>
+                  {t("All")} <span className="tabular-nums">{activeLine.entries.length}</span>
                 </button>
-                {KIND_ORDER.map((kind) => (
-                  <button
-                    key={kind}
-                    type="button"
-                    onClick={() => setKindFilter(kind)}
-                    className={cn(
-                      "inline-flex h-6 items-center gap-1 rounded-full border px-2 text-xs",
-                      kindFilter === kind
-                        ? "border-primary/40 bg-primary/10 text-foreground"
-                        : "border-transparent text-muted-foreground hover:bg-muted",
-                    )}
-                  >
-                    <span className={cn("size-1.5 rounded-full", KIND_META[kind].dot)} />
-                    {KIND_META[kind].label}
-                    <span className="tabular-nums">{kindCounts[kind]}</span>
-                  </button>
-                ))}
+                {KIND_ORDER.map((kind) => {
+                  const km = kindMeta(kind);
+                  return (
+                    <button
+                      key={kind}
+                      type="button"
+                      onClick={() => setKindFilter(kind)}
+                      className={cn(
+                        "inline-flex h-6 items-center gap-1 rounded-full border px-2 text-xs",
+                        kindFilter === kind
+                          ? "border-primary/40 bg-primary/10 text-foreground"
+                          : "border-transparent text-muted-foreground hover:bg-muted",
+                      )}
+                    >
+                      <span className={cn("size-1.5 rounded-full", km.dot)} />
+                      {km.label}
+                      <span className="tabular-nums">{kindCounts[kind]}</span>
+                    </button>
+                  );
+                })}
                 <Button
                   size="sm"
                   variant="ghost"
@@ -1337,7 +1398,7 @@ export function ProjectResearch({
                   onClick={() => setOrder((o) => (o === "desc" ? "asc" : "desc"))}
                 >
                   <ArrowDownUpIcon className="size-3" />
-                  {order === "desc" ? "最新在前" : "最早在前"}
+                  {order === "desc" ? t("Newest first") : t("Oldest first")}
                 </Button>
               </div>
 
@@ -1346,8 +1407,8 @@ export function ProjectResearch({
                 {dayGroups.length === 0 ? (
                   <p className="py-10 text-center text-xs text-muted-foreground">
                     {activeLine.entries.length === 0
-                      ? "本条研究线暂无记录，在上方输入内容或从右侧「本地目录」引用证据开始。"
-                      : "没有符合当前筛选条件的记录。"}
+                      ? t("No entries in this research line yet. Enter details above or cite evidence from Local Directory on the right.")
+                      : t("No entries match the current filters.")}
                   </p>
                 ) : (
                   <div className="flex flex-col gap-4">
@@ -1356,7 +1417,7 @@ export function ProjectResearch({
                         <h4 className="text-[11px] font-medium text-muted-foreground">{group.label}</h4>
                         <div className="flex flex-col gap-2">
                           {group.entries.map((entry) => {
-                            const meta = KIND_META[entry.kind];
+                            const meta = kindMeta(entry.kind);
                             const Icon = meta.icon;
                             const selected = entry.id === selectedEntry?.id;
                             const focused = entry.id === focusedEntryId;
@@ -1392,7 +1453,7 @@ export function ProjectResearch({
                                     {meta.label}
                                   </span>
                                   <span className="min-w-0 flex-1 truncate text-xs font-semibold">
-                                    {entry.title || "未命名记录"}
+                                    {entry.title || t("Untitled entry")}
                                   </span>
                                   <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
                                     {timeFmt.format(new Date(Date.parse(entry.created_at) || Date.now()))}
@@ -1446,7 +1507,7 @@ export function ProjectResearch({
               )}
             >
               <NotebookPenIcon className="size-3.5" />
-              记录详情
+              {t("Entry details")}
             </button>
             <button
               type="button"
@@ -1457,7 +1518,7 @@ export function ProjectResearch({
               )}
             >
               <FileSearchIcon className="size-3.5" />
-              本地目录接管
+              {t("Local directory takeover")}
             </button>
           </div>
 
@@ -1466,14 +1527,16 @@ export function ProjectResearch({
               <div className="flex h-full flex-col items-center justify-center gap-2 text-center text-xs text-muted-foreground">
                 <NotebookPenIcon className="size-7 opacity-40" />
                 <p>
-                  在中间时间线选择一条记录查看或编辑详情，或切到「本地目录接管」只读浏览旧项目/反编译目录并一键引用证据。
+                  {t(
+                    "Select an entry in the timeline to view or edit details, or switch to Local Directory to browse decompiled folders read-only and cite evidence.",
+                  )}
                 </p>
               </div>
             ) : (
               <div className="flex flex-col gap-3">
                 <div className="flex flex-wrap gap-1">
                   {KIND_ORDER.map((kind) => {
-                    const meta = KIND_META[kind];
+                    const meta = kindMeta(kind);
                     const Icon = meta.icon;
                     return (
                       <button
@@ -1493,12 +1556,12 @@ export function ProjectResearch({
                 </div>
 
                 <label className="flex flex-col gap-1 text-xs font-medium">
-                  标题
+                  {t("Title")}
                   <Input value={editTitle} onChange={(e) => setEditTitle(e.target.value)} className="h-8 text-xs" />
                 </label>
 
                 <label className="flex flex-col gap-1 text-xs font-medium">
-                  详细记录
+                  {t("Details")}
                   <Textarea
                     value={editBody}
                     onChange={(e) => setEditBody(e.target.value)}
@@ -1508,13 +1571,13 @@ export function ProjectResearch({
                 </label>
 
                 <label className="flex flex-col gap-1 text-xs font-medium">
-                  证据来源（每行一条）
+                  {t("Evidence sources (one per line)")}
                   <Textarea
                     value={editSource}
                     onChange={(e) => setEditSource(e.target.value)}
                     rows={3}
                     className="font-mono text-[11px]"
-                    placeholder="点击「本地目录接管」中的引用按钮自动追加"
+                    placeholder={t("Click Cite in Local Directory to append automatically")}
                   />
                 </label>
 
@@ -1526,7 +1589,7 @@ export function ProjectResearch({
                         <button
                           type="button"
                           onClick={() => setEditSource((prev) => removeSource(prev, item))}
-                          aria-label={`移除证据 ${item}`}
+                          aria-label={t("Remove evidence {item}", { item })}
                         >
                           <XIcon className="size-2.5" />
                         </button>
@@ -1537,7 +1600,7 @@ export function ProjectResearch({
 
                 {lines.length > 1 && (
                   <label className="flex flex-col gap-1 text-xs font-medium">
-                    所属研究线
+                    {t("Research line")}
                     <NativeSelect
                       value={editLineId}
                       onChange={(e) => setEditLineId(e.target.value)}
@@ -1561,7 +1624,7 @@ export function ProjectResearch({
                     onClick={() => void handleDeleteEntry(selectedEntry)}
                   >
                     <Trash2Icon className="size-3.5" />
-                    删除
+                    {t("Delete")}
                   </Button>
                   <Button
                     size="sm"
@@ -1570,7 +1633,7 @@ export function ProjectResearch({
                     onClick={() => void handleSaveEntry()}
                   >
                     {savingEntry ? <Loader2Icon className="size-3 animate-spin" /> : <SaveIcon className="size-3" />}
-                    保存修改
+                    {t("Save changes")}
                   </Button>
                 </div>
               </div>

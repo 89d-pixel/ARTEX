@@ -337,6 +337,43 @@ class RevlabStaticServerTests(unittest.TestCase):
         self.assertIn("timed out", result["error"])
         self.assertIsNotNone(result["returncode"])
 
+    def test_null_int_arguments_and_unimplemented_symbolic_engines(self):
+        sample = self.workspace / "dummy.bin"
+        sample.write_bytes(b"\x7fELF" + b"\x00" * 64)
+
+        result, payload = self.call_tool(
+            "revlab_static_binary_info",
+            {"path": "dummy.bin", "max_symbols": None, "scan_crypto": None},
+        )
+        self.assertFalse(result["isError"])
+        self.assertEqual(payload["path"], "dummy.bin")
+
+        result, payload = self.call_tool(
+            "revlab_static_deobf_symbolic",
+            {
+                "path": "dummy.bin",
+                "function_addr": "0x1000",
+                "engine": "miasm",
+                "max_blocks": None,
+            },
+        )
+        self.assertFalse(result["isError"])
+        self.assertFalse(payload["available"])
+        self.assertFalse(payload["implemented"])
+        self.assertIn("not yet implemented", payload["error"])
+        self.assertFalse(payload["engines"]["miasm"]["implemented"])
+        self.assertFalse(payload["engines"]["triton"]["implemented"])
+        self.assertTrue(payload["engines"]["angr"]["implemented"])
+
+    def test_zip_member_bounded_streaming_limit(self):
+        zpath = self.workspace / "bounded.zip"
+        with zipfile.ZipFile(zpath, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("big.txt", b"A" * 50000)
+        with zipfile.ZipFile(zpath, "r") as zf:
+            data, truncated = server.read_zip_member_bounded(zf, "big.txt", 1024)
+        self.assertTrue(truncated)
+        self.assertEqual(len(data), 1024)
+
 
 if __name__ == "__main__":
     unittest.main()

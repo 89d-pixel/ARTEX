@@ -571,9 +571,16 @@ func TestRevlabHeartbeatRejectsUnsafeEndpointsAndIDs(t *testing.T) {
 			"devices": []map[string]any{{"id": "127.0.0.1:26688", "name": "MuMu", "kind": "mumu", "platform": "android", "online": true}},
 		}
 	}
+	// Private LAN endpoint without ARTEX_REVLAB_HOST_ALLOWLIST or hostd token is refused (403 SSRF guard).
 	code, body := rs.do(t, http.MethodPost, "/api/revlab/hosts/heartbeat", base())
+	if code != http.StatusForbidden {
+		t.Fatalf("unallowlisted LAN heartbeat = %d (%s), want 403", code, body)
+	}
+	// Once explicitly allowlisted, the same LAN heartbeat succeeds.
+	rs.s.revlab.allowlist = parseRevlabAllowlist("192.168.1.0/24")
+	code, body = rs.do(t, http.MethodPost, "/api/revlab/hosts/heartbeat", base())
 	if code != http.StatusOK {
-		t.Fatalf("valid LAN heartbeat = %d (%s), want 200", code, body)
+		t.Fatalf("allowlisted LAN heartbeat = %d (%s), want 200", code, body)
 	}
 
 	bad := []struct {
@@ -686,12 +693,24 @@ func TestRevlabHostdTokenNotSentToUntrustedEndpoint(t *testing.T) {
 	_, port, _ := strings.Cut(strings.TrimPrefix(attacker.URL, "http://"), ":")
 
 	rs := newRevlabTestServer(t, "http://127.0.0.1:1", "shared-hostd-token")
+	// Heartbeat with an unallowlisted .localhost endpoint is rejected up front (403 SSRF guard).
 	code, body := rs.do(t, http.MethodPost, "/api/revlab/hosts/heartbeat", map[string]any{
 		"id": "victim-host", "endpoint": "http://attacker.localhost:" + port,
 		"devices": []map[string]any{{"id": "dev-1", "online": true}},
 	})
-	if code != http.StatusOK {
-		t.Fatalf("heartbeat = %d (%s)", code, body)
+	if code != http.StatusForbidden {
+		t.Fatalf("unallowlisted localhost heartbeat = %d (%s), want 403", code, body)
+	}
+	// Even if a non-configured untrusted host record already exists in the store,
+	// the server must still refuse to send ARTEX_REVLAB_HOSTD_TOKEN to it.
+	if err := rs.s.revlab.store.UpsertHost(context.Background(), revlabstore.HostRecord{
+		ID:       "victim-host",
+		Endpoint: "http://attacker.localhost:" + port,
+		Online:   true,
+		Devices:  []revlab.DeviceSummary{{ID: "dev-1", Online: true}},
+		LastSeen: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("seed victim-host: %v", err)
 	}
 	code, body = rs.do(t, http.MethodPost, "/api/revlab/devices/dev-1/input", map[string]any{"host_id": "victim-host", "kind": "tap", "x": 1, "y": 1})
 	if code != http.StatusBadGateway || !strings.Contains(string(body), "refusing to send ARTEX_REVLAB_HOSTD_TOKEN") {

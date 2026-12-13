@@ -15,7 +15,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"maps"
 	"path"
 	"sort"
 	"strconv"
@@ -273,16 +272,34 @@ func (s *Store) Migrate(ctx context.Context) error {
 		return nil
 	}
 
+	// Serialize concurrent migrations on the same PostgreSQL schema using a
+	// session-scoped advisory lock pinned to one dedicated connection.
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire migration conn: %w", err)
+	}
+	defer conn.Close()
+
+	const migrationLockKey = 728194503
+	if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock(hashtext(current_schema()), $1)`, migrationLockKey); err != nil {
+		return fmt.Errorf("acquire migration advisory lock: %w", err)
+	}
+	defer func() {
+		unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = conn.ExecContext(unlockCtx, `SELECT pg_advisory_unlock(hashtext(current_schema()), $1)`, migrationLockKey)
+	}()
+
 	const ensureTableSQL = `
 CREATE TABLE IF NOT EXISTS revlab_schema_migrations (
 	version    INT PRIMARY KEY,
 	applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
 )`
-	if _, err := s.db.ExecContext(ctx, ensureTableSQL); err != nil {
+	if _, err := conn.ExecContext(ctx, ensureTableSQL); err != nil {
 		return fmt.Errorf("ensure revlab_schema_migrations: %w", err)
 	}
 
-	rows, err := s.db.QueryContext(ctx, `SELECT version FROM revlab_schema_migrations`)
+	rows, err := conn.QueryContext(ctx, `SELECT version FROM revlab_schema_migrations`)
 	if err != nil {
 		return fmt.Errorf("query applied migrations: %w", err)
 	}
@@ -306,7 +323,7 @@ CREATE TABLE IF NOT EXISTS revlab_schema_migrations (
 		if applied[m.Version] {
 			continue
 		}
-		tx, err := s.db.BeginTx(ctx, nil)
+		tx, err := conn.BeginTx(ctx, nil)
 		if err != nil {
 			return fmt.Errorf("begin migration %d: %w", m.Version, err)
 		}
@@ -400,7 +417,7 @@ ORDER BY id ASC`)
 	}
 	defer rows.Close()
 
-	var out []HostRecord
+	out := make([]HostRecord, 0)
 	for rows.Next() {
 		rec, err := scanHostRow(rows)
 		if err != nil {
@@ -474,6 +491,7 @@ func (s *Store) UpsertTarget(ctx context.Context, target TargetRecord) error {
 	if strings.TrimSpace(target.ID) == "" {
 		return errors.New("target id is required")
 	}
+	target.SHA256 = strings.ToLower(strings.TrimSpace(target.SHA256))
 	if target.CreatedAt.IsZero() {
 		target.CreatedAt = s.currentTime()
 	} else {
@@ -854,10 +872,14 @@ func (s *Store) UpsertEntities(ctx context.Context, entities []EntityRecord) err
 	if s.db == nil {
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		// Validate every target reference BEFORE mutating memory so a failing
+		// batch never leaves partial writes (matching PG transaction atomicity).
 		for _, e := range entities {
 			if _, ok := s.mem.targets[e.TargetID]; !ok {
 				return fmt.Errorf("target %q does not exist", e.TargetID)
 			}
+		}
+		for _, e := range entities {
 			cp := cloneEntityRecord(e)
 			if cp.CreatedAt.IsZero() {
 				cp.CreatedAt = now
@@ -957,13 +979,14 @@ ORDER BY kind ASC, name ASC, id ASC`, targetID, kind)
 	}
 	defer rows.Close()
 
-	var out []EntityRecord
+	out := make([]EntityRecord, 0)
 	for rows.Next() {
 		var rec EntityRecord
 		var attrsRaw []byte
 		if err := rows.Scan(&rec.ID, &rec.TargetID, &rec.Kind, &rec.Name, &attrsRaw, &rec.CreatedAt); err != nil {
 			return nil, err
 		}
+		rec.CreatedAt = rec.CreatedAt.UTC()
 		if len(attrsRaw) > 0 {
 			if err := json.Unmarshal(attrsRaw, &rec.Attrs); err != nil {
 				return nil, fmt.Errorf("unmarshal entity attrs: %w", err)
@@ -977,6 +1000,10 @@ ORDER BY kind ASC, name ASC, id ASC`, targetID, kind)
 // ---------- Call Graph ----------
 
 // SaveCallGraph upserts all nodes and edges from g under targetID.
+// Both memory and PostgreSQL modes apply the exact same Go merge semantics
+// (callgraph.MergeNode / callgraph.MergeEdge): preserving non-empty fields,
+// unioning list metadata and task/intent IDs, protecting symbol_reviewed, and
+// clamping hit counts at callgraph.MaxHitCount.
 func (s *Store) SaveCallGraph(ctx context.Context, targetID string, g *callgraph.Graph) error {
 	if strings.TrimSpace(targetID) == "" {
 		return errors.New("target_id is required")
@@ -984,8 +1011,13 @@ func (s *Store) SaveCallGraph(ctx context.Context, targetID string, g *callgraph
 	if g == nil {
 		return nil
 	}
-	nodes := g.Nodes()
-	edges := g.Edges()
+	// Capture an atomic snapshot and normalize into a clean batch graph so
+	// edge endpoints exist as nodes and inherit task/intent attribution.
+	snap := g.Snapshot()
+	batch := callgraph.New(targetID)
+	batch.Merge(snap.Nodes, snap.Edges)
+	nodes := batch.Nodes()
+	edges := batch.Edges()
 
 	if s.db == nil {
 		s.mu.Lock()
@@ -1003,69 +1035,242 @@ func (s *Store) SaveCallGraph(ctx context.Context, targetID string, g *callgraph
 	if err != nil {
 		return err
 	}
+	defer func() { _ = tx.Rollback() }()
 
-	nodeStmt, err := tx.PrepareContext(ctx, `
-INSERT INTO revlab_callgraph_nodes (target_id, node_id, name, lang, pkg, addr, file_path, hit_count, meta_json)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)
-ON CONFLICT (target_id, node_id) DO UPDATE SET
-	name      = CASE WHEN EXCLUDED.name <> '' THEN EXCLUDED.name ELSE revlab_callgraph_nodes.name END,
-	lang      = CASE WHEN EXCLUDED.lang <> '' THEN EXCLUDED.lang ELSE revlab_callgraph_nodes.lang END,
-	pkg       = CASE WHEN EXCLUDED.pkg <> '' THEN EXCLUDED.pkg ELSE revlab_callgraph_nodes.pkg END,
-	addr      = CASE WHEN EXCLUDED.addr <> '' THEN EXCLUDED.addr ELSE revlab_callgraph_nodes.addr END,
-	file_path = CASE WHEN EXCLUDED.file_path <> '' THEN EXCLUDED.file_path ELSE revlab_callgraph_nodes.file_path END,
-	hit_count = GREATEST(revlab_callgraph_nodes.hit_count, EXCLUDED.hit_count),
-	meta_json = revlab_callgraph_nodes.meta_json || EXCLUDED.meta_json`)
-	if err != nil {
-		_ = tx.Rollback()
-		return err
+	// Serialize per-target writes so concurrent DB connections inserting a
+	// brand-new node/edge for the first time never race past FOR UPDATE and
+	// lose task_ids / intent_ids / meta_json.
+	if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtext('revlab_cg:' || $1))", targetID); err != nil {
+		return fmt.Errorf("lock callgraph save: %w", err)
 	}
-	defer nodeStmt.Close()
 
-	for _, n := range nodes {
-		metaJSON, err := marshalJSONMap(n.Meta)
+	// 1. Lock and load existing matching nodes, then merge via callgraph.MergeNode.
+	existingNodes := make(map[string]callgraph.Node, len(nodes))
+	if len(nodes) > 0 {
+		nodeIDs := make([]string, len(nodes))
+		for i, n := range nodes {
+			nodeIDs[i] = n.ID
+		}
+		rows, err := tx.QueryContext(ctx, `
+SELECT node_id, name, lang, pkg, addr, file_path, hit_count,
+       source_task_id, COALESCE(array_to_json(task_ids), '[]'::json),
+       COALESCE(array_to_json(intent_ids), '[]'::json), meta_json
+FROM revlab_callgraph_nodes
+WHERE target_id = $1 AND node_id = ANY($2::text[])
+ORDER BY node_id ASC
+FOR UPDATE`, targetID, nodeIDs)
 		if err != nil {
-			_ = tx.Rollback()
-			return fmt.Errorf("marshal node meta: %w", err)
+			return fmt.Errorf("lock existing callgraph nodes: %w", err)
 		}
-		if _, err := nodeStmt.ExecContext(ctx,
-			targetID, n.ID, n.Name, string(n.Lang), n.Pkg, n.Addr, n.FilePath, n.HitCount, string(metaJSON),
-		); err != nil {
-			_ = tx.Rollback()
+		for rows.Next() {
+			var n callgraph.Node
+			var lang string
+			var taskRaw, intentRaw, metaRaw []byte
+			if err := rows.Scan(
+				&n.ID, &n.Name, &lang, &n.Pkg, &n.Addr, &n.FilePath, &n.HitCount,
+				&n.SourceTaskID, &taskRaw, &intentRaw, &metaRaw,
+			); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("scan existing callgraph node: %w", err)
+			}
+			n.Lang = callgraph.MethodLang(lang)
+			if n.TaskIDs, err = unmarshalInt64JSON(taskRaw); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("unmarshal node task_ids: %w", err)
+			}
+			if n.IntentIDs, err = unmarshalInt64JSON(intentRaw); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("unmarshal node intent_ids: %w", err)
+			}
+			if len(metaRaw) > 0 {
+				if err := json.Unmarshal(metaRaw, &n.Meta); err != nil {
+					_ = rows.Close()
+					return fmt.Errorf("unmarshal existing node meta: %w", err)
+				}
+			}
+			existingNodes[n.ID] = n
+		}
+		if err := rows.Close(); err != nil {
 			return err
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+
+		nodeStmt, err := tx.PrepareContext(ctx, `
+INSERT INTO revlab_callgraph_nodes (
+	target_id, node_id, name, lang, pkg, addr, file_path, hit_count,
+	source_task_id, task_ids, intent_ids, meta_json
+)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::bigint[], $11::bigint[], $12::jsonb)
+ON CONFLICT (target_id, node_id) DO UPDATE SET
+	name           = EXCLUDED.name,
+	lang           = EXCLUDED.lang,
+	pkg            = EXCLUDED.pkg,
+	addr           = EXCLUDED.addr,
+	file_path      = EXCLUDED.file_path,
+	hit_count      = EXCLUDED.hit_count,
+	source_task_id = EXCLUDED.source_task_id,
+	task_ids       = EXCLUDED.task_ids,
+	intent_ids     = EXCLUDED.intent_ids,
+	meta_json      = EXCLUDED.meta_json`)
+		if err != nil {
+			return err
+		}
+		defer nodeStmt.Close()
+
+		for _, in := range nodes {
+			merged := in
+			if prev, exists := existingNodes[in.ID]; exists {
+				callgraph.MergeNode(&prev, in)
+				merged = prev
+			} else {
+				if merged.HitCount < 0 {
+					merged.HitCount = 0
+				} else if merged.HitCount > callgraph.MaxHitCount {
+					merged.HitCount = callgraph.MaxHitCount
+				}
+				merged.TaskIDs = callgraph.MergeInt64IDs(merged.TaskIDs, nil, merged.SourceTaskID)
+				if merged.SourceTaskID == 0 && len(merged.TaskIDs) > 0 {
+					merged.SourceTaskID = merged.TaskIDs[0]
+				}
+				merged.IntentIDs = callgraph.MergeInt64IDs(merged.IntentIDs, nil)
+			}
+			metaJSON, err := marshalJSONMap(merged.Meta)
+			if err != nil {
+				return fmt.Errorf("marshal node meta: %w", err)
+			}
+			if _, err := nodeStmt.ExecContext(ctx,
+				targetID, merged.ID, merged.Name, string(merged.Lang), merged.Pkg, merged.Addr, merged.FilePath,
+				merged.HitCount, merged.SourceTaskID,
+				formatPGInt64Array(merged.TaskIDs), formatPGInt64Array(merged.IntentIDs),
+				string(metaJSON),
+			); err != nil {
+				return err
+			}
 		}
 	}
 
-	edgeStmt, err := tx.PrepareContext(ctx, `
-INSERT INTO revlab_callgraph_edges (target_id, src_id, dst_id, kind, hit_count, first_hit_at, sample_args)
-VALUES ($1, $2, $3, $4, $5, $6, $7)
+	// 2. Lock and load existing matching edges, then merge via callgraph.MergeEdge.
+	if len(edges) > 0 {
+		srcSet := make(map[string]struct{}, len(edges))
+		srcIDs := make([]string, 0, len(edges))
+		for _, e := range edges {
+			if _, dup := srcSet[e.SrcID]; !dup {
+				srcSet[e.SrcID] = struct{}{}
+				srcIDs = append(srcIDs, e.SrcID)
+			}
+		}
+		sort.Strings(srcIDs)
+
+		existingEdges := make(map[callgraph.EdgeKey]callgraph.Edge, len(edges))
+		eRows, err := tx.QueryContext(ctx, `
+SELECT src_id, dst_id, kind, hit_count, first_hit_at, sample_args,
+       source_task_id, COALESCE(array_to_json(task_ids), '[]'::json),
+       COALESCE(array_to_json(intent_ids), '[]'::json), meta_json
+FROM revlab_callgraph_edges
+WHERE target_id = $1 AND src_id = ANY($2::text[])
+ORDER BY src_id ASC, dst_id ASC, kind ASC
+FOR UPDATE`, targetID, srcIDs)
+		if err != nil {
+			return fmt.Errorf("lock existing callgraph edges: %w", err)
+		}
+		for eRows.Next() {
+			var e callgraph.Edge
+			var kind string
+			var firstHit sql.NullTime
+			var taskRaw, intentRaw, metaRaw []byte
+			if err := eRows.Scan(
+				&e.SrcID, &e.DstID, &kind, &e.HitCount, &firstHit, &e.SampleArgs,
+				&e.SourceTaskID, &taskRaw, &intentRaw, &metaRaw,
+			); err != nil {
+				_ = eRows.Close()
+				return fmt.Errorf("scan existing callgraph edge: %w", err)
+			}
+			e.Kind = callgraph.EdgeKind(kind)
+			if firstHit.Valid {
+				ts := firstHit.Time.UTC()
+				e.FirstHitAt = &ts
+			}
+			if e.TaskIDs, err = unmarshalInt64JSON(taskRaw); err != nil {
+				_ = eRows.Close()
+				return fmt.Errorf("unmarshal edge task_ids: %w", err)
+			}
+			if e.IntentIDs, err = unmarshalInt64JSON(intentRaw); err != nil {
+				_ = eRows.Close()
+				return fmt.Errorf("unmarshal edge intent_ids: %w", err)
+			}
+			if len(metaRaw) > 0 {
+				if err := json.Unmarshal(metaRaw, &e.Meta); err != nil {
+					_ = eRows.Close()
+					return fmt.Errorf("unmarshal existing edge meta: %w", err)
+				}
+			}
+			existingEdges[callgraph.EdgeKey{SrcID: e.SrcID, DstID: e.DstID, Kind: e.Kind}] = e
+		}
+		if err := eRows.Close(); err != nil {
+			return err
+		}
+		if err := eRows.Err(); err != nil {
+			return err
+		}
+
+		edgeStmt, err := tx.PrepareContext(ctx, `
+INSERT INTO revlab_callgraph_edges (
+	target_id, src_id, dst_id, kind, hit_count, first_hit_at, sample_args,
+	source_task_id, task_ids, intent_ids, meta_json
+)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::bigint[], $10::bigint[], $11::jsonb)
 ON CONFLICT (target_id, src_id, dst_id, kind) DO UPDATE SET
-	hit_count    = GREATEST(revlab_callgraph_edges.hit_count, EXCLUDED.hit_count),
-	first_hit_at = CASE
-		WHEN revlab_callgraph_edges.first_hit_at IS NULL THEN EXCLUDED.first_hit_at
-		WHEN EXCLUDED.first_hit_at IS NULL THEN revlab_callgraph_edges.first_hit_at
-		ELSE LEAST(revlab_callgraph_edges.first_hit_at, EXCLUDED.first_hit_at)
-	END,
-	sample_args  = CASE WHEN EXCLUDED.sample_args <> '' THEN EXCLUDED.sample_args ELSE revlab_callgraph_edges.sample_args END`)
-	if err != nil {
-		_ = tx.Rollback()
-		return err
-	}
-	defer edgeStmt.Close()
-
-	for _, e := range edges {
-		var firstHit sql.NullTime
-		if e.FirstHitAt != nil {
-			firstHit = sql.NullTime{Time: e.FirstHitAt.UTC(), Valid: true}
-		}
-		kind := e.Kind
-		if kind == "" {
-			kind = callgraph.EdgeStatic
-		}
-		if _, err := edgeStmt.ExecContext(ctx,
-			targetID, e.SrcID, e.DstID, string(kind), e.HitCount, firstHit, e.SampleArgs,
-		); err != nil {
-			_ = tx.Rollback()
+	hit_count      = EXCLUDED.hit_count,
+	first_hit_at   = EXCLUDED.first_hit_at,
+	sample_args    = EXCLUDED.sample_args,
+	source_task_id = EXCLUDED.source_task_id,
+	task_ids       = EXCLUDED.task_ids,
+	intent_ids     = EXCLUDED.intent_ids,
+	meta_json      = EXCLUDED.meta_json`)
+		if err != nil {
 			return err
+		}
+		defer edgeStmt.Close()
+
+		for _, in := range edges {
+			if in.Kind == "" {
+				in.Kind = callgraph.EdgeStatic
+			}
+			key := callgraph.EdgeKey{SrcID: in.SrcID, DstID: in.DstID, Kind: in.Kind}
+			merged := in
+			if prev, exists := existingEdges[key]; exists {
+				callgraph.MergeEdge(&prev, in)
+				merged = prev
+			} else {
+				if merged.HitCount < 0 {
+					merged.HitCount = 0
+				} else if merged.HitCount > callgraph.MaxHitCount {
+					merged.HitCount = callgraph.MaxHitCount
+				}
+				merged.TaskIDs = callgraph.MergeInt64IDs(merged.TaskIDs, nil, merged.SourceTaskID)
+				if merged.SourceTaskID == 0 && len(merged.TaskIDs) > 0 {
+					merged.SourceTaskID = merged.TaskIDs[0]
+				}
+				merged.IntentIDs = callgraph.MergeInt64IDs(merged.IntentIDs, nil)
+			}
+			var firstHit sql.NullTime
+			if merged.FirstHitAt != nil {
+				firstHit = sql.NullTime{Time: merged.FirstHitAt.UTC(), Valid: true}
+			}
+			metaJSON, err := marshalJSONMap(merged.Meta)
+			if err != nil {
+				return fmt.Errorf("marshal edge meta: %w", err)
+			}
+			if _, err := edgeStmt.ExecContext(ctx,
+				targetID, merged.SrcID, merged.DstID, string(merged.Kind),
+				merged.HitCount, firstHit, merged.SampleArgs, merged.SourceTaskID,
+				formatPGInt64Array(merged.TaskIDs), formatPGInt64Array(merged.IntentIDs),
+				string(metaJSON),
+			); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -1122,6 +1327,10 @@ func (s *Store) RecordDynamicHits(ctx context.Context, targetID string, hits []c
 	if err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtext('revlab_cg:' || $1))", targetID); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("lock callgraph hits: %w", err)
+	}
 	for _, hit := range normalized {
 		if err := recordDynamicHitTx(ctx, tx, targetID, hit); err != nil {
 			_ = tx.Rollback()
@@ -1137,19 +1346,40 @@ func (s *Store) RecordDynamicHits(ctx context.Context, targetID string, hits []c
 var hitCountCeilingSQL = strconv.FormatInt(callgraph.MaxHitCount, 10)
 
 func recordDynamicHitTx(ctx context.Context, tx *sql.Tx, targetID string, hit callgraph.DynamicHit) error {
+	var taskArr, intentArr string
+	if hit.TaskID > 0 {
+		taskArr = formatPGInt64Array([]int64{hit.TaskID})
+	} else {
+		taskArr = "{}"
+	}
+	if hit.IntentID > 0 {
+		intentArr = formatPGInt64Array([]int64{hit.IntentID})
+	} else {
+		intentArr = "{}"
+	}
+
 	upsertHitNode := func(id, name string, lang callgraph.MethodLang, pkg string) error {
 		if name == "" {
 			name = id
 		}
 		_, err := tx.ExecContext(ctx, `
-INSERT INTO revlab_callgraph_nodes (target_id, node_id, name, lang, pkg, hit_count, meta_json)
-VALUES ($1, $2, $3, $4, $5, $6, '{}'::jsonb)
+INSERT INTO revlab_callgraph_nodes (target_id, node_id, name, lang, pkg, hit_count, source_task_id, task_ids, intent_ids, meta_json)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8::bigint[], $9::bigint[], '{}'::jsonb)
 ON CONFLICT (target_id, node_id) DO UPDATE SET
-	name      = CASE WHEN revlab_callgraph_nodes.name = '' OR revlab_callgraph_nodes.name = revlab_callgraph_nodes.node_id THEN EXCLUDED.name ELSE revlab_callgraph_nodes.name END,
-	lang      = CASE WHEN revlab_callgraph_nodes.lang = '' THEN EXCLUDED.lang ELSE revlab_callgraph_nodes.lang END,
-	pkg       = CASE WHEN revlab_callgraph_nodes.pkg = '' THEN EXCLUDED.pkg ELSE revlab_callgraph_nodes.pkg END,
-	hit_count = LEAST(revlab_callgraph_nodes.hit_count + EXCLUDED.hit_count, `+hitCountCeilingSQL+`)`,
-			targetID, id, name, string(lang), pkg, hit.Count,
+	name           = CASE WHEN revlab_callgraph_nodes.name = '' OR revlab_callgraph_nodes.name = revlab_callgraph_nodes.node_id THEN EXCLUDED.name ELSE revlab_callgraph_nodes.name END,
+	lang           = CASE WHEN revlab_callgraph_nodes.lang = '' THEN EXCLUDED.lang ELSE revlab_callgraph_nodes.lang END,
+	pkg            = CASE WHEN revlab_callgraph_nodes.pkg = '' THEN EXCLUDED.pkg ELSE revlab_callgraph_nodes.pkg END,
+	hit_count      = LEAST(revlab_callgraph_nodes.hit_count + EXCLUDED.hit_count, `+hitCountCeilingSQL+`),
+	source_task_id = CASE WHEN revlab_callgraph_nodes.source_task_id = 0 THEN EXCLUDED.source_task_id ELSE revlab_callgraph_nodes.source_task_id END,
+	task_ids       = CASE
+		WHEN cardinality(EXCLUDED.task_ids) = 0 THEN revlab_callgraph_nodes.task_ids
+		ELSE (SELECT ARRAY(SELECT DISTINCT v FROM unnest(revlab_callgraph_nodes.task_ids || EXCLUDED.task_ids) AS v WHERE v > 0 ORDER BY v LIMIT 512))
+	END,
+	intent_ids     = CASE
+		WHEN cardinality(EXCLUDED.intent_ids) = 0 THEN revlab_callgraph_nodes.intent_ids
+		ELSE (SELECT ARRAY(SELECT DISTINCT v FROM unnest(revlab_callgraph_nodes.intent_ids || EXCLUDED.intent_ids) AS v WHERE v > 0 ORDER BY v LIMIT 512))
+	END`,
+			targetID, id, name, string(lang), pkg, hit.Count, hit.TaskID, taskArr, intentArr,
 		)
 		return err
 	}
@@ -1170,7 +1400,7 @@ ON CONFLICT (target_id, node_id) DO UPDATE SET
 
 	edgeKind := hit.Kind
 	if edgeKind == "" {
-		// Match an existing static/JNI edge if present; otherwise synthesize EdgeDynamic.
+		// Match an existing edge with deterministic priority aligned to callgraph.edgeKindPriority.
 		var existingKind string
 		err := tx.QueryRowContext(ctx, `
 SELECT kind FROM revlab_callgraph_edges
@@ -1182,8 +1412,14 @@ ORDER BY CASE kind
 	WHEN 'vm_handler' THEN 3
 	WHEN 'deobf_recovered' THEN 4
 	WHEN 'dynamic' THEN 5
-	ELSE 6
-END ASC
+	WHEN 'ipc' THEN 6
+	WHEN 'hook' THEN 7
+	WHEN 'mem_rw' THEN 8
+	WHEN 'syscall' THEN 9
+	WHEN 'network' THEN 10
+	WHEN 'data_flow' THEN 11
+	ELSE 12
+END ASC, kind ASC
 LIMIT 1`, targetID, hit.SrcID, hit.DstID).Scan(&existingKind)
 		switch {
 		case err == nil && existingKind != "":
@@ -1196,16 +1432,25 @@ LIMIT 1`, targetID, hit.SrcID, hit.DstID).Scan(&existingKind)
 	}
 
 	_, err := tx.ExecContext(ctx, `
-INSERT INTO revlab_callgraph_edges (target_id, src_id, dst_id, kind, hit_count, first_hit_at, sample_args)
-VALUES ($1, $2, $3, $4, $5, $6, $7)
+INSERT INTO revlab_callgraph_edges (target_id, src_id, dst_id, kind, hit_count, first_hit_at, sample_args, source_task_id, task_ids, intent_ids, meta_json)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::bigint[], $10::bigint[], '{}'::jsonb)
 ON CONFLICT (target_id, src_id, dst_id, kind) DO UPDATE SET
-	hit_count    = LEAST(revlab_callgraph_edges.hit_count + EXCLUDED.hit_count, `+hitCountCeilingSQL+`),
-	first_hit_at = CASE
+	hit_count      = LEAST(revlab_callgraph_edges.hit_count + EXCLUDED.hit_count, `+hitCountCeilingSQL+`),
+	first_hit_at   = CASE
 		WHEN revlab_callgraph_edges.first_hit_at IS NULL THEN EXCLUDED.first_hit_at
 		ELSE LEAST(revlab_callgraph_edges.first_hit_at, EXCLUDED.first_hit_at)
 	END,
-	sample_args  = CASE WHEN EXCLUDED.sample_args <> '' THEN EXCLUDED.sample_args ELSE revlab_callgraph_edges.sample_args END`,
-		targetID, hit.SrcID, hit.DstID, string(edgeKind), hit.Count, hit.Timestamp, hit.SampleArgs,
+	sample_args    = CASE WHEN EXCLUDED.sample_args <> '' THEN EXCLUDED.sample_args ELSE revlab_callgraph_edges.sample_args END,
+	source_task_id = CASE WHEN revlab_callgraph_edges.source_task_id = 0 THEN EXCLUDED.source_task_id ELSE revlab_callgraph_edges.source_task_id END,
+	task_ids       = CASE
+		WHEN cardinality(EXCLUDED.task_ids) = 0 THEN revlab_callgraph_edges.task_ids
+		ELSE (SELECT ARRAY(SELECT DISTINCT v FROM unnest(revlab_callgraph_edges.task_ids || EXCLUDED.task_ids) AS v WHERE v > 0 ORDER BY v LIMIT 512))
+	END,
+	intent_ids     = CASE
+		WHEN cardinality(EXCLUDED.intent_ids) = 0 THEN revlab_callgraph_edges.intent_ids
+		ELSE (SELECT ARRAY(SELECT DISTINCT v FROM unnest(revlab_callgraph_edges.intent_ids || EXCLUDED.intent_ids) AS v WHERE v > 0 ORDER BY v LIMIT 512))
+	END`,
+		targetID, hit.SrcID, hit.DstID, string(edgeKind), hit.Count, hit.Timestamp, hit.SampleArgs, hit.TaskID, taskArr, intentArr,
 	)
 	return err
 }
@@ -1234,23 +1479,17 @@ func (s *Store) TargetExists(ctx context.Context, id string) (bool, error) {
 	return true, nil
 }
 
-// LoadCallGraph loads the full call graph (nodes + edges) for targetID.
-func (s *Store) LoadCallGraph(ctx context.Context, targetID string) (*callgraph.Graph, error) {
+// loadCallGraphInTx loads all call-graph nodes and edges (including migration
+// 0006 source_task_id, task_ids, intent_ids, and edge meta_json columns) within
+// an existing SQL transaction so LoadCallGraph and GetReportWorkbenchSnapshot
+// always see the exact same schema.
+func loadCallGraphInTx(ctx context.Context, tx *sql.Tx, targetID string) (*callgraph.Graph, error) {
 	g := callgraph.New(targetID)
 
-	if s.db == nil {
-		s.mu.RLock()
-		defer s.mu.RUnlock()
-		stored, ok := s.mem.graphs[targetID]
-		if !ok {
-			return g, nil
-		}
-		g.MergeStatic(stored.Nodes(), stored.Edges())
-		return g, nil
-	}
-
-	nodeRows, err := s.db.QueryContext(ctx, `
-SELECT node_id, name, lang, pkg, addr, file_path, hit_count, meta_json
+	nodeRows, err := tx.QueryContext(ctx, `
+SELECT node_id, name, lang, pkg, addr, file_path, hit_count,
+       source_task_id, COALESCE(array_to_json(task_ids), '[]'::json),
+       COALESCE(array_to_json(intent_ids), '[]'::json), meta_json
 FROM revlab_callgraph_nodes
 WHERE target_id = $1
 ORDER BY node_id`, targetID)
@@ -1261,12 +1500,23 @@ ORDER BY node_id`, targetID)
 	for nodeRows.Next() {
 		var n callgraph.Node
 		var lang string
-		var metaRaw []byte
-		if err := nodeRows.Scan(&n.ID, &n.Name, &lang, &n.Pkg, &n.Addr, &n.FilePath, &n.HitCount, &metaRaw); err != nil {
+		var taskRaw, intentRaw, metaRaw []byte
+		if err := nodeRows.Scan(
+			&n.ID, &n.Name, &lang, &n.Pkg, &n.Addr, &n.FilePath, &n.HitCount,
+			&n.SourceTaskID, &taskRaw, &intentRaw, &metaRaw,
+		); err != nil {
 			_ = nodeRows.Close()
 			return nil, err
 		}
 		n.Lang = callgraph.MethodLang(lang)
+		if n.TaskIDs, err = unmarshalInt64JSON(taskRaw); err != nil {
+			_ = nodeRows.Close()
+			return nil, fmt.Errorf("unmarshal node task_ids: %w", err)
+		}
+		if n.IntentIDs, err = unmarshalInt64JSON(intentRaw); err != nil {
+			_ = nodeRows.Close()
+			return nil, fmt.Errorf("unmarshal node intent_ids: %w", err)
+		}
 		if len(metaRaw) > 0 {
 			if err := json.Unmarshal(metaRaw, &n.Meta); err != nil {
 				_ = nodeRows.Close()
@@ -1282,8 +1532,10 @@ ORDER BY node_id`, targetID)
 		return nil, err
 	}
 
-	edgeRows, err := s.db.QueryContext(ctx, `
-SELECT src_id, dst_id, kind, hit_count, first_hit_at, sample_args
+	edgeRows, err := tx.QueryContext(ctx, `
+SELECT src_id, dst_id, kind, hit_count, first_hit_at, sample_args,
+       source_task_id, COALESCE(array_to_json(task_ids), '[]'::json),
+       COALESCE(array_to_json(intent_ids), '[]'::json), meta_json
 FROM revlab_callgraph_edges
 WHERE target_id = $1
 ORDER BY src_id, dst_id, kind`, targetID)
@@ -1295,7 +1547,11 @@ ORDER BY src_id, dst_id, kind`, targetID)
 		var e callgraph.Edge
 		var kind string
 		var firstHit sql.NullTime
-		if err := edgeRows.Scan(&e.SrcID, &e.DstID, &kind, &e.HitCount, &firstHit, &e.SampleArgs); err != nil {
+		var taskRaw, intentRaw, metaRaw []byte
+		if err := edgeRows.Scan(
+			&e.SrcID, &e.DstID, &kind, &e.HitCount, &firstHit, &e.SampleArgs,
+			&e.SourceTaskID, &taskRaw, &intentRaw, &metaRaw,
+		); err != nil {
 			_ = edgeRows.Close()
 			return nil, err
 		}
@@ -1303,6 +1559,20 @@ ORDER BY src_id, dst_id, kind`, targetID)
 		if firstHit.Valid {
 			ts := firstHit.Time.UTC()
 			e.FirstHitAt = &ts
+		}
+		if e.TaskIDs, err = unmarshalInt64JSON(taskRaw); err != nil {
+			_ = edgeRows.Close()
+			return nil, fmt.Errorf("unmarshal edge task_ids: %w", err)
+		}
+		if e.IntentIDs, err = unmarshalInt64JSON(intentRaw); err != nil {
+			_ = edgeRows.Close()
+			return nil, fmt.Errorf("unmarshal edge intent_ids: %w", err)
+		}
+		if len(metaRaw) > 0 {
+			if err := json.Unmarshal(metaRaw, &e.Meta); err != nil {
+				_ = edgeRows.Close()
+				return nil, fmt.Errorf("unmarshal edge meta: %w", err)
+			}
 		}
 		edges = append(edges, e)
 	}
@@ -1315,6 +1585,141 @@ ORDER BY src_id, dst_id, kind`, targetID)
 
 	g.MergeStatic(nodes, edges)
 	return g, nil
+}
+
+// LoadCallGraph loads the full call graph (nodes + edges) for targetID using
+// a consistent snapshot (REPEATABLE READ READ ONLY in PostgreSQL).
+func (s *Store) LoadCallGraph(ctx context.Context, targetID string) (*callgraph.Graph, error) {
+	if s.db == nil {
+		g := callgraph.New(targetID)
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		stored, ok := s.mem.graphs[targetID]
+		if !ok {
+			return g, nil
+		}
+		snap := stored.Snapshot()
+		g.MergeStatic(snap.Nodes, snap.Edges)
+		return g, nil
+	}
+
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{
+		Isolation: sql.LevelRepeatableRead,
+		ReadOnly:  true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	return loadCallGraphInTx(ctx, tx, targetID)
+}
+
+// TaskSubgraphCount reports how many call-graph nodes and edges of a target
+// are attributed to a specific task_id.
+type TaskSubgraphCount struct {
+	TaskID int64 `json:"task_id"`
+	Nodes  int   `json:"nodes"`
+	Edges  int   `json:"edges"`
+}
+
+// CountTaskSubgraphStats returns per-task node/edge counts for targetID in a
+// single pass (in-memory) or two grouped SQL queries (PostgreSQL).
+func (s *Store) CountTaskSubgraphStats(ctx context.Context, targetID string) (map[int64]TaskSubgraphCount, error) {
+	targetID = strings.TrimSpace(targetID)
+	out := make(map[int64]TaskSubgraphCount)
+	if targetID == "" {
+		return out, nil
+	}
+
+	if s.db == nil {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		g, ok := s.mem.graphs[targetID]
+		if !ok || g == nil {
+			return out, nil
+		}
+		snap := g.Snapshot()
+		for _, n := range snap.Nodes {
+			tids := callgraph.MergeInt64IDs(n.TaskIDs, nil, n.SourceTaskID)
+			for _, tid := range tids {
+				c := out[tid]
+				c.TaskID = tid
+				c.Nodes++
+				out[tid] = c
+			}
+		}
+		for _, e := range snap.Edges {
+			tids := callgraph.MergeInt64IDs(e.TaskIDs, nil, e.SourceTaskID)
+			for _, tid := range tids {
+				c := out[tid]
+				c.TaskID = tid
+				c.Edges++
+				out[tid] = c
+			}
+		}
+		return out, nil
+	}
+
+	nodeRows, err := s.db.QueryContext(ctx, `
+SELECT tid, COUNT(*) FROM (
+    SELECT DISTINCT node_id, tid FROM (
+        SELECT node_id, unnest(task_ids) AS tid FROM revlab_callgraph_nodes WHERE target_id = $1
+        UNION ALL
+        SELECT node_id, source_task_id AS tid FROM revlab_callgraph_nodes WHERE target_id = $1 AND source_task_id > 0
+    ) raw_n WHERE tid > 0
+) dedup_n
+GROUP BY tid`, targetID)
+	if err != nil {
+		return nil, fmt.Errorf("count task subgraph nodes: %w", err)
+	}
+	for nodeRows.Next() {
+		var tid int64
+		var cnt int
+		if err := nodeRows.Scan(&tid, &cnt); err != nil {
+			_ = nodeRows.Close()
+			return nil, err
+		}
+		c := out[tid]
+		c.TaskID = tid
+		c.Nodes = cnt
+		out[tid] = c
+	}
+	if err := nodeRows.Close(); err != nil {
+		return nil, err
+	}
+	if err := nodeRows.Err(); err != nil {
+		return nil, err
+	}
+
+	edgeRows, err := s.db.QueryContext(ctx, `
+SELECT tid, COUNT(*) FROM (
+    SELECT DISTINCT src_id, dst_id, kind, tid FROM (
+        SELECT src_id, dst_id, kind, unnest(task_ids) AS tid FROM revlab_callgraph_edges WHERE target_id = $1
+        UNION ALL
+        SELECT src_id, dst_id, kind, source_task_id AS tid FROM revlab_callgraph_edges WHERE target_id = $1 AND source_task_id > 0
+    ) raw_e WHERE tid > 0
+) dedup_e
+GROUP BY tid`, targetID)
+	if err != nil {
+		return nil, fmt.Errorf("count task subgraph edges: %w", err)
+	}
+	for edgeRows.Next() {
+		var tid int64
+		var cnt int
+		if err := edgeRows.Scan(&tid, &cnt); err != nil {
+			_ = edgeRows.Close()
+			return nil, err
+		}
+		c := out[tid]
+		c.TaskID = tid
+		c.Edges = cnt
+		out[tid] = c
+	}
+	if err := edgeRows.Close(); err != nil {
+		return nil, err
+	}
+	return out, edgeRows.Err()
 }
 
 // ---------- Project summaries ----------
@@ -1560,13 +1965,14 @@ ORDER BY target_id ASC, kind ASC, id ASC`, targetIDs, kinds)
 		return nil, err
 	}
 	defer rows.Close()
-	var out []EntityRecord
+	out := make([]EntityRecord, 0)
 	for rows.Next() {
 		var rec EntityRecord
 		var attrsRaw []byte
 		if err := rows.Scan(&rec.ID, &rec.TargetID, &rec.Kind, &rec.Name, &attrsRaw, &rec.CreatedAt); err != nil {
 			return nil, err
 		}
+		rec.CreatedAt = rec.CreatedAt.UTC()
 		if len(attrsRaw) > 0 {
 			if err := json.Unmarshal(attrsRaw, &rec.Attrs); err != nil {
 				return nil, fmt.Errorf("unmarshal entity attrs: %w", err)
@@ -1606,6 +2012,10 @@ func anyStrings(v any) []string {
 
 // ---------- Device Sessions ----------
 
+func deviceSessionKey(hostID, deviceID string) string {
+	return hostID + "\x00" + deviceID
+}
+
 // SetDeviceController persists who currently controls a device ("agent" or "operator").
 func (s *Store) SetDeviceController(ctx context.Context, sess DeviceSession) error {
 	if strings.TrimSpace(sess.HostID) == "" || strings.TrimSpace(sess.DeviceID) == "" {
@@ -1628,7 +2038,7 @@ func (s *Store) SetDeviceController(ctx context.Context, sess DeviceSession) err
 	if s.db == nil {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		s.mem.deviceSessions[sess.HostID+":"+sess.DeviceID] = sess
+		s.mem.deviceSessions[deviceSessionKey(sess.HostID, sess.DeviceID)] = sess
 		return nil
 	}
 
@@ -1658,7 +2068,7 @@ func (s *Store) GetDeviceSession(ctx context.Context, hostID, deviceID string) (
 	if s.db == nil {
 		s.mu.RLock()
 		defer s.mu.RUnlock()
-		sess, ok := s.mem.deviceSessions[hostID+":"+deviceID]
+		sess, ok := s.mem.deviceSessions[deviceSessionKey(hostID, deviceID)]
 		return sess, ok, nil
 	}
 
@@ -1679,6 +2089,7 @@ LIMIT 1`, hostID, deviceID).Scan(
 	if err != nil {
 		return DeviceSession{}, false, err
 	}
+	sess.UpdatedAt = sess.UpdatedAt.UTC()
 	if lockUntil.Valid {
 		sess.LockUntil = lockUntil.Time.UTC()
 	}
@@ -1686,6 +2097,36 @@ LIMIT 1`, hostID, deviceID).Scan(
 }
 
 // ---------- Helpers ----------
+
+func formatPGInt64Array(ids []int64) string {
+	if len(ids) == 0 {
+		return "{}"
+	}
+	var b strings.Builder
+	b.WriteByte('{')
+	for i, v := range ids {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(strconv.FormatInt(v, 10))
+	}
+	b.WriteByte('}')
+	return b.String()
+}
+
+func unmarshalInt64JSON(raw []byte) ([]int64, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var out []int64
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return callgraph.MergeInt64IDs(out, nil), nil
+}
 
 type rowScanner interface {
 	Scan(dest ...any) error
@@ -1703,6 +2144,8 @@ func scanHostRow(sc rowScanner) (HostRecord, error) {
 	}
 	rec.OS = revlab.HostOS(osStr)
 	rec.Arch = revlab.HostArch(archStr)
+	rec.LastSeen = rec.LastSeen.UTC()
+	rec.UpdatedAt = rec.UpdatedAt.UTC()
 	if len(toolsRaw) > 0 {
 		if err := json.Unmarshal(toolsRaw, &rec.Tools); err != nil {
 			return HostRecord{}, fmt.Errorf("unmarshal host tools: %w", err)
@@ -1750,8 +2193,7 @@ func cloneTargetRecord(t TargetRecord) TargetRecord {
 		copy(out.ObfuscationTags, t.ObfuscationTags)
 	}
 	if t.Meta != nil {
-		out.Meta = make(map[string]any, len(t.Meta))
-		maps.Copy(out.Meta, t.Meta)
+		out.Meta = callgraph.DeepCopyMap(t.Meta)
 	}
 	return out
 }
@@ -1759,8 +2201,7 @@ func cloneTargetRecord(t TargetRecord) TargetRecord {
 func cloneEntityRecord(e EntityRecord) EntityRecord {
 	out := e
 	if e.Attrs != nil {
-		out.Attrs = make(map[string]any, len(e.Attrs))
-		maps.Copy(out.Attrs, e.Attrs)
+		out.Attrs = callgraph.DeepCopyMap(e.Attrs)
 	}
 	return out
 }

@@ -4,10 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -27,33 +27,47 @@ func TestRevlabLaunchTaskSyncsSampleToHostd(t *testing.T) {
 	wantSum := sha256.Sum256(sampleBytes)
 	wantSHA := hex.EncodeToString(wantSum[:])
 
+	type uploadCapture struct {
+		taskID  string
+		relPath string
+		sha256  string
+		body    []byte
+		ctype   string
+	}
 	var (
 		mu          sync.Mutex
-		syncReqs    []map[string]any
+		syncReqs    []uploadCapture
 		syncAuth    string
 		failSync    atomic.Bool
 		syncArrived atomic.Bool
 	)
 	mockHostd := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost && r.URL.Path == "/v1/workspace/sync" {
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/workspace/upload" {
 			if failSync.Load() {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusInternalServerError)
 				_, _ = w.Write([]byte(`{"error":"disk full on hostd"}`))
 				return
 			}
-			var body map[string]any
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			rawBody, err := io.ReadAll(r.Body)
+			if err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
+			q := r.URL.Query()
 			mu.Lock()
 			syncAuth = r.Header.Get("Authorization")
-			syncReqs = append(syncReqs, body)
+			syncReqs = append(syncReqs, uploadCapture{
+				taskID:  q.Get("task_id"),
+				relPath: q.Get("rel_path"),
+				sha256:  q.Get("sha256"),
+				body:    rawBody,
+				ctype:   r.Header.Get("Content-Type"),
+			})
 			mu.Unlock()
 			syncArrived.Store(true)
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"task_id":"` + fmt.Sprint(body["task_id"]) + `","rel_path":"` + fmt.Sprint(body["rel_path"]) + `","sha256":"` + wantSHA + `","size":28}`))
+			_, _ = w.Write([]byte(`{"task_id":"` + q.Get("task_id") + `","rel_path":"` + q.Get("rel_path") + `","sha256":"` + wantSHA + `","size":28}`))
 			return
 		}
 		http.NotFound(w, r)
@@ -118,18 +132,20 @@ func TestRevlabLaunchTaskSyncsSampleToHostd(t *testing.T) {
 	if gotAuth != "Bearer "+hostToken {
 		t.Fatalf("sync Authorization = %q, want Bearer token", gotAuth)
 	}
-	if req["task_id"] != taskID {
-		t.Fatalf("sync task_id = %v, want %s", req["task_id"], taskID)
+	if req.ctype != "application/octet-stream" {
+		t.Fatalf("sync Content-Type = %q, want application/octet-stream", req.ctype)
 	}
-	if req["rel_path"] != "revlab/com.demo.syncapp.apk" {
-		t.Fatalf("sync rel_path = %v, want revlab/com.demo.syncapp.apk", req["rel_path"])
+	if req.taskID != taskID {
+		t.Fatalf("sync task_id = %q, want %s", req.taskID, taskID)
 	}
-	if req["sha256"] != wantSHA {
-		t.Fatalf("sync sha256 = %v, want %s", req["sha256"], wantSHA)
+	if req.relPath != "revlab/com.demo.syncapp.apk" {
+		t.Fatalf("sync rel_path = %q, want revlab/com.demo.syncapp.apk", req.relPath)
 	}
-	decoded, err := base64.StdEncoding.DecodeString(fmt.Sprint(req["content_base64"]))
-	if err != nil || !bytes.Equal(decoded, sampleBytes) {
-		t.Fatalf("sync content_base64 mismatch: err=%v len=%d", err, len(decoded))
+	if req.sha256 != wantSHA {
+		t.Fatalf("sync sha256 = %q, want %s", req.sha256, wantSHA)
+	}
+	if !bytes.Equal(req.body, sampleBytes) {
+		t.Fatalf("sync streamed bytes mismatch: len=%d", len(req.body))
 	}
 
 	// Failure to sync must NOT block task creation; it surfaces in warnings.

@@ -65,6 +65,7 @@ import type {
   RevlabDiffCandidate,
   RevlabPlaybook,
   RevlabRegressionResult,
+  RevlabSearchResponse,
   RevlabSearchResult,
   RevlabStructDecodeResult,
   RevlabStructField,
@@ -80,6 +81,7 @@ import type {
   RevlabTopicProjection,
   RevlabVerificationPlan,
   RevlabVerificationTrial,
+  TopicCallGraphQueryOptions,
 } from "./types";
 
 function enc(segment: string): string {
@@ -176,6 +178,7 @@ function normalizeCallGraph(data: Partial<CallGraphData> | null | undefined, tar
     stats: data?.stats,
     truncated: data?.truncated,
     flows,
+    task_scope: data?.task_scope,
   };
 }
 
@@ -191,17 +194,25 @@ export async function getCallGraph(targetId: string, opts?: CallGraphQueryOption
   if (opts?.packagePrefix?.trim()) params.set("package", opts.packagePrefix.trim());
   if (opts?.search?.trim()) params.set("q", opts.search.trim());
   if (opts?.limit && opts.limit > 0) params.set("limit", String(opts.limit));
+  if (opts?.taskId && opts.taskId > 0) params.set("task_id", String(opts.taskId));
+  if (opts?.intentId && opts.intentId > 0) params.set("intent_id", String(opts.intentId));
+  if (opts?.protectionCategory?.trim()) params.set("protection_category", opts.protectionCategory.trim());
+  if (opts?.contextHops && opts.contextHops > 0) params.set("context_hops", String(opts.contextHops));
   const qs = params.toString() ? `?${params.toString()}` : "";
+  const reqInit: RequestInit | undefined = opts?.signal ? { signal: opts.signal } : undefined;
   const legacyPath = `/targets/${enc(targetId)}/callgraph${qs}`;
   if (callGraphRouteLegacy) {
-    return normalizeCallGraph(await revlabJson<Partial<CallGraphData>>(legacyPath), targetId);
+    return normalizeCallGraph(await revlabJson<Partial<CallGraphData>>(legacyPath, reqInit), targetId);
   }
   try {
-    return normalizeCallGraph(await revlabJson<Partial<CallGraphData>>(`/callgraph/${enc(targetId)}${qs}`), targetId);
+    return normalizeCallGraph(
+      await revlabJson<Partial<CallGraphData>>(`/callgraph/${enc(targetId)}${qs}`, reqInit),
+      targetId,
+    );
   } catch (e) {
     if (!isMissingRouteError(e)) throw e;
     callGraphRouteLegacy = true;
-    return normalizeCallGraph(await revlabJson<Partial<CallGraphData>>(legacyPath), targetId);
+    return normalizeCallGraph(await revlabJson<Partial<CallGraphData>>(legacyPath, reqInit), targetId);
   }
 }
 
@@ -346,14 +357,20 @@ function taskToProjectTask(task: Task): RevlabProjectTask {
   };
 }
 
+export type RevlabProjectTaskList = RevlabProjectTask[] & {
+  failedIds?: string[];
+  failedCount?: number;
+};
+
 /**
  * AI tasks linked to a project, newest first. Older servers have no /tasks route;
  * then the ids the target already carries are resolved one by one.
  */
 export async function listProjectTasks(
   target: Pick<RevlabTarget, "id" | "task_id" | "task_ids">,
-): Promise<RevlabProjectTask[]> {
+): Promise<RevlabProjectTaskList> {
   let tasks: RevlabProjectTask[];
+  const failedIds: string[] = [];
   try {
     const res = await revlabJson<unknown>(`/targets/${enc(target.id)}/tasks`);
     tasks = unwrapList<RevlabProjectTask>(res, ["tasks", "items"]).filter((x) => x && typeof x.id === "string");
@@ -361,11 +378,29 @@ export async function listProjectTasks(
     if (!isMissingRouteError(e)) throw e;
     const ids = [...new Set([...(target.task_ids ?? []), ...(target.task_id ? [target.task_id] : [])])];
     const settled = await Promise.allSettled(ids.map((id) => api.task(id)));
-    tasks = settled.flatMap((r) => (r.status === "fulfilled" ? [taskToProjectTask(r.value)] : []));
+    tasks = [];
+    let firstReason: unknown;
+    settled.forEach((r, idx) => {
+      if (r.status === "fulfilled") {
+        tasks.push(taskToProjectTask(r.value));
+      } else {
+        failedIds.push(ids[idx]);
+        if (firstReason === undefined) firstReason = r.reason;
+      }
+    });
+    if (ids.length > 0 && tasks.length === 0 && failedIds.length === ids.length) {
+      const msg = firstReason instanceof Error ? firstReason.message : String(firstReason ?? "unknown error");
+      throw new Error(`Failed to fetch all ${failedIds.length} linked task(s): ${msg}`);
+    }
   }
-  return tasks
+  const sorted = tasks
     .map((x) => ({ ...x, tokens: totalTokens(x.tokens) }))
-    .sort((a, b) => timeValue(b.created_at) - timeValue(a.created_at));
+    .sort((a, b) => timeValue(b.created_at) - timeValue(a.created_at)) as RevlabProjectTaskList;
+  if (failedIds.length > 0) {
+    sorted.failedIds = failedIds;
+    sorted.failedCount = failedIds.length;
+  }
+  return sorted;
 }
 
 /** Unix-ms of an ISO string or unix-seconds number; 0 when unknown so it sorts last. */
@@ -783,11 +818,15 @@ export async function getProjectResearch(targetId: string, projectId?: string): 
 export async function updateProjectResearchGoal(
   targetId: string,
   goal: string,
+  projectId?: string,
 ): Promise<{ target_id: string; research_goal: string }> {
-  return revlabJson<{ target_id: string; research_goal: string }>(`/targets/${enc(targetId)}/research/goal`, {
-    method: "PUT",
-    body: JSON.stringify({ goal }),
-  });
+  return revlabJson<{ target_id: string; research_goal: string }>(
+    `/targets/${enc(targetId)}/research/goal${researchProjectQuery(projectId)}`,
+    {
+      method: "PUT",
+      body: JSON.stringify({ goal }),
+    },
+  );
 }
 
 export async function createResearchLine(
@@ -818,13 +857,14 @@ export async function updateResearchLine(
   patch: { title?: string; summary?: string; status?: RevlabResearchLineStatus },
   projectId?: string,
 ): Promise<RevlabResearchLine> {
-  return revlabJson<RevlabResearchLine>(
+  const line = await revlabJson<RevlabResearchLine>(
     `/targets/${enc(targetId)}/research/lines/${enc(lineId)}${researchProjectQuery(projectId)}`,
     {
       method: "PATCH",
       body: JSON.stringify(patch),
     },
   );
+  return { ...line, entries: Array.isArray(line?.entries) ? line.entries : [] };
 }
 
 export async function deleteResearchLine(targetId: string, lineId: string, projectId?: string): Promise<void> {
@@ -1063,21 +1103,34 @@ export function openTargetEventsStream(targetId: string, sinceSeq = 0): SSEStrea
 
 export async function getTargetTimeline(
   targetId: string,
-  opts?: { since_seq?: number; kind?: string; limit?: number },
+  opts?: { since_seq?: number; from_seq?: number; kind?: string; limit?: number; signal?: AbortSignal },
 ): Promise<RevlabTimelineResponse> {
   const q = new URLSearchParams();
-  if (opts?.since_seq && opts.since_seq > 0) q.set("since_seq", String(opts.since_seq));
+  if (opts?.from_seq && opts.from_seq >= 1) q.set("from_seq", String(opts.from_seq));
+  else if (opts?.since_seq && opts.since_seq > 0) q.set("since_seq", String(opts.since_seq));
   if (opts?.kind) q.set("kind", opts.kind);
   if (opts?.limit) q.set("limit", String(opts.limit));
   const suffix = q.toString() ? `?${q.toString()}` : "";
-  return revlabJson<RevlabTimelineResponse>(`/targets/${enc(targetId)}/timeline${suffix}`);
+  return revlabJson<RevlabTimelineResponse>(
+    `/targets/${enc(targetId)}/timeline${suffix}`,
+    opts?.signal ? { signal: opts.signal } : undefined,
+  );
 }
 
 export async function getTopicCallGraph(
   targetId: string,
   lens: RevlabTopicLens,
+  opts?: TopicCallGraphQueryOptions,
 ): Promise<RevlabTopicProjection> {
-  return revlabJson<RevlabTopicProjection>(`/callgraph/${enc(targetId)}/topic?lens=${enc(lens)}`);
+  const params = new URLSearchParams({ lens });
+  if (opts?.taskId && opts.taskId > 0) params.set("task_id", String(opts.taskId));
+  if (opts?.intentId && opts.intentId > 0) params.set("intent_id", String(opts.intentId));
+  if (opts?.protectionCategory?.trim()) params.set("protection_category", opts.protectionCategory.trim());
+  if (opts?.contextHops && opts.contextHops > 0) params.set("context_hops", String(opts.contextHops));
+  return revlabJson<RevlabTopicProjection>(
+    `/callgraph/${enc(targetId)}/topic?${params.toString()}`,
+    opts?.signal ? { signal: opts.signal } : undefined,
+  );
 }
 
 export async function locateActionDiff(
@@ -1213,8 +1266,11 @@ export async function searchTargetWorkbench(
   query: string,
   scope = "all",
   signal?: AbortSignal,
-): Promise<{ query: string; total: number; results: RevlabSearchResult[] }> {
-  return revlabJson(`/targets/${enc(targetId)}/search?q=${enc(query)}&scope=${enc(scope)}`, { signal });
+  projectId?: string,
+): Promise<RevlabSearchResponse> {
+  const params = new URLSearchParams({ q: query, scope });
+  if (projectId?.trim()) params.set("project_id", projectId.trim());
+  return revlabJson<RevlabSearchResponse>(`/targets/${enc(targetId)}/search?${params.toString()}`, { signal });
 }
 
 export async function getRevlabCapabilities(): Promise<RevlabCapabilitiesResponse> {
@@ -1237,12 +1293,18 @@ export async function updateTargetPolicy(
 
 export async function buildNodeAIContext(
   targetId: string,
-  body: { node_id: string; line_id?: string; lens?: string; action?: string; user_prompt?: string },
+  body: { node_id: string; line_id?: string; lens?: string; action?: string; user_prompt?: string; project_id?: string },
+  projectId?: string,
 ): Promise<RevlabAIContextResponse> {
-  return revlabJson<RevlabAIContextResponse>(`/targets/${enc(targetId)}/ai-context`, {
-    method: "POST",
-    body: JSON.stringify(body),
-  });
+  const pid = (projectId ?? body.project_id)?.trim() || undefined;
+  const payload = { ...body, ...(pid ? { project_id: pid } : {}) };
+  return revlabJson<RevlabAIContextResponse>(
+    `/targets/${enc(targetId)}/ai-context${researchProjectQuery(pid)}`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+  );
 }
 
 export async function listVerificationPlans(
@@ -1251,14 +1313,21 @@ export async function listVerificationPlans(
   return revlabJson(`/targets/${enc(targetId)}/verifications`);
 }
 
+export type RevlabVerificationPlanMode =
+  | "differential_readonly"
+  | "emulate_boundary"
+  | "controlled_arg_test"
+  | "controlled_field_test"
+  | "controlled_fault_test";
+
 export async function createVerificationPlan(
   targetId: string,
   body: {
     line_id?: string;
     node_id: string;
     title: string;
-    mode: "read_only" | "controlled_test";
-    test_kind: string;
+    mode: RevlabVerificationPlanMode;
+    test_kind?: RevlabVerificationPlanMode;
     test_matrix?: Array<Record<string, unknown>>;
   },
 ): Promise<RevlabVerificationPlan> {
@@ -1306,18 +1375,30 @@ export async function runRegressionAgainstBaseline(
   targetId: string,
   baselineId: string,
   baselineTargetId?: string,
+  projectId?: string,
 ): Promise<RevlabRegressionResult> {
-  return revlabJson<RevlabRegressionResult>(`/targets/${enc(targetId)}/regression`, {
-    method: "POST",
-    body: JSON.stringify({ baseline_id: baselineId, baseline_target_id: baselineTargetId }),
-  });
+  const pid = projectId?.trim() || undefined;
+  return revlabJson<RevlabRegressionResult>(
+    `/targets/${enc(targetId)}/regression${researchProjectQuery(pid)}`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        baseline_id: baselineId,
+        baseline_target_id: baselineTargetId,
+        ...(pid ? { project_id: pid } : {}),
+      }),
+    },
+  );
 }
 
 export async function exportAudienceReport(
   targetId: string,
   audience: "rd" | "security" | "executive" | "ci",
+  projectId?: string,
 ): Promise<string> {
-  const r = await apiFetch(`/revlab/targets/${enc(targetId)}/export-report?audience=${enc(audience)}&raw=1`, {
+  const params = new URLSearchParams({ audience, raw: "1" });
+  if (projectId?.trim()) params.set("project_id", projectId.trim());
+  const r = await apiFetch(`/revlab/targets/${enc(targetId)}/export-report?${params.toString()}`, {
     method: "GET",
   });
   if (!r.ok) {

@@ -21,6 +21,7 @@ import (
 const (
 	revlabEventSubBuffer     = 64
 	revlabSSEHeartbeatPeriod = 15 * time.Second
+	revlabSSEWriteTimeout    = 15 * time.Second
 	revlabTimelineMaxLimit   = 1000
 	revlabTimelineDefLimit   = 200
 )
@@ -148,8 +149,21 @@ func (b *revlabEventBus) CleanupTarget(targetID string) {
 	b.mu.Unlock()
 
 	b.publishLockMu.Lock()
-	delete(b.publishLocks, targetID)
+	m, ok := b.publishLocks[targetID]
 	b.publishLockMu.Unlock()
+	if !ok {
+		return
+	}
+	// Wait for any in-flight revlabPublishEvent holding m to finish before
+	// removing the entry from publishLocks so two writers can never lock
+	// different mutex instances for the same target concurrently.
+	m.Lock()
+	b.publishLockMu.Lock()
+	if b.publishLocks[targetID] == m {
+		delete(b.publishLocks, targetID)
+	}
+	b.publishLockMu.Unlock()
+	m.Unlock()
 }
 
 func (b *revlabEventBus) subscribe(targetID string) (*revlabEventSub, func()) {
@@ -386,6 +400,15 @@ func (s *Server) revlabTargetTimeline(w http.ResponseWriter, r *http.Request) {
 		}
 		sinceSeq = parsed
 	}
+	var fromSeq int64
+	if raw := strings.TrimSpace(q.Get("from_seq")); raw != "" {
+		parsed, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || parsed < 1 {
+			writeErr(w, http.StatusBadRequest, "invalid from_seq: want positive integer >= 1")
+			return
+		}
+		fromSeq = parsed
+	}
 	limit := revlabTimelineDefLimit
 	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
 		parsed, err := strconv.Atoi(raw)
@@ -406,12 +429,22 @@ func (s *Server) revlabTargetTimeline(w http.ResponseWriter, r *http.Request) {
 		latestSeq int64
 		err       error
 	)
-	if sinceSeq > 0 {
+	switch {
+	case fromSeq > 0:
+		effectiveFrom := fromSeq
+		if sinceSeq+1 > effectiveFrom {
+			effectiveFrom = sinceSeq + 1
+		}
+		events, err = store.ListTimelineEventsFrom(r.Context(), t.ID, effectiveFrom, kind, limit)
+		if err == nil {
+			latestSeq, err = store.LatestTimelineSeq(r.Context(), t.ID)
+		}
+	case sinceSeq > 0:
 		events, err = store.ListTimelineEvents(r.Context(), t.ID, sinceSeq, kind, limit)
 		if err == nil {
 			latestSeq, err = store.LatestTimelineSeq(r.Context(), t.ID)
 		}
-	} else {
+	default:
 		// Atomic snapshot + cursor read prevents any gap between initial fetch and SSE subscribe (P1-01).
 		events, latestSeq, err = store.ListLatestTimelineWithCursor(r.Context(), t.ID, kind, limit)
 	}
@@ -443,9 +476,12 @@ func (s *Server) revlabTargetEventsStream(w http.ResponseWriter, r *http.Request
 
 	var sinceSeq int64
 	if rawHeader := strings.TrimSpace(r.Header.Get("Last-Event-ID")); rawHeader != "" {
-		if parsed, err := strconv.ParseInt(rawHeader, 10, 64); err == nil && parsed >= 0 {
-			sinceSeq = parsed
+		parsed, err := strconv.ParseInt(rawHeader, 10, 64)
+		if err != nil || parsed < 0 {
+			writeErr(w, http.StatusBadRequest, "invalid Last-Event-ID: want non-negative integer")
+			return
 		}
+		sinceSeq = parsed
 	}
 	if rawQuery := strings.TrimSpace(r.URL.Query().Get("since_seq")); rawQuery != "" {
 		parsed, err := strconv.ParseInt(rawQuery, 10, 64)
@@ -462,6 +498,16 @@ func (s *Server) revlabTargetEventsStream(w http.ResponseWriter, r *http.Request
 	if !ok {
 		writeErr(w, http.StatusInternalServerError, "streaming unsupported by response writer")
 		return
+	}
+	rc := http.NewResponseController(w)
+	writeFramed := func(format string, args ...any) error {
+		_ = rc.SetWriteDeadline(time.Now().Add(revlabSSEWriteTimeout))
+		if _, err := fmt.Fprintf(w, format, args...); err != nil {
+			return err
+		}
+		flusher.Flush()
+		_ = rc.SetWriteDeadline(time.Time{})
+		return nil
 	}
 
 	svc := s.revlabSvc()
@@ -484,11 +530,7 @@ func (s *Server) revlabTargetEventsStream(w http.ResponseWriter, r *http.Request
 		// Use standard SSE message events (carrying ev.Kind in JSON payload) so
 		// browser EventSource / SSEStream.onmessage receives every timeline event
 		// without needing per-kind listener registration.
-		if _, err := fmt.Fprintf(w, "id: %d\ndata: %s\n\n", ev.Seq, payload); err != nil {
-			return err
-		}
-		flusher.Flush()
-		return nil
+		return writeFramed("id: %d\ndata: %s\n\n", ev.Seq, payload)
 	}
 
 	listAfter := func(ctx context.Context, targetID string, sinceSeq int64, limit int) ([]revlabstore.TimelineEvent, error) {
@@ -496,15 +538,13 @@ func (s *Server) revlabTargetEventsStream(w http.ResponseWriter, r *http.Request
 	}
 
 	// Send initial comment so HTTP clients receive headers immediately.
-	if _, err := fmt.Fprintf(w, ": connected target=%s\n\n", t.ID); err != nil {
+	if err := writeFramed(": connected target=%s\n\n", t.ID); err != nil {
 		return
 	}
-	flusher.Flush()
 
 	lastSentSeq := sinceSeq
 	emitResyncAndClose := func() {
-		_, _ = fmt.Fprintf(w, ": resync required last_seq=%d\n\n", lastSentSeq)
-		flusher.Flush()
+		_ = writeFramed(": resync required last_seq=%d\n\n", lastSentSeq)
 	}
 
 	if nextSeq, ok := catchUpTimelineEvents(r.Context(), t.ID, lastSentSeq, listAfter, writeEvent); !ok {
@@ -578,10 +618,9 @@ func (s *Server) revlabTargetEventsStream(w http.ResponseWriter, r *http.Request
 				emitResyncAndClose()
 				return
 			}
-			if _, err := fmt.Fprint(w, ": heartbeat\n\n"); err != nil {
+			if err := writeFramed(": heartbeat\n\n"); err != nil {
 				return
 			}
-			flusher.Flush()
 		}
 	}
 }

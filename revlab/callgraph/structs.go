@@ -598,6 +598,33 @@ func InferStructFields(hexStr string) []StructField {
 				Comment: fmt.Sprintf("auto-inferred cstring (%d bytes)", total),
 			})
 			off += total
+			// Re-align after variable-length C strings so struct alignment
+			// padding does not misalign subsequent 4/8-byte scalars or 64-bit
+			// pointers.
+			if off < len(data) && off%8 != 0 {
+				aligned8 := (off + 7) &^ 7
+				aligned4 := (off + 3) &^ 3
+				if aligned8+8 <= len(data) && isAllZeroBytes(data[off:aligned8]) &&
+					isLikelyUserlandPtr(binary.LittleEndian.Uint64(data[aligned8:aligned8+8])) {
+					off = aligned8
+				} else if off%4 != 0 && aligned4 <= len(data) && isAllZeroBytes(data[off:aligned4]) {
+					off = aligned4
+				} else if aligned8+8 <= len(data) &&
+					isLikelyUserlandPtr(binary.LittleEndian.Uint64(data[aligned8:aligned8+8])) {
+					// Non-zero alignment bytes before a clear 8-byte aligned pointer:
+					// emit them as a raw bytes gap instead of consuming into the pointer.
+					gap := aligned8 - off
+					fields = append(fields, StructField{
+						Offset:  off,
+						Name:    fmt.Sprintf("pad_%x", off),
+						Type:    "bytes",
+						Size:    gap,
+						Endian:  "little",
+						Comment: fmt.Sprintf("alignment padding (%d bytes)", gap),
+					})
+					off = aligned8
+				}
+			}
 			continue
 		}
 
@@ -725,6 +752,15 @@ func looksLikeProtobuf(buf []byte) bool {
 	return pos == len(buf) && (count >= 2 || hasLengthDelimitedOrMulti)
 }
 
+func isAllZeroBytes(b []byte) bool {
+	for _, v := range b {
+		if v != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func detectCStringAt(buf []byte) int {
 	for i := 0; i < len(buf) && i < 256; i++ {
 		b := buf[i]
@@ -760,55 +796,133 @@ func isPlausibleFloat32(bits uint32, f float32) bool {
 }
 
 // ExportCHeader exports def as a packed C struct header with explicit padding
-// for offset gaps and inline field comments.
+// for offset gaps, deduplicated identifiers, union-wrapped overlapping spans
+// (preventing offset drift), and inline field comments.
 func ExportCHeader(def StructDef) string {
 	structName := sanitizeCIdent(def.Name)
 	if structName == "" {
 		structName = "RevLabStruct"
 	}
-	fields := sortedStructFields(def.Fields)
+	fields := nonNegativeSortedStructFields(def.Fields)
 
 	var b strings.Builder
 	b.WriteString("#pragma once\n")
 	b.WriteString("#include <stdint.h>\n")
 	b.WriteString("#include <stdbool.h>\n\n")
 	if def.BaseAddr != "" || def.ProtocolHint != "" {
-		fmt.Fprintf(&b, "// Struct: %s", def.Name)
+		fmt.Fprintf(&b, "// Struct: %s", stripControlChars(def.Name))
 		if def.BaseAddr != "" {
-			fmt.Fprintf(&b, " | Base: %s", def.BaseAddr)
+			fmt.Fprintf(&b, " | Base: %s", stripControlChars(def.BaseAddr))
 		}
 		if def.ProtocolHint != "" {
-			fmt.Fprintf(&b, " | Protocol: %s", def.ProtocolHint)
+			fmt.Fprintf(&b, " | Protocol: %s", stripControlChars(def.ProtocolHint))
 		}
 		b.WriteString("\n")
 	}
 	b.WriteString("#pragma pack(push, 1)\n")
 	fmt.Fprintf(&b, "typedef struct %s {\n", structName)
 
-	cursor := 0
-	for _, f := range fields {
-		if f.Offset > cursor {
-			pad := f.Offset - cursor
-			fmt.Fprintf(&b, "    uint8_t _pad_0x%x[%d]; // +0x%x\n", cursor, pad, cursor)
-			cursor = f.Offset
+	usedNames := make(map[string]int, len(fields)*2)
+	nextUniqueName := func(base string) string {
+		if base == "" {
+			base = "field"
 		}
-		fname := sanitizeCIdent(f.Name)
-		if fname == "" {
-			fname = fmt.Sprintf("field_0x%x", f.Offset)
+		usedNames[base]++
+		if usedNames[base] == 1 {
+			return base
 		}
+		cand := fmt.Sprintf("%s_%d", base, usedNames[base])
+		for usedNames[cand] > 0 {
+			usedNames[base]++
+			cand = fmt.Sprintf("%s_%d", base, usedNames[base])
+		}
+		usedNames[cand] = 1
+		return cand
+	}
+
+	fieldSize := func(f StructField) int {
 		sz := fieldByteSize(f, f.Size)
 		if sz <= 0 {
-			sz = 1
+			return 1
 		}
-		decl := cFieldDecl(f, fname, sz)
-		fmt.Fprintf(&b, "    %s; // +0x%x", decl, f.Offset)
-		if f.Comment != "" {
-			fmt.Fprintf(&b, " - %s", strings.ReplaceAll(f.Comment, "\n", " "))
+		return sz
+	}
+
+	cursor := 0
+	for i := 0; i < len(fields); {
+		f := fields[i]
+		if f.Offset > cursor {
+			pad := f.Offset - cursor
+			padName := nextUniqueName(fmt.Sprintf("_pad_0x%x", cursor))
+			fmt.Fprintf(&b, "    uint8_t %s[%d]; // +0x%x\n", padName, pad, cursor)
+			cursor = f.Offset
 		}
-		b.WriteString("\n")
-		if f.Offset+sz > cursor {
-			cursor = f.Offset + sz
+
+		// Collect an overlapping cluster starting at fields[i].
+		groupStart := f.Offset
+		groupEnd := f.Offset + fieldSize(f)
+		j := i + 1
+		for j < len(fields) && fields[j].Offset < groupEnd {
+			if end := fields[j].Offset + fieldSize(fields[j]); end > groupEnd {
+				groupEnd = end
+			}
+			j++
 		}
+
+		if j == i+1 {
+			fname := sanitizeCIdent(f.Name)
+			if fname == "" {
+				fname = fmt.Sprintf("field_0x%x", f.Offset)
+			}
+			fname = nextUniqueName(fname)
+			sz := fieldSize(f)
+			decl := cFieldDecl(f, fname, sz)
+			fmt.Fprintf(&b, "    %s; // +0x%x", decl, f.Offset)
+			if c := stripControlChars(f.Comment); c != "" {
+				fmt.Fprintf(&b, " - %s", c)
+			}
+			b.WriteString("\n")
+			cursor = groupEnd
+			i = j
+			continue
+		}
+
+		// Overlapping fields: emit an anonymous union covering [groupStart, groupEnd)
+		// so subsequent fields keep their exact byte offsets without drifting.
+		fmt.Fprintf(&b, "    union { // WARNING: overlapping fields at +0x%x..+0x%x\n", groupStart, groupEnd)
+		spanSize := groupEnd - groupStart
+		spanCovered := false
+		for k := i; k < j; k++ {
+			ov := fields[k]
+			sz := fieldSize(ov)
+			fname := sanitizeCIdent(ov.Name)
+			if fname == "" {
+				fname = fmt.Sprintf("field_0x%x", ov.Offset)
+			}
+			fname = nextUniqueName(fname)
+			decl := cFieldDecl(ov, fname, sz)
+			rel := ov.Offset - groupStart
+			if rel+sz == spanSize {
+				spanCovered = true
+			}
+			if rel == 0 {
+				fmt.Fprintf(&b, "        %s; // +0x%x", decl, ov.Offset)
+			} else {
+				wrapName := nextUniqueName(fmt.Sprintf("_ov_0x%x", ov.Offset))
+				fmt.Fprintf(&b, "        struct { uint8_t _skip[%d]; %s; } %s; // +0x%x", rel, decl, wrapName, ov.Offset)
+			}
+			if c := stripControlChars(ov.Comment); c != "" {
+				fmt.Fprintf(&b, " - %s", c)
+			}
+			b.WriteString("\n")
+		}
+		if !spanCovered && spanSize > 0 {
+			spanName := nextUniqueName(fmt.Sprintf("_span_0x%x", groupStart))
+			fmt.Fprintf(&b, "        uint8_t %s[%d];\n", spanName, spanSize)
+		}
+		b.WriteString("    };\n")
+		cursor = groupEnd
+		i = j
 	}
 
 	fmt.Fprintf(&b, "} %s;\n", structName)
@@ -855,20 +969,31 @@ func cFieldDecl(f StructField, name string, sz int) string {
 }
 
 // ExportPythonStruct exports def as a ready-to-run Python ctypes.Structure
-// class with explicit padding and a convenience from_bytes helper.
+// class with explicit padding, deduplicated identifiers, per-field endian
+// overrides (never flipping the entire struct for a single big-endian field),
+// overlap guards to prevent offset drift, and a convenience decode helper.
 func ExportPythonStruct(def StructDef) string {
 	className := sanitizeCIdent(def.Name)
 	if className == "" {
 		className = "RevLabStruct"
 	}
-	fields := sortedStructFields(def.Fields)
+	fields := nonNegativeSortedStructFields(def.Fields)
 
-	baseClass := "ctypes.LittleEndianStructure"
+	beCount, leCount := 0, 0
 	for _, f := range fields {
-		if strings.EqualFold(f.Endian, "big") || strings.EqualFold(f.Endian, "be") {
-			baseClass = "ctypes.BigEndianStructure"
-			break
+		if !isMultiByteEndianType(f.Type) {
+			continue
 		}
+		if isBigEndian(f.Endian) {
+			beCount++
+		} else {
+			leCount++
+		}
+	}
+	baseIsBE := beCount > leCount && beCount > 0
+	baseClass := "ctypes.LittleEndianStructure"
+	if baseIsBE {
+		baseClass = "ctypes.BigEndianStructure"
 	}
 
 	var b strings.Builder
@@ -877,30 +1002,54 @@ func ExportPythonStruct(def StructDef) string {
 	b.WriteString("    _pack_ = 1\n")
 	b.WriteString("    _fields_ = [\n")
 
+	usedNames := make(map[string]int, len(fields)*2)
+	nextUniqueName := func(base string) string {
+		if base == "" {
+			base = "field"
+		}
+		usedNames[base]++
+		if usedNames[base] == 1 {
+			return base
+		}
+		cand := fmt.Sprintf("%s_%d", base, usedNames[base])
+		for usedNames[cand] > 0 {
+			usedNames[base]++
+			cand = fmt.Sprintf("%s_%d", base, usedNames[base])
+		}
+		usedNames[cand] = 1
+		return cand
+	}
+
 	cursor := 0
 	for _, f := range fields {
-		if f.Offset > cursor {
-			pad := f.Offset - cursor
-			fmt.Fprintf(&b, "        (\"_pad_0x%x\", ctypes.c_uint8 * %d),  # +0x%x\n", cursor, pad, cursor)
-			cursor = f.Offset
+		sz := fieldByteSize(f, f.Size)
+		if sz <= 0 {
+			sz = 1
 		}
 		fname := sanitizeCIdent(f.Name)
 		if fname == "" {
 			fname = fmt.Sprintf("field_0x%x", f.Offset)
 		}
-		sz := fieldByteSize(f, f.Size)
-		if sz <= 0 {
-			sz = 1
+		if f.Offset < cursor {
+			// Skip appending overlapping fields to _fields_ so subsequent offsets never drift.
+			fmt.Fprintf(&b, "        # WARNING: overlapping field %q (%s, size=%d) at +0x%x overlaps previous field ending at +0x%x\n",
+				fname, stripControlChars(f.Type), sz, f.Offset, cursor)
+			continue
 		}
-		pyType := pyCType(f, sz)
+		if f.Offset > cursor {
+			pad := f.Offset - cursor
+			padName := nextUniqueName(fmt.Sprintf("_pad_0x%x", cursor))
+			fmt.Fprintf(&b, "        (%q, ctypes.c_uint8 * %d),  # +0x%x\n", padName, pad, cursor)
+			cursor = f.Offset
+		}
+		fname = nextUniqueName(fname)
+		pyType := pyCTypeForBase(f, sz, baseIsBE)
 		fmt.Fprintf(&b, "        (%q, %s),  # +0x%x", fname, pyType, f.Offset)
-		if f.Comment != "" {
-			fmt.Fprintf(&b, " - %s", strings.ReplaceAll(f.Comment, "\n", " "))
+		if c := stripControlChars(f.Comment); c != "" {
+			fmt.Fprintf(&b, " - %s", c)
 		}
 		b.WriteString("\n")
-		if f.Offset+sz > cursor {
-			cursor = f.Offset + sz
-		}
+		cursor = f.Offset + sz
 	}
 
 	b.WriteString("    ]\n\n")
@@ -908,6 +1057,35 @@ func ExportPythonStruct(def StructDef) string {
 	fmt.Fprintf(&b, "    def decode(cls, data: bytes) -> \"%s\":\n", className)
 	b.WriteString("        return cls.from_buffer_copy(data)\n")
 	return b.String()
+}
+
+func isBigEndian(endian string) bool {
+	e := strings.TrimSpace(endian)
+	return strings.EqualFold(e, "big") || strings.EqualFold(e, "be")
+}
+
+func isMultiByteEndianType(t string) bool {
+	switch strings.ToLower(strings.TrimSpace(t)) {
+	case "int16", "uint16", "int32", "uint32", "int64", "uint64", "float32", "float64", "ptr":
+		return true
+	default:
+		return false
+	}
+}
+
+func pyCTypeForBase(f StructField, sz int, baseIsBE bool) string {
+	base := pyCType(f, sz)
+	if !isMultiByteEndianType(f.Type) {
+		return base
+	}
+	fieldIsBE := isBigEndian(f.Endian)
+	if fieldIsBE && !baseIsBE {
+		return base + ".__ctype_be__"
+	}
+	if !fieldIsBE && baseIsBE {
+		return base + ".__ctype_le__"
+	}
+	return base
 }
 
 func pyCType(f StructField, sz int) string {
@@ -1037,6 +1215,18 @@ func AnnotatePseudocodeOffsetsDetailed(code string, defs []StructDef) (string, [
 		})
 	}
 	return strings.Join(lines, "\n"), matchedStructs
+}
+
+func nonNegativeSortedStructFields(in []StructField) []StructField {
+	cp := make([]StructField, 0, len(in))
+	for _, f := range in {
+		if f.Offset < 0 {
+			continue
+		}
+		cp = append(cp, f)
+	}
+	sort.SliceStable(cp, func(i, j int) bool { return cp[i].Offset < cp[j].Offset })
+	return cp
 }
 
 func sortedStructFields(in []StructField) []StructField {

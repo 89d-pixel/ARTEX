@@ -77,6 +77,8 @@ type FileCategory = RevlabCodeFileItem["category"];
 
 interface ReaderTab {
   key: string;
+  instanceId: number;
+  requestVersion?: number;
   kind: "symbol" | "archive" | "workspace";
   nodeId?: string;
   path?: string;
@@ -539,10 +541,11 @@ export function ProjectCodeReader({
   const [inheritFromId, setInheritFromId] = React.useState<string>("");
   const [inheriting, setInheriting] = React.useState(false);
 
-  // Guard refs against stale async responses across project switches
+  // Guard refs against stale async responses across project switches and tab close/reopen cycles
   const projectIdRef = React.useRef(project.id);
   projectIdRef.current = project.id;
   const treeReqIdRef = React.useRef(0);
+  const tabInstanceSeqRef = React.useRef(0);
   const tabsRef = React.useRef<ReaderTab[]>(tabs);
   tabsRef.current = tabs;
 
@@ -566,6 +569,7 @@ export function ProjectCodeReader({
 
   // Reset reader state when switching projects
   React.useEffect(() => {
+    tabInstanceSeqRef.current += 1;
     setTree(null);
     setTreeError(null);
     setTabs([]);
@@ -619,12 +623,19 @@ export function ProjectCodeReader({
     return fileMap.get(activeTab.key);
   }, [activeTab, fileMap]);
 
-  // Fetch tab content into an existing tab entry
+  // Fetch tab content into an existing tab entry with strict (targetId, tabKey, instanceId, requestVersion) guard
   const fetchTabContent = React.useCallback(
-    async (tab: Pick<ReaderTab, "key" | "kind" | "nodeId" | "path">) => {
+    async (tab: Pick<ReaderTab, "key" | "instanceId" | "kind" | "nodeId" | "path">) => {
       const targetId = project.id;
+      const tabKey = tab.key;
+      const instanceId = tab.instanceId;
+      const requestVersion = ++tabInstanceSeqRef.current;
       setTabs((prev) =>
-        prev.map((item) => (item.key === tab.key ? { ...item, loading: true, error: undefined } : item)),
+        prev.map((item) =>
+          item.key === tabKey && item.instanceId === instanceId
+            ? { ...item, loading: true, error: undefined, requestVersion }
+            : item,
+        ),
       );
       try {
         const res = await getCodeFile(targetId, {
@@ -639,7 +650,7 @@ export function ProjectCodeReader({
             : (present(res.title) ?? tab.path ?? t("File"));
         setTabs((prev) =>
           prev.map((item) =>
-            item.key === tab.key
+            item.key === tabKey && item.instanceId === instanceId && item.requestVersion === requestVersion
               ? {
                   ...item,
                   title: resolvedTitle,
@@ -653,7 +664,13 @@ export function ProjectCodeReader({
       } catch (e) {
         if (projectIdRef.current !== targetId) return;
         const msg = e instanceof Error ? e.message : String(e);
-        setTabs((prev) => prev.map((item) => (item.key === tab.key ? { ...item, loading: false, error: msg } : item)));
+        setTabs((prev) =>
+          prev.map((item) =>
+            item.key === tabKey && item.instanceId === instanceId && item.requestVersion === requestVersion
+              ? { ...item, loading: false, error: msg }
+              : item,
+          ),
+        );
       }
     },
     [project.id],
@@ -674,12 +691,14 @@ export function ProjectCodeReader({
       const title = present(sym?.semantic_name) ?? present(sym?.original_name) ?? present(fallbackTitle) ?? nodeId;
       const nextTab: ReaderTab = {
         key,
+        instanceId: ++tabInstanceSeqRef.current,
         kind: "symbol",
         nodeId,
         title,
         loading: true,
       };
-      setTabs((prev) => [...prev, nextTab]);
+      tabsRef.current = [...tabsRef.current, nextTab];
+      setTabs((prev) => (prev.some((item) => item.key === key) ? prev : [...prev, nextTab]));
       setActiveTabKey(key);
       void fetchTabContent(nextTab);
     },
@@ -699,12 +718,14 @@ export function ProjectCodeReader({
       }
       const nextTab: ReaderTab = {
         key,
+        instanceId: ++tabInstanceSeqRef.current,
         kind: file.kind,
         path: file.path,
         title: file.name || file.path,
         loading: true,
       };
-      setTabs((prev) => [...prev, nextTab]);
+      tabsRef.current = [...tabsRef.current, nextTab];
+      setTabs((prev) => (prev.some((item) => item.key === key) ? prev : [...prev, nextTab]));
       setActiveTabKey(key);
       void fetchTabContent(nextTab);
     },
@@ -713,16 +734,16 @@ export function ProjectCodeReader({
 
   const closeTab = React.useCallback(
     (key: string) => {
-      setTabs((prev) => {
-        const idx = prev.findIndex((t) => t.key === key);
-        if (idx === -1) return prev;
-        const next = prev.filter((t) => t.key !== key);
-        if (activeTabKey === key) {
-          const fallback = next[idx] ?? next[idx - 1] ?? null;
-          setActiveTabKey(fallback ? fallback.key : null);
-        }
-        return next;
-      });
+      const current = tabsRef.current;
+      const idx = current.findIndex((t) => t.key === key);
+      if (idx === -1) return;
+      const next = current.filter((t) => t.key !== key);
+      tabsRef.current = next;
+      setTabs(next);
+      if (activeTabKey === key) {
+        const fallback = next[idx] ?? next[idx - 1] ?? null;
+        setActiveTabKey(fallback ? fallback.key : null);
+      }
     },
     [activeTabKey],
   );
@@ -961,6 +982,9 @@ export function ProjectCodeReader({
     if (activeTab?.kind !== "symbol") return;
     const symbolId = activeTab.content?.node_id ?? activeTab.nodeId;
     if (!symbolId) return;
+    const reqTargetId = project.id;
+    const reqTabKey = activeTab.key;
+    const reqTabInstanceId = activeTab.instanceId;
     const originalName =
       present(activeTab.content?.mapping?.original_name) ??
       present(activeSymbolItem?.original_name) ??
@@ -971,7 +995,7 @@ export function ProjectCodeReader({
 
     setSavingSymbol(true);
     try {
-      const saved = await upsertSymbol(project.id, {
+      const saved = await upsertSymbol(reqTargetId, {
         symbol_id: symbolId,
         original_name: originalName,
         semantic_name: trimmedSem,
@@ -979,10 +1003,11 @@ export function ProjectCodeReader({
         reviewed,
         source: "human",
       });
+      if (projectIdRef.current !== reqTargetId) return;
 
       // Update left tree state immediately
       setTree((prev) => {
-        if (!prev) return prev;
+        if (!prev || prev.target_id !== reqTargetId) return prev;
         const nextSymbols = prev.symbols.map((item) =>
           item.id === symbolId
             ? {
@@ -1004,10 +1029,10 @@ export function ProjectCodeReader({
         };
       });
 
-      // Update open tab title and mapping immediately
+      // Update open tab title and mapping immediately (strict tabKey + instanceId guard)
       setTabs((prev) =>
         prev.map((tab) => {
-          if (tab.key !== activeTab.key) return tab;
+          if (tab.key !== reqTabKey || tab.instanceId !== reqTabInstanceId) return tab;
           return {
             ...tab,
             title: present(saved.semantic_name) ?? originalName,
@@ -1019,36 +1044,48 @@ export function ProjectCodeReader({
       onSymbolUpdated?.();
       toast.success(t("Symbol mapping saved and synced to the call graph"));
     } catch (e) {
-      toast.error(t("Failed to save symbol mapping: {error}", { error: e instanceof Error ? e.message : String(e) }));
+      if (projectIdRef.current === reqTargetId) {
+        toast.error(t("Failed to save symbol mapping: {error}", { error: e instanceof Error ? e.message : String(e) }));
+      }
     } finally {
-      setSavingSymbol(false);
+      if (projectIdRef.current === reqTargetId) {
+        setSavingSymbol(false);
+      }
     }
   };
 
   // Inherit symbol mappings from a sibling target
   const handleInheritSymbols = async () => {
     if (!inheritFromId) return;
+    const reqTargetId = project.id;
     setInheriting(true);
     try {
-      const res = await inheritSymbols(project.id, inheritFromId);
+      const res = await inheritSymbols(reqTargetId, inheritFromId);
+      if (projectIdRef.current !== reqTargetId) return;
       toast.success(
         t("Inherited: {count} · Manually reviewed mappings kept in this version: {kept}", {
           count: res.inherited,
           kept: res.skipped_reviewed,
         }),
       );
-      await loadTree(project.id);
-      const openSymbolTabs = tabsRef.current.filter((t) => t.kind === "symbol");
+      await loadTree(reqTargetId);
+      if (projectIdRef.current !== reqTargetId) return;
+      const openSymbolTabs = tabsRef.current.filter((tab) => tab.kind === "symbol");
       if (openSymbolTabs.length > 0) {
-        await Promise.allSettled(openSymbolTabs.map((t) => fetchTabContent(t)));
+        await Promise.allSettled(openSymbolTabs.map((tab) => fetchTabContent(tab)));
       }
+      if (projectIdRef.current !== reqTargetId) return;
       onSymbolUpdated?.();
     } catch (e) {
-      toast.error(
-        t("Failed to inherit symbol mappings: {error}", { error: e instanceof Error ? e.message : String(e) }),
-      );
+      if (projectIdRef.current === reqTargetId) {
+        toast.error(
+          t("Failed to inherit symbol mappings: {error}", { error: e instanceof Error ? e.message : String(e) }),
+        );
+      }
     } finally {
-      setInheriting(false);
+      if (projectIdRef.current === reqTargetId) {
+        setInheriting(false);
+      }
     }
   };
 
