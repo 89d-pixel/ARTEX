@@ -23,7 +23,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { t } from "@/i18n";
-import { cn } from "@/lib/utils";
+import { cn, copyText } from "@/lib/utils";
 
 import {
   createBaseline,
@@ -40,7 +40,6 @@ import {
   isRegressionResultCurrent,
   resolveRegressionBaselineLabel,
   shouldApplyFreezeSelection,
-  shouldClearSelectionOnBaselineLoadError,
 } from "./report-utils";
 import type {
   CallGraphReport,
@@ -60,6 +59,78 @@ export interface ProjectReportProps {
   research: RevlabResearchWorkspace | null;
   tasks: RevlabProjectTask[];
   onViewDiffOnGraph?: (diff: { added: string[]; removed: string[]; changed: string[]; label: string }) => void;
+  refreshVersion?: number;
+}
+
+const BUILTIN_SUMMARY_RE =
+  /^nodes:\s*\+(\d+)\s*-(\d+)\s*~(\d+)\s*migrated:(\d+)\s*\|\s*edges:\s*\+(\d+)\s*-(\d+)\s*\|\s*flows:\s*\+(\d+)\s*-(\d+)\s*\|\s*stale_evidence:\s*(\d+)$/i;
+const STALE_REF_RE = /^references node\(s\) removed, changed, or migrated since baseline (.+)$/i;
+const MATCH_SIG_RE = /^matched by symbol signature \((.+)\)$/i;
+const MATCH_SEM_RE = /^matched by reviewed semantic name \((.+)\)$/i;
+
+function localizeRegressionSummary(diff: RevlabRegressionResult["diff"]): string {
+  const raw = diff.summary?.trim() ?? "";
+  const m = raw.match(BUILTIN_SUMMARY_RE);
+  if (m) {
+    return t(
+      "Nodes +{added} -{removed} ~{changed} (migrated {migrated}) · Edges +{addedEdges} -{removedEdges} · Flows +{addedFlows} -{removedFlows} · Stale evidence {stale}",
+      {
+        added: Number(m[1]),
+        removed: Number(m[2]),
+        changed: Number(m[3]),
+        migrated: Number(m[4]),
+        addedEdges: Number(m[5]),
+        removedEdges: Number(m[6]),
+        addedFlows: Number(m[7]),
+        removedFlows: Number(m[8]),
+        stale: Number(m[9]),
+      },
+    );
+  }
+  return raw;
+}
+
+function localizeRegressionReason(reason: string): string {
+  const trimmed = reason.trim();
+  const normalized = trimmed.toLowerCase();
+  switch (normalized) {
+    case "added":
+      return t("Added");
+    case "removed":
+    case "node_removed":
+      return t("Node removed");
+    case "changed":
+    case "node_changed":
+      return t("Node changed");
+    case "migrated":
+    case "node_migrated":
+      return t("Node migrated");
+    case "signature_changed":
+      return t("Signature changed");
+    case "evidence_invalidated":
+      return t("Evidence invalidated");
+    case "flow_changed":
+      return t("Feature flow changed");
+    case "hash_changed":
+      return t("Binary hash changed");
+    default:
+      break;
+  }
+  const staleMatch = trimmed.match(STALE_REF_RE);
+  if (staleMatch) {
+    return t("References node(s) removed, changed, or migrated since baseline {baseline}", {
+      baseline: staleMatch[1],
+    });
+  }
+  const sigMatch = trimmed.match(MATCH_SIG_RE);
+  if (sigMatch) {
+    return t("Matched by symbol signature ({sig})", { sig: sigMatch[1] });
+  }
+  const semMatch = trimmed.match(MATCH_SEM_RE);
+  if (semMatch) {
+    return t("Matched by reviewed semantic name ({name})", { name: semMatch[1] });
+  }
+  return reason;
 }
 
 type ExportAudienceOption = "consolidated" | "rd" | "security" | "executive" | "ci";
@@ -227,8 +298,10 @@ export function ProjectReport({
   research,
   tasks,
   onViewDiffOnGraph,
+  refreshVersion = 0,
 }: ProjectReportProps) {
   const [graphReport, setGraphReport] = React.useState<CallGraphReport | null>(null);
+  const [reportError, setReportError] = React.useState<string | null>(null);
   const [loading, setLoading] = React.useState(false);
   const [mode, setMode] = React.useState<"preview" | "source">("preview");
   const [copied, setCopied] = React.useState(false);
@@ -247,6 +320,8 @@ export function ProjectReport({
 
   const [baselineTargetId, setBaselineTargetId] = React.useState<string>(project.id);
   const [baselines, setBaselines] = React.useState<RevlabBaselineRecord[]>([]);
+  const [loadingBaselines, setLoadingBaselines] = React.useState(false);
+  const [baselinesError, setBaselinesError] = React.useState<string | null>(null);
   const [baselineLabel, setBaselineLabel] = React.useState("");
   const [selectedBaselineId, setSelectedBaselineId] = React.useState("");
   const [regression, setRegression] = React.useState<RevlabRegressionResult | null>(null);
@@ -285,9 +360,10 @@ export function ProjectReport({
       const rep = await getCallGraphReport(reqTargetId);
       if (graphReportReqSeqRef.current !== reqSeq || activeTargetIdRef.current !== reqTargetId) return;
       setGraphReport(rep);
-    } catch {
+      setReportError(null);
+    } catch (e) {
       if (graphReportReqSeqRef.current !== reqSeq || activeTargetIdRef.current !== reqTargetId) return;
-      setGraphReport(null);
+      setReportError(e instanceof Error ? e.message : t("Failed to load call graph report"));
     } finally {
       if (graphReportReqSeqRef.current === reqSeq && activeTargetIdRef.current === reqTargetId) {
         setLoading(false);
@@ -296,6 +372,8 @@ export function ProjectReport({
   }, [project.id]);
 
   React.useEffect(() => {
+    setGraphReport(null);
+    setReportError(null);
     void loadGraphReport();
   }, [loadGraphReport]);
 
@@ -309,7 +387,7 @@ export function ProjectReport({
       const reqTargetId = activeTargetIdRef.current;
       const reqBaselineTargetId = sourceTargetId;
       const reqSelectionSeq = opts?.reqSelectionSeq ?? baselineSelectionSeqRef.current;
-      const preserveSelectionOnError = opts?.preserveSelectionOnError ?? false;
+      setLoadingBaselines(true);
       try {
         const list = await listBaselines(sourceTargetId);
         if (
@@ -320,6 +398,7 @@ export function ProjectReport({
           return;
         }
         setBaselines(list);
+        setBaselinesError(null);
         const canUsePreferred =
           Boolean(preferredBaselineId) &&
           shouldApplyFreezeSelection(
@@ -341,24 +420,24 @@ export function ProjectReport({
           activeBaselineIdRef.current = nextId;
           setSelectedBaselineId(nextId);
         }
-      } catch {
-        if (baselinesReqSeqRef.current !== reqSeq) return;
+      } catch (e) {
         if (
-          !shouldClearSelectionOnBaselineLoadError(
-            reqTargetId,
-            activeTargetIdRef.current,
-            reqBaselineTargetId,
-            activeBaselineTargetIdRef.current,
-            reqSelectionSeq,
-            baselineSelectionSeqRef.current,
-            preserveSelectionOnError,
-          )
+          baselinesReqSeqRef.current !== reqSeq ||
+          activeTargetIdRef.current !== reqTargetId ||
+          activeBaselineTargetIdRef.current !== reqBaselineTargetId
         ) {
           return;
         }
-        setBaselines([]);
-        activeBaselineIdRef.current = "";
-        setSelectedBaselineId("");
+        // Preserve last successful baselines & selection on transient error; surface honest error alert.
+        setBaselinesError(e instanceof Error ? e.message : t("Failed to load baselines"));
+      } finally {
+        if (
+          baselinesReqSeqRef.current === reqSeq &&
+          activeTargetIdRef.current === reqTargetId &&
+          activeBaselineTargetIdRef.current === reqBaselineTargetId
+        ) {
+          setLoadingBaselines(false);
+        }
       }
     },
     [],
@@ -373,9 +452,21 @@ export function ProjectReport({
     setBaselineTargetId(project.id);
     setSelectedBaselineId("");
     setBaselines([]);
+    setBaselinesError(null);
     invalidateRegression(project.id, "", project.id);
     void loadBaselinesForTarget(project.id);
   }, [project.id, invalidateRegression, loadBaselinesForTarget]);
+
+  // Reload report & baselines cleanly when parent bumps refreshVersion
+  const prevRefreshVersionRef = React.useRef(refreshVersion);
+  React.useEffect(() => {
+    if (prevRefreshVersionRef.current === refreshVersion) return;
+    prevRefreshVersionRef.current = refreshVersion;
+    void loadGraphReport();
+    void loadBaselinesForTarget(activeBaselineTargetIdRef.current || project.id, undefined, {
+      preserveSelectionOnError: true,
+    });
+  }, [refreshVersion, project.id, loadGraphReport, loadBaselinesForTarget]);
 
   const handleSelectBaselineTarget = (nextTargetId: string) => {
     baselineSelectionSeqRef.current += 1;
@@ -384,6 +475,7 @@ export function ProjectReport({
     setBaselineTargetId(nextTargetId);
     setSelectedBaselineId("");
     setBaselines([]);
+    setBaselinesError(null);
     invalidateRegression(project.id, "", nextTargetId);
     void loadBaselinesForTarget(nextTargetId);
   };
@@ -497,12 +589,12 @@ export function ProjectReport({
   );
 
   const copyMarkdown = async () => {
-    try {
-      await navigator.clipboard.writeText(markdown);
+    const ok = await copyText(markdown);
+    if (ok) {
       setCopied(true);
       toast.success(t("Copied consolidated Markdown report"));
       setTimeout(() => setCopied(false), 1800);
-    } catch {
+    } else {
       toast.error(t("Failed to write clipboard; switch to source view to copy manually"));
     }
   };
@@ -621,7 +713,30 @@ export function ProjectReport({
       {/* Report-Body-First Split: Prominent Report Content + Collapsible Baseline/Regression Sidebar */}
       <div className="flex min-w-0 max-w-full flex-col gap-3 xl:flex-row xl:items-start">
         {/* Main Report Column */}
-        <div className="min-w-0 flex-1 overflow-hidden rounded-xl border bg-card p-4 sm:p-5">
+        <div className="min-w-0 flex-1 space-y-3 overflow-hidden rounded-xl border bg-card p-4 sm:p-5">
+          {reportError && (
+            <div
+              role="alert"
+              className="flex min-w-0 items-center justify-between gap-2 rounded-lg border border-red-500/40 bg-red-500/5 px-3 py-2 text-xs text-red-600 dark:text-red-400"
+            >
+              <span className="flex min-w-0 items-center gap-1.5">
+                <AlertTriangleIcon className="size-3.5 shrink-0" />
+                <span className="min-w-0 break-words">
+                  {t("Call graph report failed to load: {error}", { error: reportError })}
+                </span>
+              </span>
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-7 shrink-0 gap-1 text-xs"
+                disabled={loading}
+                onClick={() => void loadGraphReport()}
+              >
+                <RefreshCwIcon className={cn("size-3", loading && "animate-spin")} />
+                {t("Retry")}
+              </Button>
+            </div>
+          )}
           {loading && !graphReport ? (
             <div className="flex min-h-[260px] items-center justify-center gap-2 text-sm text-muted-foreground">
               <Loader2Icon className="size-4 animate-spin" />
@@ -704,6 +819,29 @@ export function ProjectReport({
                 </div>
               )}
 
+              {baselinesError && (
+                <div
+                  role="alert"
+                  className="flex min-w-0 items-center justify-between gap-2 rounded-md border border-red-500/40 bg-red-500/5 px-2.5 py-1.5 text-[11px] text-red-600 dark:text-red-400"
+                >
+                  <span className="min-w-0 flex-1 break-words">{baselinesError}</span>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="h-6 shrink-0 gap-1 px-2 text-[10px]"
+                    disabled={loadingBaselines}
+                    onClick={() =>
+                      void loadBaselinesForTarget(baselineTargetId || project.id, undefined, {
+                        preserveSelectionOnError: true,
+                      })
+                    }
+                  >
+                    <RefreshCwIcon className={cn("size-3", loadingBaselines && "animate-spin")} />
+                    {t("Retry")}
+                  </Button>
+                </div>
+              )}
+
               {/* Baseline snapshot selector & Regression Diff trigger */}
               {baselines.length > 0 && (
                 <div className="min-w-0 space-y-2 border-t pt-2.5">
@@ -715,7 +853,7 @@ export function ProjectReport({
                   >
                     {baselines.map((b) => (
                       <option key={b.id} value={b.id}>
-                        {b.label} ({b.node_count} nodes)
+                        {b.label} ({t("{count} nodes", { count: b.node_count })})
                       </option>
                     ))}
                   </select>
@@ -744,7 +882,9 @@ export function ProjectReport({
                         {resolvedRegressionLabel}
                       </Badge>
                     )}
-                    <div className="break-words font-medium text-foreground">{regression.diff.summary}</div>
+                    <div className="break-words font-medium text-foreground">
+                      {localizeRegressionSummary(regression.diff)}
+                    </div>
                   </div>
                   <div className="flex flex-wrap gap-1.5">
                     <Badge variant="secondary">
@@ -756,6 +896,11 @@ export function ProjectReport({
                     <Badge variant="outline">
                       ~{regression.diff.changed_nodes?.length ?? 0} {t("changed")}
                     </Badge>
+                    {(regression.diff.migrated_nodes?.length ?? 0) > 0 && (
+                      <Badge variant="outline">
+                        {regression.diff.migrated_nodes?.length ?? 0} {t("migrated")}
+                      </Badge>
+                    )}
                     <Badge variant={regression.stale_entries.length > 0 ? "destructive" : "secondary"}>
                       {regression.stale_entries.length} {t("stale evidence")}
                     </Badge>
@@ -777,6 +922,18 @@ export function ProjectReport({
                       {t("Highlight Diff on Graph")}
                     </Button>
                   )}
+                  {(regression.diff.migrated_nodes?.length ?? 0) > 0 && (
+                    <div className="min-w-0 space-y-1 border-t border-border/50 pt-1.5">
+                      <div className="text-[10px] font-medium text-muted-foreground">{t("Migrated nodes")}</div>
+                      {(regression.diff.migrated_nodes ?? []).slice(0, 5).map((mn, idx) => (
+                        <div key={`${mn.old_node_id}-${idx}`} className="min-w-0 break-words text-[10.5px] text-muted-foreground">
+                          <span className="font-mono text-foreground">{mn.old_node_id}</span> →{" "}
+                          <span className="font-mono text-foreground">{mn.new_node_id}</span>
+                          {mn.reason ? ` · ${localizeRegressionReason(mn.reason)}` : ""}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                   {regression.stale_entries.length > 0 && (
                     <div className="min-w-0 space-y-1 pt-1">
                       {regression.stale_entries.map((se) => (
@@ -787,7 +944,7 @@ export function ProjectReport({
                           <AlertTriangleIcon className="mt-0.5 size-3 shrink-0" />
                           <div className="min-w-0 break-words">
                             <span className="font-medium">{se.title}</span>
-                            <span className="text-muted-foreground"> — {se.reason}</span>
+                            <span className="text-muted-foreground"> — {localizeRegressionReason(se.reason)}</span>
                           </div>
                         </div>
                       ))}

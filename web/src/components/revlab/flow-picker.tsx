@@ -29,6 +29,7 @@ export interface FlowPickerSharedProps {
   flows: CallGraphFeatureFlow[];
   activeFlowId: string | null;
   focusOnly: boolean;
+  hasActivePath?: boolean;
   search: string;
   onSearchChange: (q: string) => void;
   onSelectFlow: (id: string | null) => void;
@@ -60,6 +61,7 @@ export function FlowPicker({
   flows,
   activeFlowId,
   focusOnly,
+  hasActivePath = false,
   pinnedOutline,
   search,
   onSearchChange,
@@ -116,11 +118,11 @@ export function FlowPicker({
         onSelectFlow(null);
       } else {
         const entry = filtered[idx - 1];
-        if (entry) onSelectFlow(entry.flow.id === activeFlowId ? null : entry.flow.id);
+        if (entry) onSelectFlow(entry.flow.id === activeFlowId && !hasActivePath ? null : entry.flow.id);
       }
       closeAndReturnFocus();
     },
-    [filtered, activeFlowId, onSelectFlow, closeAndReturnFocus],
+    [filtered, activeFlowId, hasActivePath, onSelectFlow, closeAndReturnFocus],
   );
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
@@ -269,7 +271,7 @@ export function FlowPicker({
                     data-flow-id={flow.id}
                     data-flow-title={flow.title}
                     onClick={() => {
-                      onSelectFlow(active ? null : flow.id);
+                      onSelectFlow(active && !hasActivePath ? null : flow.id);
                       closeAndReturnFocus();
                     }}
                     onMouseEnter={() => setHighlightIdx(optionIdx)}
@@ -409,6 +411,7 @@ export function FlowOutlineRail({
   flows,
   activeFlowId,
   focusOnly,
+  hasActivePath = false,
   search,
   onSearchChange,
   onSelectFlow,
@@ -491,7 +494,7 @@ export function FlowOutlineRail({
                 aria-selected={active}
                 data-flow-id={flow.id}
                 data-flow-title={flow.title}
-                onClick={() => onSelectFlow(active ? null : flow.id)}
+                onClick={() => onSelectFlow(active && !hasActivePath ? null : flow.id)}
                 className={cn(
                   "flex w-full items-start gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors hover:bg-accent",
                   active && "bg-indigo-500/10 font-medium text-foreground",

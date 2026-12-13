@@ -317,7 +317,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 				OperatorLockTimeout: s.sharedBrowserLockTimeout,
 			})
 		}
-		wireAgentAugment(m.pg, s.skillDir, s.hostTools, s.execPriv, s.browser) // wire visible skills/MCP + traffic/orchestration host tools into the agent toolset
+		wireAgentAugment(m.pg, s.skillDir, s.hostTools, s.execPriv, s.browser, s.revlabHostdSyncer(m.dir)) // wire visible skills/MCP + traffic/orchestration host tools into the agent toolset
 		domainReg := s.buildDomainReg()
 		wireTools(m.pg, domainReg)   // built-in tools table: filter per agent + override description/schema + inject defaults
 		seedPrompts(m.pg)            // seed built-in agent default prompt bodies into agent_prompts (only when empty)
@@ -2129,9 +2129,10 @@ func (s *Server) updateTaskLLMProfiles(w http.ResponseWriter, r *http.Request) {
 }
 
 var (
-	reURL    = regexp.MustCompile(`https?://[^\s'"]+`)
-	reIPPort = regexp.MustCompile(`\b((?:\d{1,3}\.){3}\d{1,3})(?::(\d{1,5}))?`)
-	reDomain = regexp.MustCompile(`\b((?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,})(?::(\d{1,5}))?`)
+	reURL          = regexp.MustCompile(`https?://[^\s'"]+`)
+	reIPPort       = regexp.MustCompile(`\b((?:\d{1,3}\.){3}\d{1,3})(?::(\d{1,5}))?`)
+	reDomain       = regexp.MustCompile(`\b((?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,})(?::(\d{1,5}))?`)
+	reADBSerialRef = regexp.MustCompile(`(?i)(?:绑定设备\s*[:：]\s*|device[_\s-]?id\s*[:=]\s*|adb(?:\s+connect|\s+-s)\s+)(?:emulator-\d+|(?:\d{1,3}\.){3}\d{1,3}:\d{1,5}|[A-Za-z0-9._:-]+)|\bemulator-\d+\b`)
 )
 
 // trimURLTail drops sentence punctuation that free text puts after a URL
@@ -2168,12 +2169,19 @@ func parseTarget(text string) (scheme, host string, port int, ok bool) {
 			return scheme, host, port, true
 		}
 	}
-	if m := reIPPort.FindStringSubmatch(text); m != nil {
+	// Targetless or RevLab sample-analysis descriptions carry ADB device serials
+	// (e.g. 127.0.0.1:26624), package names, and filenames; unless an explicit
+	// http(s):// URL was supplied above, never guess a web site target from them.
+	if goalTargetlessRE.MatchString(text) || strings.Contains(text, "[RevLab 项目]") {
+		return "", "", 0, false
+	}
+	fallbackText := reADBSerialRef.ReplaceAllString(text, " ")
+	if m := reIPPort.FindStringSubmatch(fallbackText); m != nil {
 		host = m[1]
 		port = portOr(m[2], 80)
 		return schemeForPort(port), host, port, true
 	}
-	if m := reDomain.FindStringSubmatch(text); m != nil {
+	if m := reDomain.FindStringSubmatch(fallbackText); m != nil {
 		host = strings.ToLower(m[1])
 		if m[2] == "" {
 			return "https", host, 443, true

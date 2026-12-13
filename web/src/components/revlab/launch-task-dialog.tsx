@@ -174,6 +174,37 @@ interface LaunchTaskDialogProps extends LaunchTaskRequest {
   onCreated?: (task: Task, info: { bound: boolean; targetId?: string }) => void;
 }
 
+function targetKindLabel(kind: RevlabTarget["kind"] | string): string {
+  switch (String(kind ?? "").toLowerCase()) {
+    case "apk":
+      return t("Android APK");
+    case "aab":
+      return t("Android App Bundle (AAB)");
+    case "dex":
+      return t("DEX Bytecode");
+    case "ipa":
+      return t("iOS IPA");
+    case "macho":
+      return t("Mach-O Binary");
+    case "dylib":
+      return t("Dynamic Library (dylib)");
+    case "elf":
+    case "so":
+    case "shared_object":
+      return t("Native SO / ELF");
+    case "pe":
+      return t("Windows PE Executable");
+    case "dll":
+      return t("Windows DLL Library");
+    case "unity_il2cpp":
+      return t("Unity IL2CPP Binary");
+    case "flutter_aot":
+      return t("Flutter AOT Snapshot");
+    default:
+      return String(kind ?? "?").toUpperCase();
+  }
+}
+
 function contextBlock(opts: {
   target?: RevlabTarget | null;
   targetId?: string;
@@ -190,7 +221,7 @@ function contextBlock(opts: {
     lines.push(
       t("Sample: {name} ({kind} / {platform})", {
         name: targetLabel(target),
-        kind: target.kind,
+        kind: targetKindLabel(target.kind),
         platform: target.platform,
       }),
     );
@@ -396,8 +427,8 @@ export function LaunchTaskDialog({
                 <span className="truncate font-medium">{sampleName}</span>
                 {target && (
                   <>
-                    <Badge variant="outline" className="h-4 px-1 font-mono text-[10px] uppercase">
-                      {target.kind}
+                    <Badge variant="outline" className="h-4 px-1.5 text-[10px]">
+                      {targetKindLabel(target.kind)}
                     </Badge>
                     <Badge variant="secondary" className="h-4 px-1 font-mono text-[10px]">
                       {target.platform}

@@ -88,7 +88,7 @@ export interface BusinessProjectsPanelProps {
   activeBusinessProjectId?: string | null;
   onSelectBusinessProject: (id: string | null) => void;
   onProjectsChange: (next: RevlabBusinessProject[]) => void;
-  onOpenTarget: (targetId: string, sub?: BusinessProjectSubView) => void;
+  onOpenTarget: (targetId: string, sub?: BusinessProjectSubView, projectId?: string) => void;
   onUploadToProject: (businessProjectId: string, source: "upload" | "device") => void;
 }
 
@@ -614,7 +614,7 @@ function BusinessProjectCard({
                 object={o}
                 label={objectLabel(o, targetsById)}
                 missing={!targetsById.has(o.target_id) && targetsById.size > 0}
-                onOpen={(sub) => onOpenTarget(o.target_id, sub)}
+                onOpen={(sub) => onOpenTarget(o.target_id, sub, p.id)}
                 onDetach={() => onDetach(o)}
               />
             ))}

@@ -150,6 +150,8 @@ export interface ProjectResearchProps {
   onWorkspaceChange: (ws: RevlabResearchWorkspace) => void;
   onReload: () => void;
   onLaunchTask: (req: LaunchTaskRequest) => void;
+  focusRequest?: { lineId?: string; entryId?: string; seq: number } | null;
+  refreshVersion?: number;
 }
 
 export function ProjectResearch({
@@ -163,6 +165,8 @@ export function ProjectResearch({
   onWorkspaceChange,
   onReload,
   onLaunchTask,
+  focusRequest = null,
+  refreshVersion = 0,
 }: ProjectResearchProps) {
   const lines = workspace?.lines ?? [];
   const [internalLineId, setInternalLineId] = React.useState<string>("");
@@ -205,7 +209,79 @@ export function ProjectResearch({
   const [editSource, setEditSource] = React.useState("");
   const [editLineId, setEditLineId] = React.useState("");
   const [savingEntry, setSavingEntry] = React.useState(false);
+  const [focusedEntryId, setFocusedEntryId] = React.useState<string | null>(null);
   const importRef = React.useRef<HTMLInputElement>(null);
+  const entriesContainerRef = React.useRef<HTMLDivElement>(null);
+  const handledFocusSeqRef = React.useRef<number>(0);
+  const focusTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const prevRefreshVersionRef = React.useRef(refreshVersion);
+  const onReloadRef = React.useRef(onReload);
+  onReloadRef.current = onReload;
+
+  React.useEffect(
+    () => () => {
+      if (focusTimerRef.current) clearTimeout(focusTimerRef.current);
+    },
+    [],
+  );
+
+  // Trigger workspace refresh cleanly when refreshVersion increments
+  React.useEffect(() => {
+    if (prevRefreshVersionRef.current === refreshVersion) return;
+    prevRefreshVersionRef.current = refreshVersion;
+    onReloadRef.current();
+  }, [refreshVersion]);
+
+  // P0-05: Handle cross-panel focusRequest (switch line, clear blocking filters, highlight & scroll entry)
+  React.useEffect(() => {
+    if (!focusRequest || focusRequest.seq === handledFocusSeqRef.current) return;
+    if (!workspace && loading) return;
+
+    const targetEntryId = focusRequest.entryId;
+    let targetLineId = focusRequest.lineId;
+    if (!targetLineId && targetEntryId) {
+      targetLineId = lines.find((l) => l.entries.some((e) => e.id === targetEntryId))?.id;
+    }
+
+    // If workspace is still loading and target line/entry hasn't arrived yet, wait for data
+    const hasTargetLine = Boolean(targetLineId && lines.some((l) => l.id === targetLineId));
+    const hasTargetEntry = Boolean(targetEntryId && lines.some((l) => l.entries.some((e) => e.id === targetEntryId)));
+    if (loading && ((targetLineId && !hasTargetLine) || (targetEntryId && !hasTargetEntry))) {
+      return;
+    }
+
+    handledFocusSeqRef.current = focusRequest.seq;
+
+    if (targetLineId && lines.some((l) => l.id === targetLineId)) {
+      setActiveLineId(targetLineId);
+    }
+    setSearch("");
+    setKindFilter("all");
+    setCompactFilesOpen(false);
+
+    if (targetEntryId) {
+      setSelectedEntryId(targetEntryId);
+      setSideTab("detail");
+      setFocusedEntryId(targetEntryId);
+      if (focusTimerRef.current) clearTimeout(focusTimerRef.current);
+      focusTimerRef.current = setTimeout(() => {
+        setFocusedEntryId(null);
+      }, 3200);
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          const container = entriesContainerRef.current;
+          if (!container) return;
+          const cards = container.querySelectorAll<HTMLElement>("[data-research-entry-id]");
+          for (const card of cards) {
+            if (card.dataset.researchEntryId === targetEntryId) {
+              card.scrollIntoView({ behavior: "smooth", block: "center" });
+              break;
+            }
+          }
+        });
+      });
+    }
+  }, [focusRequest, lines, workspace, loading, setActiveLineId]);
 
   // Keep active line valid.
   React.useEffect(() => {
@@ -668,6 +744,7 @@ export function ProjectResearch({
 
         {/* Single-column records stream */}
         <div
+          ref={entriesContainerRef}
           className={cn(
             "min-h-0 flex-1 overflow-y-auto rounded-lg border bg-card p-2",
             compactFilesOpen && "hidden",
@@ -692,17 +769,21 @@ export function ProjectResearch({
                       const meta = KIND_META[entry.kind];
                       const Icon = meta.icon;
                       const selected = entry.id === selectedEntry?.id;
+                      const focused = entry.id === focusedEntryId;
                       const sources = sourceList(entry.source);
                       return (
                         <div
                           key={entry.id}
+                          data-research-entry-id={entry.id}
                           className={cn(
-                            "flex min-w-0 flex-col gap-1.5 rounded-lg border p-2 text-left transition-colors",
-                            selected
-                              ? "border-indigo-500/60 bg-indigo-500/5"
-                              : entry.kind === "checkpoint"
-                                ? "border-violet-500/30 bg-violet-500/5"
-                                : "hover:bg-muted/40",
+                            "flex min-w-0 flex-col gap-1.5 rounded-lg border p-2 text-left transition-all",
+                            focused
+                              ? "border-primary bg-primary/10 ring-2 ring-primary/60"
+                              : selected
+                                ? "border-indigo-500/60 bg-indigo-500/5"
+                                : entry.kind === "checkpoint"
+                                  ? "border-violet-500/30 bg-violet-500/5"
+                                  : "hover:bg-muted/40",
                           )}
                         >
                           <button
@@ -1261,7 +1342,7 @@ export function ProjectResearch({
               </div>
 
               {/* Timeline */}
-              <div className="min-h-0 flex-1 overflow-y-auto p-3">
+              <div ref={entriesContainerRef} className="min-h-0 flex-1 overflow-y-auto p-3">
                 {dayGroups.length === 0 ? (
                   <p className="py-10 text-center text-xs text-muted-foreground">
                     {activeLine.entries.length === 0
@@ -1278,22 +1359,26 @@ export function ProjectResearch({
                             const meta = KIND_META[entry.kind];
                             const Icon = meta.icon;
                             const selected = entry.id === selectedEntry?.id;
+                            const focused = entry.id === focusedEntryId;
                             const sources = sourceList(entry.source);
                             return (
                               <button
                                 key={entry.id}
+                                data-research-entry-id={entry.id}
                                 type="button"
                                 onClick={() => {
                                   setSelectedEntryId(entry.id);
                                   setSideTab("detail");
                                 }}
                                 className={cn(
-                                  "flex flex-col gap-1.5 rounded-lg border p-2.5 text-left transition-colors",
-                                  selected
-                                    ? "border-indigo-500/60 bg-indigo-500/5 ring-2 ring-indigo-500/15"
-                                    : entry.kind === "checkpoint"
-                                      ? "border-violet-500/30 bg-violet-500/5 hover:border-violet-500/50"
-                                      : "hover:bg-muted/40",
+                                  "flex flex-col gap-1.5 rounded-lg border p-2.5 text-left transition-all",
+                                  focused
+                                    ? "border-primary bg-primary/10 ring-2 ring-primary/60"
+                                    : selected
+                                      ? "border-indigo-500/60 bg-indigo-500/5 ring-2 ring-indigo-500/15"
+                                      : entry.kind === "checkpoint"
+                                        ? "border-violet-500/30 bg-violet-500/5 hover:border-violet-500/50"
+                                        : "hover:bg-muted/40",
                                 )}
                               >
                                 <div className="flex items-center gap-2">

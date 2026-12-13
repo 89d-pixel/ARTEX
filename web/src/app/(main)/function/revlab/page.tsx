@@ -127,7 +127,7 @@ import {
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { useQueryState } from "@/hooks/use-query-state";
-import { intlLocale, t } from "@/i18n";
+import { intlLocale, locale, t } from "@/i18n";
 import { MOCK } from "@/lib/mock/enabled";
 import { updateQuery } from "@/lib/navigation";
 import { cn } from "@/lib/utils";
@@ -915,7 +915,10 @@ export default function RevlabPage() {
             activeBusinessProjectId={activeBusinessProjectId}
             onSelectBusinessProject={setActiveBusinessProjectId}
             onProjectsChange={setBusinessProjects}
-            onOpenTarget={(targetId, nextSub) => openProject(targetId, nextSub)}
+            onOpenTarget={(targetId, nextSub, bpId) => {
+              if (bpId) setActiveBusinessProjectId(bpId);
+              openProject(targetId, nextSub);
+            }}
             onUploadToProject={(bpId, source) => openSampleSheet(source, bpId)}
           />
           <ProjectList
@@ -958,7 +961,10 @@ export default function RevlabPage() {
             onNavigateView={(nextView) => go({ view: nextView })}
             onRefreshAll={() => void load({ withCatalog: true })}
             onSwitchProject={(id) => openProject(id, sub)}
-            onBindDevice={(d) => void bindDevice(activeProject, d)}
+            onBindDevice={(d) => {
+              setScreenOverrideKey(null);
+              void bindDevice(activeProject, d);
+            }}
             onPatchProject={(patch) => patchProject(activeProject.id, patch)}
             onAddSample={(source) => openSampleSheet(source)}
             onDelete={() => setPendingDelete(activeProject)}
@@ -1275,17 +1281,32 @@ function ProjectWorkspace({
   onOpenDeviceCenter,
   businessProject,
 }: ProjectWorkspaceProps) {
+  const isZh = locale === "zh-CN";
   const { tasks, loading: tasksLoading, error: tasksError, running, reload } = useProjectTasks(project, tasksReloadKey);
   const [research, setResearch] = React.useState<RevlabResearchWorkspace | null>(null);
   const [researchLoading, setResearchLoading] = React.useState(true);
+  const [researchLoaded, setResearchLoaded] = React.useState(false);
   const [researchError, setResearchError] = React.useState<string | null>(null);
   const [researchTick, setResearchTick] = React.useState(0);
+  const [workspaceRefreshVersion, setWorkspaceRefreshVersion] = React.useState(0);
   const [graphReloadKey, setGraphReloadKey] = React.useState(0);
   // Separate from graphReloadKey on purpose: that one is part of CallGraph's `key`, and bumping it
   // after a trace would remount the graph and drop the operator's filters (CallGraph already
   // refetches itself). This tick only tells the overview signals to refetch.
   const [dynamicTraceTick, setDynamicTraceTick] = React.useState(0);
-  const [focusGraphNodeId, setFocusGraphNodeId] = React.useState<string | null>(null);
+  const [focusGraphNodeReq, setFocusGraphNodeReq] = React.useState<{ nodeId: string; seq: number } | null>(null);
+  const [structFocusReq, setStructFocusReq] = React.useState<{
+    structId?: string;
+    fieldOffset?: number;
+    seq: number;
+  } | null>(null);
+  const [researchFocusReq, setResearchFocusReq] = React.useState<{
+    lineId?: string;
+    entryId?: string;
+    seq: number;
+  } | null>(null);
+  const [timelineFocusReq, setTimelineFocusReq] = React.useState<{ seq: number; requestSeq: number } | null>(null);
+  const focusSeqRef = React.useRef(0);
   const [activeLineId, setActiveLineId] = React.useState<string>("");
   const [layoutPreset, setLayoutPreset] = React.useState<RevlabIDELayoutPreset>("focus");
   const [lockSelection, setLockSelection] = React.useState(false);
@@ -1300,22 +1321,40 @@ function ProjectWorkspace({
     changed: string[];
     label: string;
   } | null>(null);
-  const [navHistory, setNavHistory] = React.useState<Array<{ sub: string; nodeId: string | null }>>([
-    { sub, nodeId: null },
-  ]);
+  const [navHistory, setNavHistory] = React.useState<
+    Array<{ sub: WorkspaceSub; layoutPreset: RevlabIDELayoutPreset; selectedNodeId: string | null }>
+  >(() => [{ sub, layoutPreset: "focus", selectedNodeId: null }]);
   const [navIdx, setNavIdx] = React.useState(0);
   const navSkipRef = React.useRef(false);
-  const graphSignals = useProjectGraphSignals(project, sub === "overview", running, graphReloadKey + dynamicTraceTick);
+  const prevProjectIdRef = React.useRef(project.id);
+  const researchRef = React.useRef<RevlabResearchWorkspace | null>(null);
+  researchRef.current = research;
+  const researchLoadPromiseRef = React.useRef<Promise<RevlabResearchWorkspace | null> | null>(null);
+  const graphSignals = useProjectGraphSignals(
+    project,
+    sub === "overview",
+    running,
+    graphReloadKey + dynamicTraceTick + workspaceRefreshVersion,
+  );
 
-  // Reset diff overlay & nav history when switching project.
+  // Reset diff overlay & nav history ONLY when switching to a different project (not on initial mount).
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentionally reset only on project.id change.
   React.useEffect(() => {
+    if (prevProjectIdRef.current === project.id) return;
+    prevProjectIdRef.current = project.id;
     setDiffOverlay(null);
-    setFocusGraphNodeId(null);
-    setNavHistory([{ sub: "overview", nodeId: null }]);
+    setFocusGraphNodeReq(null);
+    setStructFocusReq(null);
+    setResearchFocusReq(null);
+    setTimelineFocusReq(null);
+    setSelectedGraphNode(null);
+    setNavHistory([{ sub, layoutPreset, selectedNodeId: null }]);
     setNavIdx(0);
   }, [project.id]);
 
-  // Record cross-panel navigation steps for Alt+Left / Alt+Right history.
+  // Record cross-panel navigation steps for Alt+Left / Alt+Right history (P1-06).
+  const currentSelectedNodeId = selectedGraphNode?.id ?? null;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: navIdx is updated by this effect and read against prev snapshot.
   React.useEffect(() => {
     if (navSkipRef.current) {
       navSkipRef.current = false;
@@ -1323,13 +1362,15 @@ function ProjectWorkspace({
     }
     setNavHistory((prev) => {
       const head = prev[navIdx];
-      if (head && head.sub === sub && head.nodeId === focusGraphNodeId) return prev;
+      if (head && head.sub === sub && head.layoutPreset === layoutPreset && head.selectedNodeId === currentSelectedNodeId) {
+        return prev;
+      }
       const sliced = prev.slice(0, navIdx + 1);
-      const next = [...sliced, { sub, nodeId: focusGraphNodeId }].slice(-40);
+      const next = [...sliced, { sub, layoutPreset, selectedNodeId: currentSelectedNodeId }].slice(-40);
       setNavIdx(next.length - 1);
       return next;
     });
-  }, [sub, focusGraphNodeId]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [sub, layoutPreset, currentSelectedNodeId]);
 
   const navigateHistory = React.useCallback(
     (delta: number) => {
@@ -1339,21 +1380,76 @@ function ProjectWorkspace({
       if (!entry) return;
       navSkipRef.current = true;
       setNavIdx(targetIdx);
-      setFocusGraphNodeId(entry.nodeId);
-      setLayoutPreset("focus");
+      setLayoutPreset(entry.layoutPreset);
       onSubChange(entry.sub);
+      if (entry.selectedNodeId) {
+        setFocusGraphNodeReq({ nodeId: entry.selectedNodeId, seq: ++focusSeqRef.current });
+      } else {
+        setFocusGraphNodeReq(null);
+      }
     },
     [navIdx, navHistory, onSubChange],
   );
 
+  const notifySelectionLocked = React.useCallback(() => {
+    toast.info(
+      isZh
+        ? "选区已锁定，请先在右上角菜单解除锁定"
+        : "Selection is locked. Unlock it from the top-right menu first.",
+    );
+  }, [isZh]);
+
+  const navigateToVisiblePanel = React.useCallback(
+    (targetSub: WorkspaceSub) => {
+      const viewportWidth = typeof window !== "undefined" ? window.innerWidth : 1440;
+      const nav = resolveActivityTabNavigation(layoutPreset, targetSub, viewportWidth);
+      if (nav.nextPreset !== layoutPreset) {
+        setLayoutPreset(nav.nextPreset);
+      }
+      if (nav.openBottomDrawer) {
+        setBottomDrawerOpen(true);
+      }
+      if (nav.openNarrowResearchSheet) {
+        setNarrowResearchOpen(true);
+      }
+      onSubChange(nav.nextSubTab);
+    },
+    [layoutPreset, onSubChange],
+  );
+
+  const jumpToGraphNode = React.useCallback(
+    (nodeId: string) => {
+      if (lockSelection) {
+        notifySelectionLocked();
+        return;
+      }
+      setFocusGraphNodeReq({ nodeId, seq: ++focusSeqRef.current });
+      navigateToVisiblePanel("graph");
+    },
+    [lockSelection, notifySelectionLocked, navigateToVisiblePanel],
+  );
+
+  const handleWorkspaceRefresh = React.useCallback(() => {
+    onRefreshAll();
+    reload();
+    setResearchTick((n) => n + 1);
+    setWorkspaceRefreshVersion((v) => v + 1);
+    toast.success(isZh ? "已刷新工作区数据" : "Workspace data refreshed");
+  }, [onRefreshAll, reload, isZh]);
+
   // Restore workspace IDE state (active line + layout preset) per project.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: restore persisted workspace state once per project.id.
   React.useEffect(() => {
     try {
       const raw = window.localStorage.getItem(`revlab:ws_state:${project.id}`);
       if (raw) {
         const parsed = JSON.parse(raw) as { lineId?: string; layout?: RevlabIDELayoutPreset };
         if (parsed.lineId) setActiveLineId(parsed.lineId);
-        if (parsed.layout) setLayoutPreset(parsed.layout);
+        if (parsed.layout) {
+          setLayoutPreset(parsed.layout);
+          setNavHistory([{ sub, layoutPreset: parsed.layout, selectedNodeId: null }]);
+          setNavIdx(0);
+        }
       } else {
         setActiveLineId("");
       }
@@ -1404,41 +1500,55 @@ function ProjectWorkspace({
     () => (research?.lines ?? []).find((l) => l.id === activeLineId) ?? research?.lines[0],
     [research?.lines, activeLineId],
   );
+  const activeLineEntries = React.useMemo(() => activeResearchLine?.entries ?? [], [activeResearchLine]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: researchTick forces manual retry
   React.useEffect(() => {
     if (MOCK) {
-      setResearch({ target_id: project.id, research_goal: project.research_goal ?? "", lines: [] });
+      const ws = { target_id: project.id, research_goal: project.research_goal ?? "", lines: [] };
+      setResearch(ws);
       setResearchLoading(false);
+      setResearchLoaded(true);
+      researchLoadPromiseRef.current = Promise.resolve(ws);
       return;
     }
     let cancelled = false;
     setResearchLoading(true);
+    setResearchLoaded(false);
     setResearchError(null);
-    void getProjectResearch(project.id)
+    const p = getProjectResearch(project.id, businessProject?.id)
       .then((ws) => {
-        if (!cancelled) setResearch(ws);
+        if (!cancelled) {
+          setResearch(ws);
+          setResearchLoaded(true);
+        }
+        return ws;
       })
       .catch((e: unknown) => {
         if (!cancelled) {
           if (isMissingRouteError(e)) {
-            setResearch({ target_id: project.id, research_goal: project.research_goal ?? "", lines: [] });
-          } else {
-            setResearchError(errText(e));
+            const fallback = { target_id: project.id, research_goal: project.research_goal ?? "", lines: [] };
+            setResearch(fallback);
+            setResearchLoaded(true);
+            return fallback;
           }
+          setResearchError(errText(e));
         }
+        return null;
       })
       .finally(() => {
         if (!cancelled) setResearchLoading(false);
       });
+    researchLoadPromiseRef.current = p;
     return () => {
       cancelled = true;
     };
-  }, [project.id, researchTick]);
+  }, [project.id, businessProject?.id, researchTick]);
 
   const handleResearchChange = React.useCallback(
     (next: RevlabResearchWorkspace) => {
       setResearch(next);
+      setResearchLoaded(true);
       const entryCount = next.lines.reduce((sum, l) => sum + l.entries.length, 0);
       const checkpointCount = next.lines.reduce(
         (sum, l) => sum + l.entries.filter((e) => e.kind === "checkpoint").length,
@@ -1467,35 +1577,77 @@ function ProjectWorkspace({
   const handleCiteFromCodeReader = React.useCallback(
     async (citation: string, summary?: string) => {
       try {
-        const lines = research?.lines ?? [];
-        let targetLineId = (activeLineId && lines.some((l) => l.id === activeLineId) ? activeLineId : undefined) ?? lines[0]?.id;
+        let currentWs = researchRef.current;
+        if (!researchLoaded) {
+          const pending = researchLoadPromiseRef.current;
+          if (pending) {
+            currentWs = await pending;
+          }
+          if (!currentWs) {
+            currentWs = await getProjectResearch(project.id, businessProject?.id);
+            setResearch(currentWs);
+            setResearchLoaded(true);
+          }
+        }
+        const lines = currentWs?.lines ?? [];
+        let targetLineId =
+          (activeLineId && lines.some((l) => l.id === activeLineId) ? activeLineId : undefined) ?? lines[0]?.id;
         let nextLines = lines;
         if (!targetLineId) {
-          const createdLine = await createResearchLine(project.id, { title: "主线" });
+          const createdLine = await createResearchLine(project.id, { title: "主线" }, businessProject?.id);
           targetLineId = createdLine.id;
-          nextLines = [createdLine];
+          nextLines = [...lines, createdLine];
           setActiveLineId(createdLine.id);
         }
-        const entry = await createResearchEntry(project.id, targetLineId, {
-          kind: "fact",
-          title: summary ? `代码定位：${summary}` : `代码证据：${citation}`,
-          body: summary ? `${summary}\n来源：${citation}` : `引自代码与符号阅读器：${citation}`,
-          source: citation,
-        });
+        const entry = await createResearchEntry(
+          project.id,
+          targetLineId,
+          {
+            kind: "fact",
+            title: summary ? `代码定位：${summary}` : `代码证据：${citation}`,
+            body: summary ? `${summary}\n来源：${citation}` : `引自代码与符号阅读器：${citation}`,
+            source: citation,
+          },
+          businessProject?.id,
+        );
+        const mergedLines = nextLines.some((l) => l.id === targetLineId)
+          ? nextLines.map((l) =>
+              l.id === targetLineId
+                ? { ...l, entries: [...l.entries.filter((e) => e.id !== entry.id), entry] }
+                : l,
+            )
+          : nextLines;
         handleResearchChange({
           target_id: project.id,
-          research_goal: research?.research_goal ?? project.research_goal ?? "",
-          lines: nextLines.map((l) => (l.id === targetLineId ? { ...l, entries: [...l.entries, entry] } : l)),
+          research_goal: currentWs?.research_goal ?? project.research_goal ?? "",
+          lines: mergedLines,
         });
+        const jumpLineId = targetLineId;
+        const jumpEntryId = entry.id;
         toast.success(t("Added to project research notes"), {
           description: citation,
-          action: { label: t("View research thread"), onClick: () => onSubChange("research") },
+          action: {
+            label: t("View research thread"),
+            onClick: () => {
+              setActiveLineId(jumpLineId);
+              setResearchFocusReq({ lineId: jumpLineId, entryId: jumpEntryId, seq: ++focusSeqRef.current });
+              navigateToVisiblePanel("research");
+            },
+          },
         });
       } catch (e) {
         toast.error(t("Failed to add research note: {error}", { error: errText(e) }));
       }
     },
-    [project.id, project.research_goal, research, activeLineId, handleResearchChange, onSubChange],
+    [
+      project.id,
+      project.research_goal,
+      businessProject?.id,
+      researchLoaded,
+      activeLineId,
+      handleResearchChange,
+      navigateToVisiblePanel,
+    ],
   );
 
   const boundDevice = boundDeviceOf(project, devices);
@@ -1557,18 +1709,7 @@ function ProjectWorkspace({
   ];
 
   const handleActivitySelect = (nextSub: WorkspaceSub) => {
-    const viewportWidth = typeof window !== "undefined" ? window.innerWidth : 1440;
-    const nav = resolveActivityTabNavigation(layoutPreset, nextSub, viewportWidth);
-    if (nav.nextPreset !== layoutPreset) {
-      setLayoutPreset(nav.nextPreset);
-    }
-    if (nav.openBottomDrawer) {
-      setBottomDrawerOpen(true);
-    }
-    if (nav.openNarrowResearchSheet) {
-      setNarrowResearchOpen(true);
-    }
-    onSubChange(nav.nextSubTab);
+    navigateToVisiblePanel(nextSub);
   };
 
   const renderCallGraph = (keySuffix: string) => (
@@ -1579,13 +1720,18 @@ function ProjectWorkspace({
       devices={devices}
       onLaunchTask={onLaunchTask}
       hasActiveTask={running}
-      focusNodeId={lockSelection ? null : focusGraphNodeId}
+      focusNodeRequest={focusGraphNodeReq}
+      selectionLocked={lockSelection}
       onNodeSelect={setSelectedGraphNode}
       onDynamicTraceComplete={() => setDynamicTraceTick((k) => k + 1)}
       activeLine={activeResearchLine}
+      activeLineEntries={activeLineEntries}
+      businessProjectId={businessProject?.id}
       onSelectLine={setActiveLineId}
       onResearchMutated={() => setResearchTick((n) => n + 1)}
-      initialLens={activeLens}
+      lens={activeLens}
+      onLensChange={setActiveLens}
+      refreshVersion={workspaceRefreshVersion}
       diffOverlay={diffOverlay}
       onClearDiffOverlay={() => setDiffOverlay(null)}
       heightClass="h-full"
@@ -1784,7 +1930,7 @@ function ProjectWorkspace({
                   ? t("Selection locked (click to follow events)")
                   : t("Following selection (click to lock)")}
               </DropdownMenuItem>
-              <DropdownMenuItem onSelect={onRefreshAll} className="text-xs">
+              <DropdownMenuItem onSelect={handleWorkspaceRefresh} className="text-xs">
                 <RefreshCwIcon className="size-3.5" />
                 {t("Refresh")}
               </DropdownMenuItem>
@@ -1866,8 +2012,8 @@ function ProjectWorkspace({
                     siblingTargets={projects.filter((p) => p.id !== project.id)}
                     compact={false}
                     onJumpToCallGraph={(nodeId) => {
-                      if (nodeId) setFocusGraphNodeId(nodeId);
-                      onSubChange("graph");
+                      if (nodeId) jumpToGraphNode(nodeId);
+                      else navigateToVisiblePanel("graph");
                     }}
                     onCiteToResearch={(citation, summary) => void handleCiteFromCodeReader(citation, summary)}
                     onLaunchTask={onLaunchTask}
@@ -1897,7 +2043,12 @@ function ProjectWorkspace({
 
               {sub === "structs" && (
                 <div data-testid="structs-view" className="min-h-0 min-w-0 flex-1 overflow-y-auto p-4">
-                  <StructInspectorPanel key={project.id} target={project} />
+                  <StructInspectorPanel
+                    key={project.id}
+                    target={project}
+                    focusRequest={structFocusReq}
+                    refreshVersion={workspaceRefreshVersion}
+                  />
                 </div>
               )}
 
@@ -1906,10 +2057,7 @@ function ProjectWorkspace({
                   <LocatorWorkbench
                     key={project.id}
                     target={project}
-                    onJumpNode={(nodeId) => {
-                      if (!lockSelection) setFocusGraphNodeId(nodeId);
-                      onSubChange("graph");
-                    }}
+                    onJumpNode={jumpToGraphNode}
                     onGraphMutated={() => setGraphReloadKey((k) => k + 1)}
                   />
                 </div>
@@ -1921,13 +2069,12 @@ function ProjectWorkspace({
                     key={project.id}
                     target={project}
                     compact={false}
-                    onJumpNode={(nodeId) => {
-                      if (!lockSelection) setFocusGraphNodeId(nodeId);
-                      onSubChange("graph");
-                    }}
+                    focusSeqRequest={timelineFocusReq}
+                    refreshVersion={workspaceRefreshVersion}
+                    onJumpNode={jumpToGraphNode}
                     onApplyPlaybook={(pb) => {
                       setActiveLens(pb.recommended_lens);
-                      onSubChange("graph");
+                      navigateToVisiblePanel("graph");
                       toast.success(t("Applied playbook: {title}", { title: pb.title }));
                     }}
                   />
@@ -1977,6 +2124,8 @@ function ProjectWorkspace({
                     onWorkspaceChange={handleResearchChange}
                     onReload={() => setResearchTick((n) => n + 1)}
                     onLaunchTask={onLaunchTask}
+                    focusRequest={researchFocusReq}
+                    refreshVersion={workspaceRefreshVersion}
                     compact={false}
                   />
                 </div>
@@ -2004,10 +2153,10 @@ function ProjectWorkspace({
                     boundDevice={boundDevice}
                     research={research}
                     tasks={tasks}
+                    refreshVersion={workspaceRefreshVersion}
                     onViewDiffOnGraph={(diff) => {
                       setDiffOverlay(diff);
-                      setLayoutPreset("focus");
-                      onSubChange("graph");
+                      navigateToVisiblePanel("graph");
                     }}
                   />
                 </div>
@@ -2029,6 +2178,8 @@ function ProjectWorkspace({
                   onWorkspaceChange={handleResearchChange}
                   onReload={() => setResearchTick((n) => n + 1)}
                   onLaunchTask={onLaunchTask}
+                  focusRequest={researchFocusReq}
+                  refreshVersion={workspaceRefreshVersion}
                   compact={true}
                 />
               </aside>
@@ -2043,8 +2194,8 @@ function ProjectWorkspace({
                   siblingTargets={projects.filter((p) => p.id !== project.id)}
                   compact={true}
                   onJumpToCallGraph={(nodeId) => {
-                    if (nodeId && !lockSelection) setFocusGraphNodeId(nodeId);
-                    setLayoutPreset("research");
+                    if (nodeId) jumpToGraphNode(nodeId);
+                    else navigateToVisiblePanel("graph");
                   }}
                   onCiteToResearch={(citation, summary) => void handleCiteFromCodeReader(citation, summary)}
                   onLaunchTask={onLaunchTask}
@@ -2052,7 +2203,13 @@ function ProjectWorkspace({
                 />
               </div>
               <aside className="hidden min-h-0 w-[360px] shrink-0 overflow-y-auto border-l bg-card p-3 min-[1200px]:block">
-                <StructInspectorPanel key={project.id} target={project} compact={true} />
+                <StructInspectorPanel
+                  key={project.id}
+                  target={project}
+                  compact={true}
+                  focusRequest={structFocusReq}
+                  refreshVersion={workspaceRefreshVersion}
+                />
               </aside>
             </div>
           )}
@@ -2086,10 +2243,10 @@ function ProjectWorkspace({
                   boundDevice={boundDevice}
                   research={research}
                   tasks={tasks}
+                  refreshVersion={workspaceRefreshVersion}
                   onViewDiffOnGraph={(diff) => {
                     setDiffOverlay(diff);
-                    setLayoutPreset("focus");
-                    onSubChange("graph");
+                    navigateToVisiblePanel("graph");
                   }}
                 />
               </div>
@@ -2097,10 +2254,7 @@ function ProjectWorkspace({
                 <LocatorWorkbench
                   key={project.id}
                   target={project}
-                  onJumpNode={(nodeId) => {
-                    if (!lockSelection) setFocusGraphNodeId(nodeId);
-                    setLayoutPreset("research");
-                  }}
+                  onJumpNode={jumpToGraphNode}
                   onGraphMutated={() => setGraphReloadKey((k) => k + 1)}
                 />
               </div>
@@ -2120,13 +2274,12 @@ function ProjectWorkspace({
               key={project.id}
               target={project}
               compact={layoutPreset === "observation" || bottomDrawerOpen}
-              onJumpNode={(nodeId) => {
-                if (!lockSelection) setFocusGraphNodeId(nodeId);
-                if (layoutPreset === "focus") onSubChange("graph");
-              }}
+              focusSeqRequest={timelineFocusReq}
+              refreshVersion={workspaceRefreshVersion}
+              onJumpNode={jumpToGraphNode}
               onApplyPlaybook={(pb) => {
                 setActiveLens(pb.recommended_lens);
-                if (layoutPreset === "focus") onSubChange("graph");
+                navigateToVisiblePanel("graph");
                 toast.success(t("Applied playbook: {title}", { title: pb.title }));
               }}
             />
@@ -2197,6 +2350,8 @@ function ProjectWorkspace({
               onWorkspaceChange={handleResearchChange}
               onReload={() => setResearchTick((n) => n + 1)}
               onLaunchTask={onLaunchTask}
+              focusRequest={researchFocusReq}
+              refreshVersion={workspaceRefreshVersion}
               compact={true}
             />
           </div>
@@ -2208,13 +2363,45 @@ function ProjectWorkspace({
         onOpenChange={setSearchOpen}
         targetId={project.id}
         onJumpResult={(res) => {
+          if (lockSelection) {
+            notifySelectionLocked();
+            return;
+          }
+          const meta = res.meta ?? {};
           if (res.kind === "node" || res.kind === "symbol") {
-            if (!lockSelection) setFocusGraphNodeId(res.id);
-            onSubChange("graph");
-          } else if (res.kind === "struct") {
-            onSubChange("structs");
+            jumpToGraphNode(res.id);
+          } else if (res.kind === "struct" || res.kind === "struct_field") {
+            const structId =
+              typeof meta.struct_id === "string" && meta.struct_id
+                ? meta.struct_id
+                : res.kind === "struct"
+                  ? res.id
+                  : undefined;
+            const fieldOffset = typeof meta.offset === "number" ? meta.offset : undefined;
+            setStructFocusReq({ structId, fieldOffset, seq: ++focusSeqRef.current });
+            navigateToVisiblePanel("structs");
+          } else if (res.kind === "research_line" || res.kind === "research_entry") {
+            const lineId =
+              typeof meta.line_id === "string" && meta.line_id
+                ? meta.line_id
+                : res.kind === "research_line"
+                  ? res.id
+                  : undefined;
+            const entryId = res.kind === "research_entry" ? res.id : undefined;
+            if (lineId) setActiveLineId(lineId);
+            setResearchFocusReq({ lineId, entryId, seq: ++focusSeqRef.current });
+            navigateToVisiblePanel("research");
+          } else if (res.kind === "evidence") {
+            if (typeof meta.seq === "number") {
+              setTimelineFocusReq({ seq: meta.seq, requestSeq: ++focusSeqRef.current });
+              navigateToVisiblePanel("timeline");
+            } else if (typeof meta.node_id === "string" && meta.node_id) {
+              jumpToGraphNode(meta.node_id);
+            } else {
+              navigateToVisiblePanel("research");
+            }
           } else {
-            onSubChange("research");
+            navigateToVisiblePanel("research");
           }
         }}
       />

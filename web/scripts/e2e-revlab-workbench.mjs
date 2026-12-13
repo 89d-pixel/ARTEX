@@ -856,7 +856,19 @@ async function runViewportSuite(cdp, targetId, vp, apiReport) {
     assert.ok(delta <= 1, `[V02 ${vp.name}] graph-toolbar height shifted by ${delta}px (base=${baseToolbarH}, now=${h}) at ${stepName}`);
   };
 
-  // Switch Topic Lens -> Decision Flow -> back to Feature Trace
+  // Switch Topic Lens -> Decision Flow -> Protection Map -> back to Feature Trace,
+  // verifying BOTH 40px toolbar stability AND live swimlane header updates on the canvas!
+  const readCanvasLanes = () =>
+    cdp.evalJS(`(() => {
+      const lanes = [...document.querySelectorAll('[data-testid="graph-lane"]')];
+      return lanes.map((el) => ({
+        id: el.getAttribute('data-lane-id') || '',
+        label: el.getAttribute('data-lane-label') || '',
+        lens: el.getAttribute('data-lens') || '',
+      }));
+    })()`);
+
+  const featureLanes = await readCanvasLanes();
   const lensRect = await cdp.evalJS(`(() => {
     const tb = document.querySelector('[data-testid="graph-toolbar"]');
     const triggers = [...tb.querySelectorAll('button[role="combobox"]')];
@@ -865,8 +877,40 @@ async function runViewportSuite(cdp, targetId, vp, apiReport) {
   })()`);
   await selectRadixOption(cdp, lensRect, "(校验决策链|Decision Flow)");
   await assertToolbarStable("lens=decision-flow");
+
+  await selectRadixOption(cdp, lensRect, "(自我保护全景|Protection Map)");
+  await sleep(300);
+  await assertToolbarStable("lens=protection-map");
+  const protectionLanes = await readCanvasLanes();
+  if (featureLanes.length > 0) {
+    assert.ok(
+      protectionLanes.length > 0,
+      `[V02 ${vp.name}] Expected swimlanes rendered after switching to protection-map`,
+    );
+    const featureSig = featureLanes.map((l) => `${l.id}:${l.label}`).join("|");
+    const protectionSig = protectionLanes.map((l) => `${l.id}:${l.label}`).join("|");
+    assert.notEqual(
+      protectionSig,
+      featureSig,
+      `[V02 ${vp.name}] Switching Topic Lens feature-trace -> protection-map produced ZERO swimlane header change (${featureSig})`,
+    );
+    assert.ok(
+      protectionLanes.some((l) => l.lens === "protection-map" && /anti_debug|packer_vm|反调试|加壳|Anti-debug|Packer/i.test(`${l.id} ${l.label}`)),
+      `[V02 ${vp.name}] protection-map swimlanes missing expected protection headers: ${JSON.stringify(protectionLanes)}`,
+    );
+  }
+
   await selectRadixOption(cdp, lensRect, "(功能实现链|Feature Trace)");
+  await sleep(250);
   await assertToolbarStable("lens=feature-trace");
+  if (featureLanes.length > 0) {
+    const restoredLanes = await readCanvasLanes();
+    assert.equal(
+      restoredLanes.map((l) => `${l.id}:${l.label}`).join("|"),
+      featureLanes.map((l) => `${l.id}:${l.label}`).join("|"),
+      `[V02 ${vp.name}] Switching back to feature-trace did not restore original swimlane headers`,
+    );
+  }
 
   // Switch View Mode -> Dependency view -> back to 5-lane view
   const viewRect = await cdp.evalJS(`(() => {

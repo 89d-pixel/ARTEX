@@ -51,6 +51,7 @@ import {
   FileTextIcon,
   FingerprintIcon,
   FlagIcon,
+  GitBranchIcon,
   GitForkIcon,
   GlobeIcon,
   HardDriveIcon,
@@ -96,7 +97,7 @@ import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import { intlLocale, t } from "@/i18n";
+import { intlLocale, locale, t } from "@/i18n";
 import { cn, copyText } from "@/lib/utils";
 
 import {
@@ -131,9 +132,12 @@ import type {
   CallGraphTraceSample,
   RevlabDevice,
   RevlabEvidenceFlags,
+  RevlabGapAnchor,
+  RevlabResearchEntry,
   RevlabResearchLine,
   RevlabTarget,
   RevlabTopicLens,
+  RevlabTopicNode,
   RevlabTopicProjection,
 } from "./types";
 
@@ -422,6 +426,471 @@ function layerMeta(l: CallGraphLayer): LayerMeta {
         icon: SirenIcon,
       };
   }
+}
+
+const DEFAULT_SWIMLANES_FOR_LENS: Record<RevlabTopicLens, string[]> = {
+  "feature-trace": ["entry", "app", "bridge", "native", "sink"],
+  "decision-flow": ["entry", "input_parse", "guard_check", "decision_core", "outcome_sink"],
+  "protection-map": ["entry", "anti_debug", "anti_hook", "packer_vm", "integrity_sink"],
+  "security-audit": ["attack_surface", "auth_boundary", "server_rpc", "privilege_native", "high_risk_sink"],
+};
+
+const LENS_ACCENT: Record<
+  RevlabTopicLens,
+  { hex: string; ring: string; dot: string; chip: string; g6State: string }
+> = {
+  "feature-trace": {
+    hex: "#6366f1",
+    ring: "",
+    dot: "bg-indigo-500",
+    chip: "border-indigo-500/35 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300",
+    g6State: "",
+  },
+  "decision-flow": {
+    hex: "#7c3aed",
+    ring: "border-violet-500 shadow-md shadow-violet-500/15",
+    dot: "bg-violet-500",
+    chip: "border-violet-500/40 bg-violet-500/12 text-violet-700 dark:text-violet-300",
+    g6State: "lens_decision",
+  },
+  "protection-map": {
+    hex: "#f59e0b",
+    ring: "border-amber-500 shadow-md shadow-amber-500/15",
+    dot: "bg-amber-500",
+    chip: "border-amber-500/40 bg-amber-500/12 text-amber-700 dark:text-amber-300",
+    g6State: "lens_protection",
+  },
+  "security-audit": {
+    hex: "#0284c7",
+    ring: "border-sky-500 shadow-md shadow-sky-500/15",
+    dot: "bg-sky-500",
+    chip: "border-sky-500/40 bg-sky-500/12 text-sky-700 dark:text-sky-300",
+    g6State: "lens_security",
+  },
+};
+
+function topicLensLabel(lens: RevlabTopicLens): string {
+  switch (lens) {
+    case "decision-flow":
+      return t("Decision Flow");
+    case "protection-map":
+      return t("Protection Map");
+    case "security-audit":
+      return t("Security Audit");
+    default:
+      return t("Feature Trace");
+  }
+}
+
+function swimlaneMeta(swimlane: string, lens: RevlabTopicLens): LayerMeta {
+  if (lens === "decision-flow") {
+    switch (swimlane) {
+      case "entry":
+        return {
+          label: t("Decision input"),
+          hint: "entry",
+          hex: "#2563eb",
+          tint: "bg-blue-500/[0.04] dark:bg-blue-400/[0.055]",
+          icon: FlagIcon,
+        };
+      case "input_parse":
+        return {
+          label: t("Input parsing"),
+          hint: "input_parse",
+          hex: "#0891b2",
+          tint: "bg-cyan-500/[0.035] dark:bg-cyan-400/[0.05]",
+          icon: ScanSearchIcon,
+        };
+      case "guard_check":
+        return {
+          label: t("Guard checks"),
+          hint: "guard_check",
+          hex: "#d97706",
+          tint: "bg-amber-500/[0.035] dark:bg-amber-400/[0.05]",
+          icon: ShieldCheckIcon,
+        };
+      case "decision_core":
+        return {
+          label: t("Decision core"),
+          hint: "decision_core",
+          hex: "#7c3aed",
+          tint: "bg-violet-500/[0.045] dark:bg-violet-400/[0.065]",
+          icon: GitForkIcon,
+        };
+      case "outcome_sink":
+        return {
+          label: t("Decision outcome"),
+          hint: "outcome_sink",
+          hex: "#059669",
+          tint: "bg-emerald-500/[0.04] dark:bg-emerald-400/[0.055]",
+          icon: SirenIcon,
+        };
+    }
+  }
+  if (lens === "protection-map") {
+    switch (swimlane) {
+      case "entry":
+        return {
+          label: t("Boot entry"),
+          hint: "entry",
+          hex: "#2563eb",
+          tint: "bg-blue-500/[0.035] dark:bg-blue-400/[0.05]",
+          icon: FlagIcon,
+        };
+      case "anti_debug":
+        return {
+          label: t("Anti-debug"),
+          hint: "anti_debug",
+          hex: "#e11d48",
+          tint: "bg-rose-500/[0.04] dark:bg-rose-400/[0.06]",
+          icon: ShieldCheckIcon,
+        };
+      case "anti_hook":
+        return {
+          label: t("Anti-hook"),
+          hint: "anti_hook",
+          hex: "#c026d3",
+          tint: "bg-fuchsia-500/[0.04] dark:bg-fuchsia-400/[0.055]",
+          icon: WebhookIcon,
+        };
+      case "packer_vm":
+        return {
+          label: t("Packer & VM"),
+          hint: "packer_vm",
+          hex: "#d97706",
+          tint: "bg-amber-500/[0.04] dark:bg-amber-400/[0.06]",
+          icon: BoxesIcon,
+        };
+      case "integrity_sink":
+        return {
+          label: t("Integrity & environment"),
+          hint: "integrity_sink",
+          hex: "#475569",
+          tint: "bg-slate-500/[0.04] dark:bg-slate-400/[0.06]",
+          icon: CircuitBoardIcon,
+        };
+    }
+  }
+  if (lens === "security-audit") {
+    switch (swimlane) {
+      case "attack_surface":
+        return {
+          label: t("Attack surface"),
+          hint: "attack_surface",
+          hex: "#ea580c",
+          tint: "bg-orange-500/[0.04] dark:bg-orange-400/[0.055]",
+          icon: GlobeIcon,
+        };
+      case "auth_boundary":
+        return {
+          label: t("Auth boundary"),
+          hint: "auth_boundary",
+          hex: "#d97706",
+          tint: "bg-amber-500/[0.035] dark:bg-amber-400/[0.05]",
+          icon: KeyRoundIcon,
+        };
+      case "server_rpc":
+        return {
+          label: t("Server RPC"),
+          hint: "server_rpc",
+          hex: "#0284c7",
+          tint: "bg-sky-500/[0.045] dark:bg-sky-400/[0.065]",
+          icon: NetworkIcon,
+        };
+      case "privilege_native":
+        return {
+          label: t("Native trust boundary"),
+          hint: "privilege_native",
+          hex: "#e11d48",
+          tint: "bg-rose-500/[0.035] dark:bg-rose-400/[0.05]",
+          icon: CpuIcon,
+        };
+      case "high_risk_sink":
+        return {
+          label: t("High-risk sink"),
+          hint: "high_risk_sink",
+          hex: "#dc2626",
+          tint: "bg-red-500/[0.04] dark:bg-red-400/[0.06]",
+          icon: SirenIcon,
+        };
+    }
+  }
+  if ((LAYER_ORDER as string[]).includes(swimlane)) {
+    return layerMeta(swimlane as CallGraphLayer);
+  }
+  return {
+    label: swimlane,
+    hint: swimlane,
+    hex: "#64748b",
+    tint: "bg-slate-500/[0.035] dark:bg-slate-400/[0.05]",
+    icon: LayersIcon,
+  };
+}
+
+function gapReasonLabel(reason: string): string {
+  switch (reason.trim().toLowerCase()) {
+    case "reflection":
+      return t("Reflection / dynamic loading");
+    case "unobserved":
+      return t("Not dynamically observed");
+    case "packed":
+      return t("Packed / encrypted");
+    case "native_boundary":
+      return t("Native boundary");
+    case "server_boundary":
+      return t("Server boundary");
+    case "obfuscated":
+      return t("Obfuscation masked");
+    case "async":
+      return t("Async dispatch");
+    case "permission":
+      return t("Permission restricted");
+    case "truncated":
+      return t("Exploration truncated");
+    default:
+      return reason;
+  }
+}
+
+function formatGapTexts(
+  gap: RevlabGapAnchor,
+  byId: Map<string, CallGraphNode>,
+): { summary: string; action: string; rawTechnical?: string } {
+  const anchorNode = gap.anchor_node_id ? byId.get(gap.anchor_node_id) : undefined;
+  let source = gap.source_label?.trim() || (anchorNode ? displayName(anchorNode) : gap.anchor_node_id);
+  let target = gap.target_label?.trim() || "";
+  let key = gap.template_key?.trim() || "";
+
+  if (!key) {
+    const raw = gap.summary || "";
+    const reflectEdgeMatch = raw.match(/^Reflective dispatch from (.+?) to (.+?) may hide/i);
+    if (reflectEdgeMatch) {
+      key = "reflection_dispatch";
+      if (!gap.source_label) {
+        const sn = byId.get(reflectEdgeMatch[1]);
+        source = sn ? displayName(sn) : reflectEdgeMatch[1];
+      }
+      if (!target) {
+        const dn = byId.get(reflectEdgeMatch[2]);
+        target = dn ? displayName(dn) : reflectEdgeMatch[2];
+      }
+    } else if (/^Node .+ appears packed or protected/i.test(raw) || gap.reason === "packed") {
+      key = "packed_binary";
+    } else if (/^Node .+ uses reflective or dynamic symbol resolution/i.test(raw) || gap.reason === "reflection") {
+      key = "reflection_node";
+    } else if (/^Node .+ crosses an asynchronous thread/i.test(raw) || gap.reason === "async") {
+      key = "async_dispatch";
+    } else if (/^Observation at .+ was restricted by OS/i.test(raw) || gap.reason === "permission") {
+      key = "permission_restricted";
+    } else if (/^Subgraph expansion around .+ was truncated/i.test(raw) || gap.reason === "truncated") {
+      key = "subgraph_truncated";
+    } else if (/^Bridge\/boundary node .+ has static edges but zero runtime/i.test(raw) || gap.reason === "unobserved") {
+      key = "unobserved_bridge";
+    } else if (gap.reason === "native_boundary") {
+      key = "native_boundary";
+    } else if (gap.reason === "server_boundary") {
+      key = "server_boundary";
+    } else if (gap.reason === "obfuscated") {
+      key = "obfuscated_node";
+    }
+  }
+
+  switch (key) {
+    case "reflection_dispatch":
+      return {
+        summary: t("Reflective dispatch from {source} to {target} may hide additional runtime targets.", {
+          source: source || gap.anchor_node_id,
+          target: target || "?",
+        }),
+        action: t("Attach Frida reflection/ClassLoader trace or run action-diff capture to enumerate dynamic targets."),
+      };
+    case "reflection_node":
+      return {
+        summary: t("Node {source} uses reflective or dynamic symbol resolution.", { source }),
+        action: t("Enable Frida dynamic trace or reflection hook to capture resolved callees."),
+      };
+    case "packed_binary":
+      return {
+        summary: t("Node {source} appears packed or protected; static disassembly may be incomplete.", { source }),
+        action: t("Run spawn-mode dump / memory unpack and ingest the runtime dump to recover static symbols."),
+      };
+    case "async_dispatch":
+      return {
+        summary: t("Node {source} crosses an asynchronous thread or queue dispatch boundary.", { source }),
+        action: t("Correlate caller and worker via timestamped timeline events or thread-aware packet backtrace."),
+      };
+    case "permission_restricted":
+      return {
+        summary: t("Observation at {source} was restricted by OS or sandbox permissions.", { source }),
+        action: t("Switch to an authorized test device or run offline Unicorn boundary emulation."),
+      };
+    case "subgraph_truncated":
+      return {
+        summary: t("Subgraph expansion around {source} was truncated by safety or depth limits.", { source }),
+        action: t("Run targeted decompiler analysis or local subgraph expansion anchored at this node."),
+      };
+    case "unobserved_bridge":
+      return {
+        summary: t("Bridge/boundary node {source} has static edges but zero runtime observations.", { source }),
+        action: t("Trigger the target feature with Frida attach/spawn or run action-diff capture to verify execution."),
+      };
+    case "native_boundary":
+      return {
+        summary: t("Cross-layer transition at {source} enters native code without resolved callees.", { source }),
+        action: t("Analyze the target native library with IDA/Ghidra or hook JNI registration at runtime."),
+      };
+    case "server_boundary":
+      return {
+        summary: t(
+          "Node {source} crosses a client-server trust boundary; server-side validation is not directly visible.",
+          { source },
+        ),
+        action: t("Correlate with :8788 captured traffic and verify server-side authorization behavior."),
+      };
+    case "obfuscated_node":
+      return {
+        summary: t("Node {source} is obfuscated; control flow or symbol semantics may be hidden.", { source }),
+        action: t("Run deobfuscation or attach dynamic trace to recover concrete control flow and semantic names."),
+      };
+    default: {
+      const rawSummary = gap.summary?.trim() ?? "";
+      const rawAction = gap.suggested_action?.trim() ?? "";
+      if (locale === "zh-CN" && rawSummary && !hasCJK(rawSummary)) {
+        return {
+          summary: `节点 ${source || gap.anchor_node_id} 存在分析断点（${gapReasonLabel(gap.reason)}），当前静态/动态证据尚不完整。`,
+          action:
+            rawAction && hasCJK(rawAction)
+              ? rawAction
+              : "建议结合动态 Hook 追踪或反编译检查该节点上下文以补全调用链。",
+          rawTechnical: [rawSummary, rawAction].filter(Boolean).join("\n"),
+        };
+      }
+      return {
+        summary: rawSummary,
+        action: rawAction,
+      };
+    }
+  }
+}
+
+const GENERIC_RESEARCH_TOKENS = new Set([
+  "init",
+  "main",
+  "run",
+  "call",
+  "get",
+  "set",
+  "read",
+  "write",
+  "open",
+  "close",
+  "load",
+  "start",
+  "stop",
+  "send",
+  "recv",
+  "java",
+  "native",
+  "android",
+  "entry",
+  "sink",
+  "app",
+  "test",
+  "util",
+  "utils",
+  "base",
+  "core",
+  "data",
+  "info",
+  "list",
+  "item",
+  "node",
+  "edge",
+  "true",
+  "false",
+  "null",
+  "void",
+  "string",
+  "object",
+  "class",
+  "method",
+  "function",
+  "check",
+  "build",
+  "create",
+  "update",
+  "delete",
+  "handle",
+  "process",
+]);
+
+function hasCJK(s: string): boolean {
+  return /[\u4e00-\u9fff]/.test(s);
+}
+
+function researchCandidatesForNode(n: CallGraphNode): string[] {
+  const out = new Set<string>();
+  const add = (raw?: string, minAsciiLen = 4) => {
+    const v = raw?.trim().toLowerCase();
+    if (!v) return;
+    if (hasCJK(v)) {
+      if (v.length >= 2) out.add(v);
+      return;
+    }
+    if (v.length < minAsciiLen || GENERIC_RESEARCH_TOKENS.has(v)) return;
+    out.add(v);
+  };
+
+  add(n.id, 4);
+  add(n.module_name, 4);
+  add(n.semantic_name, 4);
+  add(n.address, 5);
+
+  for (const raw of [n.symbol, n.label, n.class_name]) {
+    if (!raw) continue;
+    const trimmed = raw.trim();
+    add(trimmed, 4);
+    const parts = trimmed.split(/(?:::|[.!$/])+/).filter(Boolean);
+    if (parts.length > 0) {
+      const tail = parts[parts.length - 1];
+      add(tail, 4);
+      if (parts.length >= 2) {
+        add(parts[parts.length - 2], 4);
+      }
+      // Split snake_case / hyphenated tail tokens (e.g. stage1_decrypt -> stage1)
+      for (const seg of tail.split(/[_-]+/)) {
+        if (seg.length >= 5) add(seg, 5);
+      }
+    }
+  }
+  return [...out];
+}
+
+function computeResearchMatchedNodeIds(
+  nodes: CallGraphNode[],
+  activeLine?: RevlabResearchLine,
+  activeLineEntries?: RevlabResearchEntry[],
+): Set<string> {
+  const matched = new Set<string>();
+  if (!activeLine || nodes.length === 0) return matched;
+  const entries = activeLineEntries ?? activeLine.entries ?? [];
+  const corpus = [
+    activeLine.title,
+    activeLine.summary ?? "",
+    ...entries.flatMap((e) => [e.title, e.body, e.source]),
+  ]
+    .filter(Boolean)
+    .join("\n")
+    .toLowerCase();
+  if (!corpus.trim()) return matched;
+
+  for (const n of nodes) {
+    const candidates = researchCandidatesForNode(n);
+    if (candidates.some((token) => corpus.includes(token))) {
+      matched.add(n.id);
+    }
+  }
+  return matched;
 }
 
 const EDGE_HEX: Record<CallGraphEdgeKind | "hit", string> = {
@@ -992,42 +1461,68 @@ function layeredLayout(
   return pos;
 }
 
-type LaneBox = { layer: CallGraphLayer; x: number; width: number; height: number; count: number };
+type LaneBox = {
+  id: string;
+  index: number;
+  lens: RevlabTopicLens;
+  x: number;
+  width: number;
+  height: number;
+  count: number;
+  highlightCount: number;
+};
 
 // Swimlanes keep the layered ordering inside each lane (call depth, then
 // barycenter) so edges between neighbouring lanes still mostly run straight.
 function laneLayout(
   methods: CallGraphNode[],
   edges: LayoutEdge[],
-  layerOf: Map<string, CallGraphLayer>,
+  swimlanes: string[],
+  swimlaneOf: Map<string, string>,
+  lens: RevlabTopicLens,
+  lensHighlightedIds: Set<string>,
 ): { pos: Map<string, { x: number; y: number }>; lanes: LaneBox[] } {
+  const orderedLanes = swimlanes.length > 0 ? swimlanes : (LAYER_ORDER as string[]);
+  const fallbackLane = orderedLanes[1] ?? orderedLanes[0] ?? "app";
   const ids = methods.map((m) => m.id);
-  const entries = new Set(methods.filter((m) => layerOf.get(m.id) === "entry").map((m) => m.id));
+  const firstLane = orderedLanes[0];
+  const entries = new Set(methods.filter((m) => (swimlaneOf.get(m.id) ?? fallbackLane) === firstLane).map((m) => m.id));
   const depth = layeredLayout(ids, edges, LANE_ROW_H, entries);
-  const groups = new Map<CallGraphLayer, string[]>(LAYER_ORDER.map((l) => [l, []]));
-  for (const m of methods) groups.get(layerOf.get(m.id) ?? "app")?.push(m.id);
+  const groups = new Map<string, string[]>(orderedLanes.map((l) => [l, []]));
+  for (const m of methods) {
+    const lane = swimlaneOf.get(m.id);
+    const target = lane && groups.has(lane) ? lane : fallbackLane;
+    groups.get(target)?.push(m.id);
+  }
   const maxRows = Math.max(1, ...[...groups.values()].map((g) => Math.min(g.length, LANE_MAX_ROWS)));
   const height = LANE_HEADER + LANE_PAD * 2 + maxRows * LANE_ROW_H - (LANE_ROW_H - 84);
   const pos = new Map<string, { x: number; y: number }>();
   const lanes: LaneBox[] = [];
   let x = 0;
-  for (const l of LAYER_ORDER) {
+  orderedLanes.forEach((l, idx) => {
     const members = groups.get(l) ?? [];
     members.sort((a, b) => {
+      if (lens !== "feature-trace" && lensHighlightedIds.size > 0) {
+        const ha = lensHighlightedIds.has(a) ? 1 : 0;
+        const hb = lensHighlightedIds.has(b) ? 1 : 0;
+        if (ha !== hb) return hb - ha;
+      }
       const pa = depth.get(a) ?? { x: 0, y: 0 };
       const pb = depth.get(b) ?? { x: 0, y: 0 };
       return pa.x - pb.x || pa.y - pb.y;
     });
     const cols = Math.max(1, Math.ceil(members.length / LANE_MAX_ROWS));
     const width = LANE_PAD * 2 + cols * NODE_W + (cols - 1) * LANE_COL_GAP;
+    let highlightCount = 0;
     members.forEach((id, i) => {
+      if (lensHighlightedIds.has(id)) highlightCount++;
       const col = Math.floor(i / LANE_MAX_ROWS);
       const row = i % LANE_MAX_ROWS;
       pos.set(id, { x: x + LANE_PAD + col * (NODE_W + LANE_COL_GAP), y: LANE_HEADER + LANE_PAD + row * LANE_ROW_H });
     });
-    lanes.push({ layer: l, x, width, height, count: members.length });
+    lanes.push({ id: l, index: idx + 1, lens, x, width, height, count: members.length, highlightCount });
     x += width + LANE_GAP;
-  }
+  });
   return { pos, lanes };
 }
 
@@ -1042,6 +1537,9 @@ type ClusterInfo = {
   hits: number;
   dynamicMembers: number;
   jniMembers: number;
+  lensHitCount: number;
+  researchHitCount: number;
+  diffHitCount: number;
   langs: CallGraphLang[];
 };
 
@@ -1093,6 +1591,9 @@ function buildViewModel(
     expanded: Set<string>;
     /** "Only this flow / path": drop every node outside the highlight. */
     restrictTo?: Set<string>;
+    lensHighlightedIds?: Set<string>;
+    researchMatchedIds?: Set<string>;
+    diffHitIds?: Set<string>;
   },
 ): ViewModel {
   const q = opts.search.trim().toLowerCase();
@@ -1164,6 +1665,13 @@ function buildViewModel(
       hits: members.reduce((a, m) => a + m.hit_count, 0),
       dynamicMembers: members.filter((m) => m.hit_count > 0).length,
       jniMembers: members.filter((m) => m.is_jni_bridge).length,
+      lensHitCount: opts.lensHighlightedIds
+        ? members.filter((m) => opts.lensHighlightedIds?.has(m.id)).length
+        : 0,
+      researchHitCount: opts.researchMatchedIds
+        ? members.filter((m) => opts.researchMatchedIds?.has(m.id)).length
+        : 0,
+      diffHitCount: opts.diffHitIds ? members.filter((m) => opts.diffHitIds?.has(m.id)).length : 0,
       langs: [...new Set(members.map((m) => m.language))],
     });
   }
@@ -1207,11 +1715,21 @@ type Anchor = "A" | "B";
 type MethodNodeData = {
   node: CallGraphNode;
   dimmed: boolean;
+  lensDimmed: boolean;
+  lensAccent: RevlabTopicLens | null;
+  diffStatus: "added" | "changed" | null;
+  diffDimmed: boolean;
+  researchLineTitle: string | null;
   matched: boolean;
   highlight: Highlight["kind"] | null;
   anchor: Anchor | null;
 };
-type ClusterNodeData = { cluster: ClusterInfo; dimmed: boolean };
+type ClusterNodeData = {
+  cluster: ClusterInfo;
+  dimmed: boolean;
+  lensDimmed: boolean;
+  topicLens: RevlabTopicLens;
+};
 type LaneNodeData = { lane: LaneBox };
 type MethodRFNode = RFNode<MethodNodeData, "method">;
 type ClusterRFNode = RFNode<ClusterNodeData, "cluster">;
@@ -1263,33 +1781,77 @@ function BehaviorBadge({ behavior, compact }: { behavior?: string; compact?: boo
 }
 
 function MethodNode({ data, selected }: NodeProps<MethodRFNode>) {
+  const isZh = locale === "zh-CN";
   const n = data.node;
   const meta = langMeta(n.language);
   const b = behaviorMeta(n.behavior);
   const hit = n.hit_count > 0;
   const named = !!n.semantic_name?.trim();
+  const lensRing = data.lensAccent ? LENS_ACCENT[data.lensAccent].ring : "";
   const ring = selected
     ? "border-blue-500"
-    : data.highlight === "path"
-      ? "border-amber-400"
-      : data.highlight === "flow"
-        ? "border-indigo-400"
-        : data.matched
-          ? "border-amber-400/70"
-          : "border-transparent";
+    : data.diffStatus === "added"
+      ? "border-emerald-500 shadow-md shadow-emerald-500/20"
+      : data.diffStatus === "changed"
+        ? "border-amber-500 shadow-md shadow-amber-500/20"
+        : data.highlight === "path"
+          ? "border-amber-400"
+          : data.highlight === "flow"
+            ? "border-indigo-400"
+            : lensRing
+              ? lensRing
+              : data.researchLineTitle
+                ? "border-indigo-500/80 shadow-sm shadow-indigo-500/15"
+                : data.matched
+                  ? "border-amber-400/70"
+                  : "border-transparent";
   return (
     <div
-      className={cn("group relative cursor-pointer rounded-xl border-2 transition-[opacity,border-color]", ring, {
-        "opacity-20": data.dimmed,
-      })}
+      data-lens-highlight={data.lensAccent ? "true" : "false"}
+      data-research-match={data.researchLineTitle ? "true" : "false"}
+      data-diff-status={data.diffStatus ?? "none"}
+      className={cn(
+        "group relative cursor-pointer rounded-xl border-2 transition-[opacity,border-color]",
+        ring,
+        data.dimmed
+          ? "opacity-20"
+          : data.diffDimmed || data.lensDimmed
+            ? "opacity-35 hover:opacity-90"
+            : "opacity-100",
+      )}
       style={{ width: NODE_W }}
     >
       {data.anchor && <AnchorBadge anchor={data.anchor} className="absolute -top-2.5 -left-2.5 z-10" />}
+      {data.diffStatus && (
+        <span
+          className={cn(
+            "absolute -top-2.5 left-1/2 z-10 -translate-x-1/2 whitespace-nowrap rounded-full px-1.5 py-px font-semibold text-[9.5px] text-white shadow ring-2 ring-white dark:ring-neutral-900",
+            data.diffStatus === "added" ? "bg-emerald-600" : "bg-amber-600",
+          )}
+        >
+          {data.diffStatus === "added" ? (isZh ? "+ 新增" : "+ Added") : isZh ? "~ 变更" : "~ Changed"}
+        </span>
+      )}
+      {data.researchLineTitle && (
+        <span
+          className="absolute -top-2 -right-2 z-10 inline-flex size-5 items-center justify-center rounded-full bg-indigo-600 text-white shadow ring-2 ring-white dark:bg-indigo-500 dark:ring-neutral-900"
+          title={t("Linked to current research line: {title}", { title: data.researchLineTitle })}
+          aria-label={t("Linked to current research line: {title}", { title: data.researchLineTitle })}
+        >
+          <GitBranchIcon className="size-3" />
+        </span>
+      )}
       <div
         className={cn(
           "relative overflow-hidden rounded-[10px] border bg-white shadow-sm transition-shadow hover:shadow-md dark:bg-neutral-900",
-          hit ? "border-emerald-500/50 dark:border-emerald-400/40" : "border-black/[0.08] dark:border-white/10",
-          data.highlight && "shadow-md",
+          data.diffStatus === "added"
+            ? "border-emerald-500/60 dark:border-emerald-400/50"
+            : data.diffStatus === "changed"
+              ? "border-amber-500/60 dark:border-amber-400/50"
+              : hit
+                ? "border-emerald-500/50 dark:border-emerald-400/40"
+                : "border-black/[0.08] dark:border-white/10",
+          (data.highlight || data.lensAccent || data.diffStatus) && "shadow-md",
         )}
       >
         <span className="absolute inset-y-0 left-0 w-1" style={{ backgroundColor: b?.hex ?? meta.hex }} />
@@ -1349,13 +1911,28 @@ function MethodNode({ data, selected }: NodeProps<MethodRFNode>) {
 }
 
 function ClusterNode({ data, selected }: NodeProps<ClusterRFNode>) {
+  const isZh = locale === "zh-CN";
   const c = data.cluster;
+  const hasLensHits = c.lensHitCount > 0 && data.topicLens !== "feature-trace";
+  const hasResearchHits = c.researchHitCount > 0;
+  const hasDiffHits = c.diffHitCount > 0;
+  const ring = selected
+    ? "border-blue-500"
+    : hasDiffHits
+      ? "border-amber-500/80 shadow-sm shadow-amber-500/15"
+      : hasLensHits
+        ? LENS_ACCENT[data.topicLens].ring
+        : hasResearchHits
+          ? "border-indigo-500/75 shadow-sm shadow-indigo-500/15"
+          : "border-transparent";
   return (
     <div
+      data-cluster-lens-hits={c.lensHitCount}
+      data-cluster-research-hits={c.researchHitCount}
       className={cn(
         "group cursor-pointer rounded-xl border-2 transition-opacity",
-        selected ? "border-blue-500" : "border-transparent",
-        data.dimmed && "opacity-25",
+        ring,
+        data.dimmed ? "opacity-25" : data.lensDimmed ? "opacity-45 hover:opacity-95" : "opacity-100",
       )}
       style={{ width: NODE_W }}
       title={t("Click to expand {pkg}", { pkg: c.pkg })}
@@ -1386,6 +1963,31 @@ function ClusterNode({ data, selected }: NodeProps<ClusterRFNode>) {
               JNI×{c.jniMembers}
             </span>
           )}
+          {hasLensHits && (
+            <span
+              className={cn(
+                "inline-flex items-center gap-0.5 rounded border px-1 font-mono font-semibold text-[9.5px]",
+                LENS_ACCENT[data.topicLens].chip,
+              )}
+              title={`${topicLensLabel(data.topicLens)}: ${c.lensHitCount}`}
+            >
+              <span className={cn("size-1.5 rounded-full", LENS_ACCENT[data.topicLens].dot)} />
+              {isZh ? "核心" : "Core"}×{c.lensHitCount}
+            </span>
+          )}
+          {hasResearchHits && (
+            <span
+              className="inline-flex items-center gap-0.5 rounded border border-indigo-500/35 bg-indigo-500/10 px-1 font-mono font-semibold text-[9.5px] text-indigo-700 dark:text-indigo-300"
+              title={isZh ? `研究线命中 ${c.researchHitCount} 个折叠节点` : `${c.researchHitCount} research-matched members`}
+            >
+              <GitBranchIcon className="size-2.5" />×{c.researchHitCount}
+            </span>
+          )}
+          {hasDiffHits && (
+            <span className="inline-flex items-center gap-0.5 rounded border border-amber-500/40 bg-amber-500/15 px-1 font-mono font-semibold text-[9.5px] text-amber-700 dark:text-amber-300">
+              Diff×{c.diffHitCount}
+            </span>
+          )}
         </div>
         <Handle type="source" position={Position.Right} className={handleClass} />
       </div>
@@ -1395,11 +1997,15 @@ function ClusterNode({ data, selected }: NodeProps<ClusterRFNode>) {
 
 function LaneNode({ data }: NodeProps<LaneRFNode>) {
   const { lane } = data;
-  const m = layerMeta(lane.layer);
+  const m = swimlaneMeta(lane.id, lane.lens);
   const Icon = m.icon;
-  const idx = LAYER_ORDER.indexOf(lane.layer) + 1;
+  const showHighlightSplit = lane.lens !== "feature-trace" && lane.count > 0;
   return (
     <div
+      data-testid="graph-lane"
+      data-lane-id={lane.id}
+      data-lane-label={m.label}
+      data-lens={lane.lens}
       className={cn("rounded-2xl border border-black/[0.06] dark:border-white/[0.07]", m.tint)}
       style={{ width: lane.width, height: lane.height }}
     >
@@ -1411,7 +2017,7 @@ function LaneNode({ data }: NodeProps<LaneRFNode>) {
           className="inline-flex size-6 items-center justify-center rounded-lg font-bold font-mono text-[11px] text-white"
           style={{ backgroundColor: m.hex }}
         >
-          {idx}
+          {lane.index}
         </span>
         <Icon className="size-4" />
         <div className="min-w-0">
@@ -1423,8 +2029,13 @@ function LaneNode({ data }: NodeProps<LaneRFNode>) {
         <span
           className="ml-auto rounded-full px-2 py-0.5 font-mono font-semibold text-[11px] tabular-nums"
           style={{ backgroundColor: `${m.hex}1f`, color: m.hex }}
+          title={
+            showHighlightSplit
+              ? t("{core} lens core / {total} total", { core: lane.highlightCount, total: lane.count })
+              : undefined
+          }
         >
-          {lane.count}
+          {showHighlightSplit ? `${lane.highlightCount}/${lane.count}` : lane.count}
         </span>
       </div>
     </div>
@@ -1477,7 +2088,19 @@ type CenterRequest = { id: string; lane?: boolean; seq: number };
 function FlowCanvas({
   view,
   layout,
-  layerOf,
+  topicLens,
+  activeSwimlanes,
+  swimlaneOf,
+  lensHighlightedIds,
+  diffAddedIds,
+  diffChangedIds,
+  diffActive,
+  researchMatchedIds,
+  activeLineTitle,
+  lensHighlightOnly,
+  onToggleLensHighlightOnly,
+  researchMatchedOnly,
+  onToggleResearchMatchedOnly,
   selectedId,
   highlight,
   anchors,
@@ -1488,7 +2111,19 @@ function FlowCanvas({
 }: {
   view: ViewModel;
   layout: "layered" | "lanes";
-  layerOf: Map<string, CallGraphLayer>;
+  topicLens: RevlabTopicLens;
+  activeSwimlanes: string[];
+  swimlaneOf: Map<string, string>;
+  lensHighlightedIds: Set<string>;
+  diffAddedIds: Set<string>;
+  diffChangedIds: Set<string>;
+  diffActive: boolean;
+  researchMatchedIds: Set<string>;
+  activeLineTitle: string | null;
+  lensHighlightOnly: boolean;
+  onToggleLensHighlightOnly: () => void;
+  researchMatchedOnly: boolean;
+  onToggleResearchMatchedOnly: () => void;
   selectedId: string | null;
   highlight: Highlight | null;
   anchors: { a: string | null; b: string | null };
@@ -1497,9 +2132,13 @@ function FlowCanvas({
   onSelectMethod: (id: string | null) => void;
   onToggleCluster: (pkg: string) => void;
 }) {
+  const isZh = locale === "zh-CN";
   const [rfNodes, setRfNodes, onNodesChange] = useNodesState<CallRFNode>([]);
   const [rfEdges, setRfEdges, onEdgesChange] = useEdgesState<HitRFEdge>([]);
   const { fitView, fitBounds, getNode, setCenter } = useReactFlow<CallRFNode, HitRFEdge>();
+  const lastCenteredSeqRef = React.useRef(0);
+  const centerRequestRef = React.useRef(centerRequest);
+  centerRequestRef.current = centerRequest;
 
   // Neighborhood of the selection: everything else is dimmed (unless a flow/path owns the dimming).
   const focus = React.useMemo(() => {
@@ -1513,23 +2152,27 @@ function FlowCanvas({
   }, [selectedId, view.edges]);
 
   const geometry = React.useMemo(() => {
-    if (layout === "lanes") return laneLayout(view.methods, view.edges, layerOf);
+    if (layout === "lanes") {
+      return laneLayout(view.methods, view.edges, activeSwimlanes, swimlaneOf, topicLens, lensHighlightedIds);
+    }
     const ids = [...view.methods.map((m) => m.id), ...view.clusters.map((c) => c.id)];
     const entries = new Set(view.methods.filter((m) => m.is_entry).map((m) => m.id));
     return {
       pos: layeredLayout(ids, view.edges, view.clusters.length ? CLUSTER_ROW_H : ROW_H, entries),
       lanes: [] as LaneBox[],
     };
-  }, [view, layout, layerOf]);
+  }, [view, layout, activeSwimlanes, swimlaneOf, topicLens, lensHighlightedIds]);
 
-  // Re-layout only when the view changes; selection changes restyle in place so
+  const lensActive = topicLens !== "feature-trace" && lensHighlightedIds.size > 0;
+
+  // Re-layout only when the view or lens swimlanes change; selection changes restyle in place so
   // nodes the operator dragged stay where they put them.
   React.useEffect(() => {
     const { pos, lanes } = geometry;
     const nodes: CallRFNode[] = [
       ...lanes.map(
         (lane): LaneRFNode => ({
-          id: `lane:${lane.layer}`,
+          id: `lane:${lane.lens}:${lane.id}`,
           type: "lane",
           position: { x: lane.x, y: 0 },
           data: { lane },
@@ -1542,26 +2185,78 @@ function FlowCanvas({
         }),
       ),
       ...view.methods.map(
-        (m): MethodRFNode => ({
-          id: m.id,
-          type: "method",
-          position: pos.get(m.id) ?? { x: 0, y: 0 },
-          data: { node: m, dimmed: false, matched: view.matched.has(m.id), highlight: null, anchor: null },
-        }),
+        (m): MethodRFNode => {
+          const isLensCore = lensActive && lensHighlightedIds.has(m.id);
+          const diffStatus: "added" | "changed" | null = diffActive
+            ? diffAddedIds.has(m.id)
+              ? "added"
+              : diffChangedIds.has(m.id)
+                ? "changed"
+                : null
+            : null;
+          return {
+            id: m.id,
+            type: "method",
+            position: pos.get(m.id) ?? { x: 0, y: 0 },
+            data: {
+              node: m,
+              dimmed: false,
+              lensDimmed: lensActive && !isLensCore,
+              lensAccent: isLensCore ? topicLens : null,
+              diffStatus,
+              diffDimmed: diffActive && !diffStatus,
+              researchLineTitle: activeLineTitle && researchMatchedIds.has(m.id) ? activeLineTitle : null,
+              matched: view.matched.has(m.id),
+              highlight: null,
+              anchor: null,
+            },
+          };
+        },
       ),
       ...view.clusters.map(
         (c): ClusterRFNode => ({
           id: c.id,
           type: "cluster",
           position: pos.get(c.id) ?? { x: 0, y: 0 },
-          data: { cluster: c, dimmed: false },
+          data: {
+            cluster: c,
+            dimmed: false,
+            lensDimmed: lensActive && c.lensHitCount === 0,
+            topicLens,
+          },
         }),
       ),
     ];
     setRfNodes(nodes);
-    const raf = requestAnimationFrame(() => void fitView({ padding: 0.12, duration: 250 }));
+    const pendingCenter = centerRequestRef.current;
+    const pendingPos =
+      pendingCenter && !pendingCenter.lane && pendingCenter.seq !== lastCenteredSeqRef.current
+        ? pos.get(pendingCenter.id)
+        : undefined;
+    const raf = requestAnimationFrame(() => {
+      if (pendingCenter && pendingPos) {
+        lastCenteredSeqRef.current = pendingCenter.seq;
+        void setCenter(pendingPos.x + NODE_W / 2, pendingPos.y + 40, { zoom: 1.1, duration: 350 });
+      } else {
+        void fitView({ padding: 0.12, duration: 250 });
+      }
+    });
     return () => cancelAnimationFrame(raf);
-  }, [view, geometry, setRfNodes, fitView]);
+  }, [
+    view,
+    geometry,
+    lensActive,
+    topicLens,
+    lensHighlightedIds,
+    diffActive,
+    diffAddedIds,
+    diffChangedIds,
+    researchMatchedIds,
+    activeLineTitle,
+    setRfNodes,
+    fitView,
+    setCenter,
+  ]);
 
   React.useEffect(() => {
     setRfNodes((prev) =>
@@ -1570,22 +2265,79 @@ function FlowCanvas({
         const dimmed = highlight ? !highlight.nodes.has(n.id) : !!focus && !focus.has(n.id);
         const selected = n.id === selectedId;
         if (n.type === "cluster") {
-          if (n.data.dimmed === dimmed && !!n.selected === selected) return n;
-          return { ...n, selected, data: { ...n.data, dimmed } };
+          const clusterLensDimmed = lensActive && n.data.cluster.lensHitCount === 0 && !selected;
+          if (
+            n.data.dimmed === dimmed &&
+            n.data.lensDimmed === clusterLensDimmed &&
+            n.data.topicLens === topicLens &&
+            !!n.selected === selected
+          )
+            return n;
+          return {
+            ...n,
+            selected,
+            data: { ...n.data, dimmed, lensDimmed: clusterLensDimmed, topicLens },
+          };
         }
         const hl = highlight?.nodes.has(n.id) ? highlight.kind : null;
         const anchor: Anchor | null = n.id === anchors.a ? "A" : n.id === anchors.b ? "B" : null;
+        const isLensCore = lensActive && lensHighlightedIds.has(n.id);
+        const lensAccent = isLensCore ? topicLens : null;
+        const lensDimmed = lensActive && !isLensCore && !selected && !hl;
+        const diffStatus: "added" | "changed" | null = diffActive
+          ? diffAddedIds.has(n.id)
+            ? "added"
+            : diffChangedIds.has(n.id)
+              ? "changed"
+              : null
+          : null;
+        const diffDimmed = diffActive && !diffStatus && !selected && !hl;
+        const researchLineTitle = activeLineTitle && researchMatchedIds.has(n.id) ? activeLineTitle : null;
         if (
           n.data.dimmed === dimmed &&
+          n.data.lensDimmed === lensDimmed &&
+          n.data.lensAccent === lensAccent &&
+          n.data.diffStatus === diffStatus &&
+          n.data.diffDimmed === diffDimmed &&
+          n.data.researchLineTitle === researchLineTitle &&
           !!n.selected === selected &&
           n.data.highlight === hl &&
           n.data.anchor === anchor
         )
           return n;
-        return { ...n, selected, data: { ...n.data, dimmed, highlight: hl, anchor } };
+        return {
+          ...n,
+          selected,
+          data: {
+            ...n.data,
+            dimmed,
+            lensDimmed,
+            lensAccent,
+            diffStatus,
+            diffDimmed,
+            researchLineTitle,
+            highlight: hl,
+            anchor,
+          },
+        };
       }),
     );
-  }, [focus, selectedId, highlight, anchors.a, anchors.b, setRfNodes]);
+  }, [
+    focus,
+    selectedId,
+    highlight,
+    anchors.a,
+    anchors.b,
+    lensActive,
+    topicLens,
+    lensHighlightedIds,
+    diffActive,
+    diffAddedIds,
+    diffChangedIds,
+    researchMatchedIds,
+    activeLineTitle,
+    setRfNodes,
+  ]);
 
   React.useEffect(() => {
     // Animated dashes cost a repaint per frame per edge; keep them for small graphs.
@@ -1595,7 +2347,15 @@ function FlowCanvas({
       view.edges.map((e): HitRFEdge => {
         const v = edgeVisual(e);
         const onHl = !!highlight?.edges.has(edgeKey(e.source, e.target));
-        const dimmed = highlight ? !onHl : !!selectedId && e.source !== selectedId && e.target !== selectedId;
+        const baseDimmed = highlight ? !onHl : !!selectedId && e.source !== selectedId && e.target !== selectedId;
+        const srcLensCore = lensActive && lensHighlightedIds.has(e.source);
+        const dstLensCore = lensActive && lensHighlightedIds.has(e.target);
+        const lensEdgeDimmed = lensActive && !highlight && !selectedId && !srcLensCore && !dstLensCore;
+        const lensEdgeCore = lensActive && !highlight && !selectedId && srcLensCore && dstLensCore;
+        const srcDiff = diffActive && (diffAddedIds.has(e.source) || diffChangedIds.has(e.source));
+        const dstDiff = diffActive && (diffAddedIds.has(e.target) || diffChangedIds.has(e.target));
+        const diffEdgeDimmed = diffActive && !highlight && !selectedId && !srcDiff && !dstDiff;
+        const dimmed = baseDimmed || lensEdgeDimmed || diffEdgeDimmed;
         const stroke = onHl && highlight ? HL_HEX[highlight.kind] : v.stroke;
         const kindLabel =
           showKind && (v.tone === "semantic" || e.kind === "reflect" || e.kind === "vm_handler")
@@ -1610,16 +2370,24 @@ function FlowCanvas({
           data: { hits: e.hit_count, weight: e.weight, tone: v.tone, stroke, kindLabel, dimmed },
           style: {
             stroke,
-            strokeWidth: onHl ? Math.max(v.width, 2.4) + 0.8 : v.width,
-            strokeOpacity: dimmed ? 0.07 : onHl ? 1 : v.opacity,
+            strokeWidth: onHl ? Math.max(v.width, 2.4) + 0.8 : lensEdgeCore || (srcDiff && dstDiff) ? v.width + 0.4 : v.width,
+            strokeOpacity: baseDimmed
+              ? 0.07
+              : lensEdgeDimmed || diffEdgeDimmed
+                ? 0.18
+                : onHl
+                  ? 1
+                  : lensEdgeCore || (srcDiff && dstDiff)
+                    ? Math.max(v.opacity, 0.9)
+                    : v.opacity,
             strokeDasharray: v.dashed && !onHl ? "6 4" : undefined,
           },
           markerEnd: { type: MarkerType.ArrowClosed, color: stroke, width: 12, height: 12 },
-          zIndex: onHl ? 3 : v.tone === "static" ? 0 : 1,
+          zIndex: onHl ? 3 : lensEdgeCore ? 2 : v.tone === "static" ? 0 : 1,
         };
       }),
     );
-  }, [view.edges, selectedId, highlight, setRfEdges]);
+  }, [view.edges, selectedId, highlight, lensActive, lensHighlightedIds, diffActive, diffAddedIds, diffChangedIds, setRfEdges]);
 
   // A fresh flow / path brings its nodes into view.
   React.useEffect(() => {
@@ -1638,14 +2406,24 @@ function FlowCanvas({
 
   React.useEffect(() => {
     if (!centerRequest) return;
+    if (centerRequest.seq === lastCenteredSeqRef.current) return;
     if (centerRequest.lane) {
-      const lane = geometry.lanes.find((l) => l.layer === centerRequest.id);
-      if (lane)
+      const lane = geometry.lanes.find((l) => l.id === centerRequest.id);
+      if (lane) {
+        lastCenteredSeqRef.current = centerRequest.seq;
         void fitBounds({ x: lane.x, y: 0, width: lane.width, height: lane.height }, { padding: 0.08, duration: 400 });
+      }
       return;
     }
-    const n = getNode(centerRequest.id);
-    if (n) void setCenter(n.position.x + NODE_W / 2, n.position.y + 40, { zoom: 1.1, duration: 400 });
+    const raf = requestAnimationFrame(() => {
+      const n = getNode(centerRequest.id);
+      const pos = n?.position ?? geometry.pos.get(centerRequest.id);
+      if (pos) {
+        lastCenteredSeqRef.current = centerRequest.seq;
+        void setCenter(pos.x + NODE_W / 2, pos.y + 40, { zoom: 1.1, duration: 400 });
+      }
+    });
+    return () => cancelAnimationFrame(raf);
   }, [centerRequest, geometry, getNode, setCenter, fitBounds]);
 
   return (
@@ -1696,6 +2474,87 @@ function FlowCanvas({
         nodeStrokeWidth={0}
         nodeBorderRadius={4}
       />
+      {(topicLens !== "feature-trace" || !!activeLineTitle || diffActive) && (
+        <Panel position="top-left">
+          <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+            {diffActive && (
+              <div
+                data-testid="canvas-diff-pill"
+                className="inline-flex h-6 items-center gap-1.5 rounded-md border border-emerald-500/40 bg-card/95 px-2 font-medium shadow-sm backdrop-blur"
+              >
+                <span className="text-foreground">Diff</span>
+                <span className="font-mono text-[10px] text-emerald-600 dark:text-emerald-400">
+                  +{diffAddedIds.size}
+                </span>
+                <span className="font-mono text-[10px] text-amber-600 dark:text-amber-400">
+                  ~{diffChangedIds.size}
+                </span>
+              </div>
+            )}
+            {topicLens !== "feature-trace" && (
+              <button
+                type="button"
+                onClick={onToggleLensHighlightOnly}
+                aria-pressed={lensHighlightOnly}
+                title={t("Lens core only")}
+                className={cn(
+                  "inline-flex h-6 items-center gap-1.5 rounded-md border bg-card/95 px-2 font-medium shadow-sm backdrop-blur transition-colors hover:bg-accent",
+                  lensHighlightOnly && LENS_ACCENT[topicLens].chip,
+                )}
+              >
+                <span className={cn("size-2 shrink-0 rounded-full", LENS_ACCENT[topicLens].dot)} />
+                <span>{topicLensLabel(topicLens)}</span>
+                <span className="font-mono text-[10px] tabular-nums opacity-80">
+                  {t("{n} core", { n: lensHighlightedIds.size })}
+                </span>
+                {lensHighlightOnly && <span className="text-[10px] font-semibold">· {t("Lens core only")}</span>}
+              </button>
+            )}
+            {activeLineTitle && researchMatchedIds.size > 0 && (
+              <button
+                type="button"
+                onClick={onToggleResearchMatchedOnly}
+                aria-pressed={researchMatchedOnly}
+                title={
+                  isZh
+                    ? `研究线「${activeLineTitle}」文本推断命中 ${researchMatchedIds.size} 个图节点（点击切换仅看命中）`
+                    : `${activeLineTitle}: ${researchMatchedIds.size} text-inferred graph node matches`
+                }
+                className={cn(
+                  "inline-flex h-6 max-w-[300px] items-center gap-1.5 rounded-md border bg-card/95 px-2 font-medium shadow-sm backdrop-blur transition-colors hover:bg-accent",
+                  researchMatchedOnly
+                    ? "border-indigo-500/50 bg-indigo-500/12 text-indigo-700 dark:text-indigo-300"
+                    : "border-indigo-500/30 text-indigo-700 dark:text-indigo-300",
+                )}
+              >
+                <GitBranchIcon className="size-3 shrink-0" />
+                <span className="truncate">{activeLineTitle}</span>
+                <span className="shrink-0 font-mono text-[10px] tabular-nums">
+                  {isZh ? `推断 ${researchMatchedIds.size}` : `${researchMatchedIds.size} inferred`}
+                </span>
+              </button>
+            )}
+            {activeLineTitle && researchMatchedIds.size === 0 && (
+              <div
+                data-testid="research-zero-hit-pill"
+                className="inline-flex h-6 max-w-[340px] items-center gap-1.5 rounded-md border border-border/70 bg-card/90 px-2 text-muted-foreground shadow-sm backdrop-blur"
+                title={
+                  isZh
+                    ? `研究线「${activeLineTitle}」· 0 处图节点文本推断命中`
+                    : `Line "${activeLineTitle}" · 0 text-inferred graph hits`
+                }
+              >
+                <GitBranchIcon className="size-3 shrink-0 opacity-70" />
+                <span className="truncate">
+                  {isZh
+                    ? `研究线「${activeLineTitle}」· 0 处图节点文本推断命中`
+                    : `Line "${activeLineTitle}" · 0 text-inferred hits`}
+                </span>
+              </div>
+            )}
+          </div>
+        </Panel>
+      )}
       <Panel position="top-right">
         <GraphLegend />
       </Panel>
@@ -1792,6 +2651,17 @@ function useIsDark(): boolean {
 function G6Canvas({
   view,
   clustered,
+  topicLens,
+  lensHighlightedIds,
+  diffAddedIds,
+  diffChangedIds,
+  diffActive,
+  researchMatchedIds,
+  activeLineTitle,
+  lensHighlightOnly,
+  onToggleLensHighlightOnly,
+  researchMatchedOnly,
+  onToggleResearchMatchedOnly,
   selectedId,
   highlight,
   centerRequest,
@@ -1801,12 +2671,24 @@ function G6Canvas({
   /** Always the unclustered view: G6 draws packages as combos around their methods. */
   view: ViewModel;
   clustered: boolean;
+  topicLens: RevlabTopicLens;
+  lensHighlightedIds: Set<string>;
+  diffAddedIds: Set<string>;
+  diffChangedIds: Set<string>;
+  diffActive: boolean;
+  researchMatchedIds: Set<string>;
+  activeLineTitle: string | null;
+  lensHighlightOnly: boolean;
+  onToggleLensHighlightOnly: () => void;
+  researchMatchedOnly: boolean;
+  onToggleResearchMatchedOnly: () => void;
   selectedId: string | null;
   highlight: Highlight | null;
   centerRequest: CenterRequest | null;
   fitViewSeq?: number;
   onSelectMethod: (id: string | null) => void;
 }) {
+  const isZh = locale === "zh-CN";
   const containerRef = React.useRef<HTMLDivElement>(null);
   const graphRef = React.useRef<G6Graph | null>(null);
   const onSelectRef = React.useRef(onSelectMethod);
@@ -1892,6 +2774,54 @@ function G6Canvas({
             selected: { lineWidth: 4, stroke: "#3b82f6", labelFontWeight: 700 },
             hl_path: { lineWidth: 4, stroke: HL_HEX.path, labelFontWeight: 700 },
             hl_flow: { lineWidth: 4, stroke: HL_HEX.flow, labelFontWeight: 700 },
+            diff_added: {
+              lineWidth: 4,
+              stroke: "#10b981",
+              halo: true,
+              haloStroke: "#10b981",
+              haloLineWidth: 6,
+              haloStrokeOpacity: 0.3,
+              labelFontWeight: 700,
+            },
+            diff_changed: {
+              lineWidth: 4,
+              stroke: "#f59e0b",
+              halo: true,
+              haloStroke: "#f59e0b",
+              haloLineWidth: 6,
+              haloStrokeOpacity: 0.3,
+              labelFontWeight: 700,
+            },
+            diff_dim: { opacity: 0.25 },
+            lens_decision: {
+              lineWidth: 3.5,
+              stroke: "#7c3aed",
+              halo: true,
+              haloStroke: "#7c3aed",
+              haloLineWidth: 5,
+              haloStrokeOpacity: 0.25,
+              labelFontWeight: 700,
+            },
+            lens_protection: {
+              lineWidth: 3.5,
+              stroke: "#f59e0b",
+              halo: true,
+              haloStroke: "#f59e0b",
+              haloLineWidth: 5,
+              haloStrokeOpacity: 0.25,
+              labelFontWeight: 700,
+            },
+            lens_security: {
+              lineWidth: 3.5,
+              stroke: "#0284c7",
+              halo: true,
+              haloStroke: "#0284c7",
+              haloLineWidth: 5,
+              haloStrokeOpacity: 0.25,
+              labelFontWeight: 700,
+            },
+            research_match: { lineWidth: 3.5, stroke: "#6366f1", labelFontWeight: 700 },
+            lens_dim: { opacity: 0.3 },
             dim: { opacity: 0.12 },
           },
         },
@@ -1921,6 +2851,7 @@ function G6Canvas({
           state: {
             hl_path: { stroke: HL_HEX.path, lineWidth: 3.5, strokeOpacity: 1, lineDash: [] },
             hl_flow: { stroke: HL_HEX.flow, lineWidth: 3.5, strokeOpacity: 1, lineDash: [] },
+            lens_dim: { strokeOpacity: 0.18, opacity: 0.25 },
             dim: { strokeOpacity: 0.05, opacity: 0.2 },
           },
         },
@@ -1997,25 +2928,76 @@ function G6Canvas({
     };
   }, [view, clustered, dark]);
 
-  // Selection + flow/path highlight as G6 element states, recomputed together so
-  // clearing one never wipes the other.
+  // Selection + diff + flow/path + topic lens + research-line highlight as G6 element states,
+  // prioritized & combined so switching Topic Lens or activating Diff stays visible alongside Flow/Path.
   React.useEffect(() => {
     const g = graphRef.current;
     if (!g || loading) return;
     const states: Record<string, string[]> = {};
     const hlState = highlight ? `hl_${highlight.kind}` : null;
+    const lensActive = topicLens !== "feature-trace" && lensHighlightedIds.size > 0;
+    const lensState = LENS_ACCENT[topicLens].g6State;
     for (const m of view.methods) {
       const s: string[] = [];
-      if (highlight) s.push(highlight.nodes.has(m.id) ? (hlState as string) : "dim");
+      const inHl = highlight ? highlight.nodes.has(m.id) : false;
+      const inLens = lensActive && lensHighlightedIds.has(m.id);
+      const isDiffAdded = diffActive && diffAddedIds.has(m.id);
+      const isDiffChanged = diffActive && !isDiffAdded && diffChangedIds.has(m.id);
+      const isDiffMember = isDiffAdded || isDiffChanged;
+
+      if (highlight) {
+        if (inHl) {
+          s.push(hlState as string);
+          if (inLens && lensState) s.push(lensState);
+        } else if (isDiffMember) {
+          s.push("lens_dim");
+        } else if (inLens && lensState) {
+          s.push("lens_dim", lensState);
+        } else if (m.id !== selectedId) {
+          s.push("dim");
+        }
+      } else if (diffActive) {
+        if (!isDiffMember && m.id !== selectedId && !inLens) s.push("diff_dim");
+        if (inLens && lensState) s.push(lensState);
+      } else if (lensActive) {
+        if (inLens && lensState) s.push(lensState);
+        else if (m.id !== selectedId) s.push("lens_dim");
+      }
+
+      if (researchMatchedIds.has(m.id)) s.push("research_match");
+      if (isDiffAdded) s.push("diff_added");
+      else if (isDiffChanged) s.push("diff_changed");
       if (m.id === selectedId) s.push("selected");
       states[m.id] = s;
     }
     for (const e of view.edges) {
       if (!states[e.source] || !states[e.target]) continue;
-      states[e.id] = highlight ? [highlight.edges.has(edgeKey(e.source, e.target)) ? (hlState as string) : "dim"] : [];
+      const srcDiff = diffActive && (diffAddedIds.has(e.source) || diffChangedIds.has(e.source));
+      const dstDiff = diffActive && (diffAddedIds.has(e.target) || diffChangedIds.has(e.target));
+      if (highlight) {
+        states[e.id] = [highlight.edges.has(edgeKey(e.source, e.target)) ? (hlState as string) : "dim"];
+      } else if (diffActive && !srcDiff && !dstDiff) {
+        states[e.id] = ["lens_dim"];
+      } else if (lensActive && !lensHighlightedIds.has(e.source) && !lensHighlightedIds.has(e.target)) {
+        states[e.id] = ["lens_dim"];
+      } else {
+        states[e.id] = [];
+      }
     }
     void g.setElementState(states).catch(() => undefined);
-  }, [selectedId, highlight, loading, view.methods, view.edges]);
+  }, [
+    selectedId,
+    highlight,
+    topicLens,
+    lensHighlightedIds,
+    diffActive,
+    diffAddedIds,
+    diffChangedIds,
+    researchMatchedIds,
+    loading,
+    view.methods,
+    view.edges,
+  ]);
 
   React.useEffect(() => {
     const g = graphRef.current;
@@ -2033,6 +3015,74 @@ function G6Canvas({
   return (
     <div className="relative size-full bg-[#f3f4f8] dark:bg-neutral-950">
       <div ref={containerRef} className="size-full" />
+      {(topicLens !== "feature-trace" || !!activeLineTitle || diffActive) && (
+        <div className="pointer-events-none absolute top-2 left-2 z-10">
+          <div className="pointer-events-auto flex flex-wrap items-center gap-1.5 text-[11px]">
+            {diffActive && (
+              <div
+                data-testid="g6-diff-pill"
+                className="inline-flex h-6 items-center gap-1.5 rounded-md border border-emerald-500/40 bg-card/95 px-2 font-medium shadow-sm backdrop-blur"
+              >
+                <span className="text-foreground">Diff</span>
+                <span className="font-mono text-[10px] text-emerald-600 dark:text-emerald-400">
+                  +{diffAddedIds.size}
+                </span>
+                <span className="font-mono text-[10px] text-amber-600 dark:text-amber-400">
+                  ~{diffChangedIds.size}
+                </span>
+              </div>
+            )}
+            {topicLens !== "feature-trace" && (
+              <button
+                type="button"
+                onClick={onToggleLensHighlightOnly}
+                aria-pressed={lensHighlightOnly}
+                title={t("Lens core only")}
+                className={cn(
+                  "inline-flex h-6 items-center gap-1.5 rounded-md border bg-card/95 px-2 font-medium shadow-sm backdrop-blur transition-colors hover:bg-accent",
+                  lensHighlightOnly && LENS_ACCENT[topicLens].chip,
+                )}
+              >
+                <span className={cn("size-2 shrink-0 rounded-full", LENS_ACCENT[topicLens].dot)} />
+                <span>{topicLensLabel(topicLens)}</span>
+                <span className="font-mono text-[10px] tabular-nums opacity-80">
+                  {t("{n} core", { n: lensHighlightedIds.size })}
+                </span>
+                {lensHighlightOnly && <span className="text-[10px] font-semibold">· {t("Lens core only")}</span>}
+              </button>
+            )}
+            {activeLineTitle && researchMatchedIds.size > 0 && (
+              <button
+                type="button"
+                onClick={onToggleResearchMatchedOnly}
+                aria-pressed={researchMatchedOnly}
+                className={cn(
+                  "inline-flex h-6 max-w-[300px] items-center gap-1.5 rounded-md border bg-card/95 px-2 font-medium shadow-sm backdrop-blur transition-colors hover:bg-accent",
+                  researchMatchedOnly
+                    ? "border-indigo-500/50 bg-indigo-500/12 text-indigo-700 dark:text-indigo-300"
+                    : "border-indigo-500/30 text-indigo-700 dark:text-indigo-300",
+                )}
+              >
+                <GitBranchIcon className="size-3 shrink-0" />
+                <span className="truncate">{activeLineTitle}</span>
+                <span className="shrink-0 font-mono text-[10px] tabular-nums">
+                  {isZh ? `推断 ${researchMatchedIds.size}` : `${researchMatchedIds.size} inferred`}
+                </span>
+              </button>
+            )}
+            {activeLineTitle && researchMatchedIds.size === 0 && (
+              <div className="inline-flex h-6 max-w-[340px] items-center gap-1.5 rounded-md border border-border/70 bg-card/90 px-2 text-muted-foreground shadow-sm backdrop-blur">
+                <GitBranchIcon className="size-3 shrink-0 opacity-70" />
+                <span className="truncate">
+                  {isZh
+                    ? `研究线「${activeLineTitle}」· 0 处图节点文本推断命中`
+                    : `Line "${activeLineTitle}" · 0 text-inferred hits`}
+                </span>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
       <div className="pointer-events-none absolute top-2 right-2">
         <div className="pointer-events-auto">
           <GraphLegend />
@@ -2346,6 +3396,7 @@ function NodeInspectorPanel({
   target,
   lens,
   activeLine,
+  businessProjectId,
   onSelectLine,
   onResearchMutated,
   onLaunchNodeAITask,
@@ -2362,6 +3413,7 @@ function NodeInspectorPanel({
   target?: RevlabTarget | null;
   lens: RevlabTopicLens;
   activeLine?: RevlabResearchLine;
+  businessProjectId?: string;
   onSelectLine?: (lineId: string) => void;
   onResearchMutated?: () => void;
   onLaunchNodeAITask?: (prompt: string, title: string) => void;
@@ -2733,6 +3785,7 @@ function NodeInspectorPanel({
                 evidence={evidenceFlags}
                 lens={lens}
                 activeLine={activeLine}
+                businessProjectId={businessProjectId}
                 onSelectLine={onSelectLine}
                 onResearchMutated={onResearchMutated}
                 onLaunchNodeAITask={onLaunchNodeAITask}
@@ -2871,17 +3924,30 @@ function FlowInspectorPanel({
   );
 }
 
+type DiffOverlayInput = {
+  added: string[];
+  removed: string[];
+  changed: string[];
+  migrated?: Array<{ old_node_id?: string; new_node_id?: string; old_id?: string; new_id?: string; reason?: string }>;
+  label: string;
+};
+
 function DiffInspectorPanel({
   diff,
   onLocate,
   onClear,
   onClose,
 }: {
-  diff: { added: string[]; removed: string[]; changed: string[]; label: string };
+  diff: DiffOverlayInput;
   onLocate: (id: string) => void;
   onClear?: () => void;
   onClose: () => void;
 }) {
+  const isZh = locale === "zh-CN";
+  const migratedNewIds = (diff.migrated ?? [])
+    .map((m) => m.new_node_id || m.new_id)
+    .filter((id): id is string => Boolean(id));
+  const changedAll = [...new Set([...diff.changed, ...migratedNewIds])];
   return (
     <div className="flex min-h-0 w-full min-w-0 flex-1 flex-col overflow-hidden">
       <div className="flex shrink-0 items-center justify-between gap-2 border-b bg-primary/5 px-3 py-2.5">
@@ -2903,7 +3969,9 @@ function DiffInspectorPanel({
       <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3 text-xs">
         {diff.added.length > 0 && (
           <div className="space-y-1">
-            <div className="font-medium text-emerald-700 dark:text-emerald-400">+{diff.added.length}</div>
+            <div className="font-medium text-emerald-700 dark:text-emerald-400">
+              +{diff.added.length} {isZh ? "新增" : "added"}
+            </div>
             <div className="space-y-1">
               {diff.added.map((nid) => (
                 <button
@@ -2919,11 +3987,13 @@ function DiffInspectorPanel({
             </div>
           </div>
         )}
-        {diff.changed.length > 0 && (
+        {changedAll.length > 0 && (
           <div className="space-y-1">
-            <div className="font-medium text-amber-700 dark:text-amber-400">~{diff.changed.length}</div>
+            <div className="font-medium text-amber-700 dark:text-amber-400">
+              ~{changedAll.length} {isZh ? "变更 / 迁移" : "changed / migrated"}
+            </div>
             <div className="space-y-1">
-              {diff.changed.map((nid) => (
+              {changedAll.map((nid) => (
                 <button
                   key={`chg:${nid}`}
                   type="button"
@@ -2942,6 +4012,11 @@ function DiffInspectorPanel({
             <div className="font-medium text-destructive">
               -{diff.removed.length} {t("removed")}
             </div>
+            <p className="rounded bg-destructive/5 px-2 py-1 text-[10.5px] text-muted-foreground leading-snug">
+              {isZh
+                ? "已移除节点在当前目标调用图中已不存在，因此无法在画布上高亮，仅在此列出以便核对。"
+                : "Removed nodes no longer exist in the current target graph so they cannot be highlighted on canvas; listed here for reference."}
+            </p>
             <div className="space-y-1">
               {diff.removed.map((nid) => (
                 <div
@@ -3384,8 +4459,12 @@ interface CallGraphProps {
    * switched Live off, so the agent's results still show up.
    */
   hasActiveTask?: boolean;
-  /** Optional node ID to select and center (e.g. jumping from the Code Reader). */
+  /** Optional node ID to select and center (legacy prop; prefer focusNodeRequest). */
   focusNodeId?: string | null;
+  /** Versioned external focus request so repeated jumps to the same node always re-trigger. */
+  focusNodeRequest?: { nodeId: string; seq: number } | null;
+  /** When true, blocks changing selected node and notifies the operator. */
+  selectionLocked?: boolean;
   /**
    * Fired after a dynamic trace wrote hits back, so siblings that summarize the
    * graph (overview pipeline, signal counters) can refetch instead of going stale.
@@ -3393,11 +4472,19 @@ interface CallGraphProps {
   onDynamicTraceComplete?: () => void;
   /** Unified active research line for node-anchored AI actions & verification. */
   activeLine?: RevlabResearchLine;
+  /** Optional explicit entries for the active research line (defaults to activeLine.entries). */
+  activeLineEntries?: RevlabResearchEntry[];
+  businessProjectId?: string;
   onSelectLine?: (lineId: string) => void;
   onResearchMutated?: () => void;
   initialLens?: RevlabTopicLens;
+  /** Optional controlled topic lens persisted by the workspace shell. */
+  lens?: RevlabTopicLens;
+  onLensChange?: (lens: RevlabTopicLens) => void;
+  /** Incremented by workspace-level Refresh to force reload of graph and topic projection. */
+  refreshVersion?: number;
   /** Optional regression diff overlay from a frozen baseline comparison. */
-  diffOverlay?: { added: string[]; removed: string[]; changed: string[]; label: string } | null;
+  diffOverlay?: DiffOverlayInput | null;
   onClearDiffOverlay?: () => void;
 }
 
@@ -3412,14 +4499,22 @@ export function CallGraph({
   onNodeSelect,
   hasActiveTask = false,
   focusNodeId,
+  focusNodeRequest,
+  selectionLocked = false,
   onDynamicTraceComplete,
   activeLine,
+  activeLineEntries,
+  businessProjectId,
   onSelectLine,
   onResearchMutated,
   initialLens = "feature-trace",
+  lens: controlledLens,
+  onLensChange,
+  refreshVersion,
   diffOverlay,
   onClearDiffOverlay,
 }: CallGraphProps) {
+  const isZh = locale === "zh-CN";
   const [fetched, setFetched] = React.useState<CallGraphData | null>(null);
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
@@ -3434,7 +4529,9 @@ export function CallGraph({
   const [rendererChoice, setRendererChoice] = React.useState<Renderer | null>(null);
   const [clusterChoice, setClusterChoice] = React.useState<boolean | null>(null);
   const [expanded, setExpanded] = React.useState<Set<string>>(() => new Set());
-  const [selectedId, setSelectedId] = React.useState<string | null>(focusNodeId ?? null);
+  const [selectedId, setSelectedId] = React.useState<string | null>(
+    focusNodeRequest?.nodeId ?? focusNodeId ?? null,
+  );
   const [reloadKey, setReloadKey] = React.useState(0);
   const [analyzing, setAnalyzing] = React.useState(false);
   const [tracing, setTracing] = React.useState(false);
@@ -3459,45 +4556,123 @@ export function CallGraph({
   const [report, setReport] = React.useState<CallGraphReport | null>(null);
   const [reportLocal, setReportLocal] = React.useState(false);
   const [launchReq, setLaunchReq] = React.useState<LaunchTaskRequest | null>(null);
-  const [topicLens, setTopicLens] = React.useState<RevlabTopicLens>(initialLens);
+  const [internalTopicLens, setInternalTopicLens] = React.useState<RevlabTopicLens>(controlledLens ?? initialLens);
   const [topicProjection, setTopicProjection] = React.useState<RevlabTopicProjection | null>(null);
+  const [topicLoading, setTopicLoading] = React.useState(false);
+  const [topicError, setTopicError] = React.useState<string | null>(null);
+  const [topicRetrySeq, setTopicRetrySeq] = React.useState(0);
+  const [lensHighlightOnly, setLensHighlightOnly] = React.useState(false);
+  const [researchMatchedOnly, setResearchMatchedOnly] = React.useState(false);
   const [sseLive, setSseLive] = React.useState(false);
   const uid = React.useId();
+  const centerSeqRef = React.useRef(1);
+  const prevTargetIdRef = React.useRef<string | undefined>(targetId);
+  const prevRefreshVersionRef = React.useRef<number | undefined>(refreshVersion);
+  const legacyFocusSeqRef = React.useRef(0);
+  const [pendingFocus, setPendingFocus] = React.useState<{
+    nodeId: string;
+    seq: number;
+    retriedServerFilters?: boolean;
+  } | null>(() =>
+    focusNodeRequest
+      ? { nodeId: focusNodeRequest.nodeId, seq: focusNodeRequest.seq }
+      : focusNodeId
+        ? { nodeId: focusNodeId, seq: ++legacyFocusSeqRef.current }
+        : null,
+  );
+  const lastHandledFocusKeyRef = React.useRef<string | null>(null);
+
+  const topicLens = controlledLens ?? internalTopicLens;
+  const setTopicLens = React.useCallback(
+    (next: RevlabTopicLens) => {
+      setInternalTopicLens(next);
+      onLensChange?.(next);
+    },
+    [onLensChange],
+  );
+
+  React.useEffect(() => {
+    if (controlledLens !== undefined) {
+      setInternalTopicLens(controlledLens);
+    }
+  }, [controlledLens]);
+
+  React.useEffect(() => {
+    if (controlledLens === undefined) {
+      setInternalTopicLens(initialLens);
+    }
+  }, [initialLens, controlledLens]);
 
   React.useEffect(() => {
     if (diffOverlay) setInspectorMode("diff");
   }, [diffOverlay]);
 
+  React.useEffect(() => {
+    if (prevRefreshVersionRef.current === refreshVersion) return;
+    prevRefreshVersionRef.current = refreshVersion;
+    if (refreshVersion && refreshVersion > 0) {
+      setReloadKey((k) => k + 1);
+      setTopicRetrySeq((s) => s + 1);
+    }
+  }, [refreshVersion]);
+
   const data = dataProp ?? fetched;
   const graphTargetId = targetId ?? dataProp?.target_id;
 
-  React.useEffect(() => {
-    setTopicLens(initialLens);
-  }, [initialLens]);
-
+  // biome-ignore lint/correctness/useExhaustiveDependencies: lastSyncAt and topicRetrySeq are explicit refetch triggers.
   React.useEffect(() => {
     if (!graphTargetId) {
       setTopicProjection(null);
+      setTopicError(null);
+      setTopicLoading(false);
       return;
     }
     let cancelled = false;
+    setTopicLoading(true);
+    setTopicError(null);
     getTopicCallGraph(graphTargetId, topicLens)
       .then((proj) => {
-        if (!cancelled) setTopicProjection(proj);
+        if (!cancelled) {
+          setTopicProjection(proj);
+          setTopicError(null);
+        }
       })
-      .catch(() => {
-        if (!cancelled) setTopicProjection(null);
+      .catch((e: unknown) => {
+        if (cancelled) return;
+        setTopicProjection(null);
+        if (!isMissingRouteError(e)) {
+          const msg = errText(e);
+          setTopicError(msg);
+          toast.error(isZh ? `主题视角加载失败：${msg}` : `Failed to load topic lens: ${msg}`, {
+            action: {
+              label: t("Retry"),
+              onClick: () => setTopicRetrySeq((s) => s + 1),
+            },
+          });
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setTopicLoading(false);
       });
     return () => {
       cancelled = true;
     };
-  }, [graphTargetId, topicLens, lastSyncAt]);
+  }, [graphTargetId, topicLens, lastSyncAt, topicRetrySeq, isZh]);
 
+  // Capture external node jump requests (versioned focusNodeRequest or legacy focusNodeId).
   React.useEffect(() => {
-    if (!focusNodeId) return;
-    setSelectedId(focusNodeId);
-    setCenterRequest({ id: focusNodeId, seq: Date.now() });
-  }, [focusNodeId]);
+    if (focusNodeRequest?.nodeId) {
+      const key = `req:${focusNodeRequest.seq}:${focusNodeRequest.nodeId}`;
+      if (lastHandledFocusKeyRef.current !== key) {
+        setPendingFocus({ nodeId: focusNodeRequest.nodeId, seq: focusNodeRequest.seq });
+      }
+      return;
+    }
+    if (focusNodeId) {
+      const seq = ++legacyFocusSeqRef.current;
+      setPendingFocus({ nodeId: focusNodeId, seq });
+    }
+  }, [focusNodeRequest?.nodeId, focusNodeRequest?.seq, focusNodeId]);
 
   // Search filters client-side; debounce so typing doesn't relayout per keystroke.
   React.useEffect(() => {
@@ -3647,9 +4822,11 @@ export function CallGraph({
     return () => clearTimeout(id);
   }, [growth]);
 
-  // New target: forget per-graph view state.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: targetId is the reset trigger, not a value read here.
+  // New target: forget per-graph view state ONLY when targetId actually changes from a previous target.
+  // Never wipe initial selectedId / pendingFocus on initial mount (P0-01).
   React.useEffect(() => {
+    if (prevTargetIdRef.current === targetId) return;
+    prevTargetIdRef.current = targetId;
     setFetched(null);
     setLastSyncAt(null);
     setGrowth(null);
@@ -3663,7 +4840,10 @@ export function CallGraph({
     setPaths([]);
     setPathMode(null);
     setPathFocusOnly(false);
+    setLensHighlightOnly(false);
+    setResearchMatchedOnly(false);
     setReport(null);
+    setTopicError(null);
   }, [targetId]);
 
   const layerOf = React.useMemo(() => (data ? inferLayers(data) : new Map<string, CallGraphLayer>()), [data]);
@@ -3672,6 +4852,81 @@ export function CallGraph({
   const activeFlowIndex = flows.findIndex((f) => f.id === activeFlowId);
   const activeFlow = activeFlowIndex >= 0 ? flows[activeFlowIndex] : null;
   const activeSteps = React.useMemo(() => (activeFlow ? flowSteps(activeFlow, byId) : []), [activeFlow, byId]);
+
+  // P1-12: strictly enforce lens match across ALL derived projection consumers.
+  const effectiveProjection = React.useMemo(
+    () => (topicProjection && topicProjection.lens === topicLens ? topicProjection : null),
+    [topicProjection, topicLens],
+  );
+
+  const topicNodeById = React.useMemo(() => {
+    const m = new Map<string, RevlabTopicNode>();
+    if (effectiveProjection) {
+      for (const tn of effectiveProjection.nodes) m.set(tn.id, tn);
+    }
+    return m;
+  }, [effectiveProjection]);
+
+  const activeSwimlanes = React.useMemo(() => {
+    if (topicLens === "feature-trace") return DEFAULT_SWIMLANES_FOR_LENS["feature-trace"];
+    if (effectiveProjection && effectiveProjection.swimlanes.length > 0) {
+      return effectiveProjection.swimlanes;
+    }
+    return DEFAULT_SWIMLANES_FOR_LENS[topicLens];
+  }, [topicLens, effectiveProjection]);
+
+  const swimlaneOf = React.useMemo(() => {
+    const m = new Map<string, string>();
+    const laneSet = new Set(activeSwimlanes);
+    for (const n of data?.nodes ?? []) {
+      const baseLayer = layerOf.get(n.id) ?? "app";
+      if (topicLens === "feature-trace") {
+        m.set(n.id, baseLayer);
+        continue;
+      }
+      const projectedLane = topicNodeById.get(n.id)?.swimlane;
+      if (projectedLane && laneSet.has(projectedLane)) {
+        m.set(n.id, projectedLane);
+      } else {
+        const layerIdx = LAYER_ORDER.indexOf(baseLayer);
+        m.set(n.id, activeSwimlanes[Math.min(Math.max(layerIdx, 0), activeSwimlanes.length - 1)] ?? baseLayer);
+      }
+    }
+    return m;
+  }, [data?.nodes, layerOf, topicLens, topicNodeById, activeSwimlanes]);
+
+  const lensHighlightedIds = React.useMemo(() => {
+    const s = new Set<string>();
+    if (topicLens === "feature-trace") return s;
+    for (const [id, tn] of topicNodeById) {
+      if (tn.highlight || (tn.relevance ?? 0) >= 0.7 || tn.evidence?.conflict) {
+        s.add(id);
+      }
+    }
+    return s;
+  }, [topicLens, topicNodeById]);
+
+  const lensCoreCount = effectiveProjection
+    ? (effectiveProjection.stats.lens_core_nodes ?? effectiveProjection.stats.highlighted_nodes ?? lensHighlightedIds.size)
+    : lensHighlightedIds.size;
+
+  const researchMatchedIds = React.useMemo(
+    () => computeResearchMatchedNodeIds(data?.nodes ?? [], activeLine, activeLineEntries),
+    [data?.nodes, activeLine, activeLineEntries],
+  );
+
+  // P0-02: Diff overlay sets for both FlowCanvas and G6Canvas.
+  const { diffAddedIds, diffChangedIds, diffHitIds, diffActive } = React.useMemo(() => {
+    const added = new Set<string>(diffOverlay?.added ?? []);
+    const changed = new Set<string>(diffOverlay?.changed ?? []);
+    for (const m of diffOverlay?.migrated ?? []) {
+      const id = m.new_node_id || m.new_id;
+      if (id) changed.add(id);
+    }
+    const all = new Set<string>([...added, ...changed]);
+    const active = !!diffOverlay && (added.size > 0 || changed.size > 0 || diffOverlay.removed.length > 0);
+    return { diffAddedIds: added, diffChangedIds: changed, diffHitIds: all, diffActive: active };
+  }, [diffOverlay]);
 
   const highlight = React.useMemo((): Highlight | null => {
     if (paths.length) return pathHighlight(pathIndex < 0 ? paths : paths.slice(pathIndex, pathIndex + 1));
@@ -3684,8 +4939,38 @@ export function CallGraph({
     }
     return null;
   }, [paths, pathIndex, activeFlow, data]);
-  const restrictTo =
-    highlight && (highlight.kind === "path" ? pathFocusOnly : flowFocusOnly) ? highlight.nodes : undefined;
+
+  const restrictTo = React.useMemo(() => {
+    const sets: Set<string>[] = [];
+    if (highlight && (highlight.kind === "path" ? pathFocusOnly : flowFocusOnly)) {
+      sets.push(highlight.nodes);
+    }
+    if (lensHighlightOnly && topicLens !== "feature-trace" && effectiveProjection) {
+      sets.push(lensHighlightedIds);
+    }
+    if (researchMatchedOnly && activeLine) {
+      sets.push(researchMatchedIds);
+    }
+    if (sets.length === 0) return undefined;
+    if (sets.length === 1) return sets[0];
+    const [first, ...rest] = sets;
+    const inter = new Set<string>();
+    for (const id of first) {
+      if (rest.every((s) => s.has(id))) inter.add(id);
+    }
+    return inter;
+  }, [
+    highlight,
+    pathFocusOnly,
+    flowFocusOnly,
+    lensHighlightOnly,
+    topicLens,
+    effectiveProjection,
+    lensHighlightedIds,
+    researchMatchedOnly,
+    activeLine,
+    researchMatchedIds,
+  ]);
 
   const nodeCount = data?.nodes.length ?? 0;
   const large = nodeCount > LARGE_GRAPH_NODES;
@@ -3710,10 +4995,136 @@ export function CallGraph({
             clustered: foldClusters,
             expanded,
             restrictTo,
+            lensHighlightedIds: topicLens !== "feature-trace" ? lensHighlightedIds : undefined,
+            researchMatchedIds,
+            diffHitIds: diffActive ? diffHitIds : undefined,
           })
         : null,
-    [data, deferredSearch, language, dynamicOnly, foldClusters, expanded, restrictTo],
+    [
+      data,
+      deferredSearch,
+      language,
+      dynamicOnly,
+      foldClusters,
+      expanded,
+      restrictTo,
+      topicLens,
+      lensHighlightedIds,
+      researchMatchedIds,
+      diffActive,
+      diffHitIds,
+    ],
   );
+
+  // P0-01 & P1-03 & P1-04: Execute pending external focus request once the target's graph data is loaded.
+  React.useEffect(() => {
+    if (!pendingFocus) return;
+    if (!data || (targetId && data.target_id !== targetId)) return;
+    if (!dataProp && loading) return;
+
+    const { nodeId, seq, retriedServerFilters } = pendingFocus;
+    const reqKey = focusNodeRequest ? `req:${seq}:${nodeId}` : `legacy:${seq}:${nodeId}`;
+
+    if (selectionLocked) {
+      lastHandledFocusKeyRef.current = reqKey;
+      setPendingFocus(null);
+      toast.info(
+        isZh
+          ? "选区已锁定，请先在右上角菜单解除锁定"
+          : "Selection is locked. Unlock it from the top-right menu first.",
+      );
+      return;
+    }
+
+    const node = byId.get(nodeId);
+    if (!node) {
+      if ((language !== "all" || dynamicOnly) && !retriedServerFilters && !dataProp) {
+        setLanguage("all");
+        setDynamicOnly(false);
+        setPendingFocus({ nodeId, seq, retriedServerFilters: true });
+        toast.info(
+          isZh
+            ? "已自动清除遮挡该节点的筛选条件，正在重新加载图谱…"
+            : "Cleared blocking filters and reloading graph for the target node…",
+        );
+        return;
+      }
+      lastHandledFocusKeyRef.current = reqKey;
+      setPendingFocus(null);
+      toast.warning(
+        isZh
+          ? `节点「${nodeId}」不在当前已加载的调用图中`
+          : `Node "${nodeId}" is not in the loaded call graph.`,
+      );
+      return;
+    }
+
+    let clearedBlockingFilter = false;
+    if (search.trim() !== "" || deferredSearch.trim() !== "") {
+      const q = (deferredSearch || search).trim().toLowerCase();
+      if (q && !matchesSearch(node, q)) {
+        setSearch("");
+        setDeferredSearch("");
+        clearedBlockingFilter = true;
+      }
+    }
+    if (flowFocusOnly && activeFlow && !flowNodeIds(activeFlow).has(nodeId)) {
+      setFlowFocusOnly(false);
+      clearedBlockingFilter = true;
+    }
+    if (pathFocusOnly && paths.length > 0 && !highlight?.nodes.has(nodeId)) {
+      setPathFocusOnly(false);
+      clearedBlockingFilter = true;
+    }
+    if (lensHighlightOnly && topicLens !== "feature-trace" && !lensHighlightedIds.has(nodeId)) {
+      setLensHighlightOnly(false);
+      clearedBlockingFilter = true;
+    }
+    if (researchMatchedOnly && activeLine && !researchMatchedIds.has(nodeId)) {
+      setResearchMatchedOnly(false);
+      clearedBlockingFilter = true;
+    }
+    if (clearedBlockingFilter) {
+      toast.info(isZh ? "已自动清除遮挡该节点的筛选条件" : "Cleared filters hiding the target node.");
+    }
+
+    if (foldClusters) {
+      const pkg = packageOf(node);
+      setExpanded((prev) => (prev.has(pkg) ? prev : new Set(prev).add(pkg)));
+    }
+
+    lastHandledFocusKeyRef.current = reqKey;
+    setPendingFocus(null);
+    setInspectorMode("none");
+    setSelectedId(nodeId);
+    setCenterRequest({ id: nodeId, seq: ++centerSeqRef.current });
+  }, [
+    pendingFocus,
+    data,
+    dataProp,
+    targetId,
+    loading,
+    selectionLocked,
+    byId,
+    language,
+    dynamicOnly,
+    search,
+    deferredSearch,
+    flowFocusOnly,
+    activeFlow,
+    pathFocusOnly,
+    paths.length,
+    highlight,
+    lensHighlightOnly,
+    topicLens,
+    lensHighlightedIds,
+    researchMatchedOnly,
+    activeLine,
+    researchMatchedIds,
+    foldClusters,
+    focusNodeRequest,
+    isZh,
+  ]);
 
   const selectedNode = selectedId ? (byId.get(selectedId) ?? null) : null;
 
@@ -3725,6 +5136,16 @@ export function CallGraph({
 
   const selectMethod = React.useCallback(
     (id: string | null) => {
+      if (selectionLocked && id !== selectedId) {
+        if (id !== null) {
+          toast.info(
+            isZh
+              ? "选区已锁定，请先在右上角菜单解除锁定"
+              : "Selection is locked. Unlock it from the top-right menu first.",
+          );
+        }
+        return;
+      }
       if (id && foldClusters) {
         // Jumping to a method folded inside a cluster expands its package first.
         const n = byId.get(id);
@@ -3733,22 +5154,31 @@ export function CallGraph({
           setExpanded((prev) => (prev.has(pkg) ? prev : new Set(prev).add(pkg)));
         }
       }
+      if (id) setInspectorMode("none");
       setSelectedId(id);
     },
-    [byId, foldClusters],
+    [byId, foldClusters, selectionLocked, selectedId, isZh],
   );
 
   const locate = React.useCallback(
     (ids: string[]) => {
+      if (selectionLocked) {
+        toast.info(
+          isZh
+            ? "选区已锁定，请先在右上角菜单解除锁定"
+            : "Selection is locked. Unlock it from the top-right menu first.",
+        );
+        return;
+      }
       const id = ids.find((x) => byId.has(x));
       if (!id) {
         toast.info(t("That step's method is not in the loaded graph."));
         return;
       }
       selectMethod(id);
-      setCenterRequest({ id, seq: Date.now() });
+      setCenterRequest({ id, seq: ++centerSeqRef.current });
     },
-    [byId, selectMethod],
+    [byId, selectMethod, selectionLocked, isZh],
   );
 
   const toggleCluster = React.useCallback((pkg: string) => {
@@ -3783,13 +5213,14 @@ export function CallGraph({
   }, [data]);
 
   const laneCounts = React.useMemo(() => {
-    const c = new Map<CallGraphLayer, number>(LAYER_ORDER.map((l) => [l, 0]));
+    const c = new Map<string, number>(activeSwimlanes.map((l) => [l, 0]));
+    const fallback = activeSwimlanes[1] ?? activeSwimlanes[0] ?? "app";
     for (const m of view?.methods ?? []) {
-      const l = layerOf.get(m.id) ?? "app";
+      const l = swimlaneOf.get(m.id) ?? fallback;
       c.set(l, (c.get(l) ?? 0) + 1);
     }
     return c;
-  }, [view, layerOf]);
+  }, [view, activeSwimlanes, swimlaneOf]);
 
   const languages = React.useMemo(() => {
     const s = new Set<CallGraphLang>();
@@ -3913,6 +5344,7 @@ export function CallGraph({
       found = localPaths(data, layerOf, mode, anchors.a, anchors.b, limit);
       local = true;
     }
+    setFlowFocusOnly(false);
     setPaths(found);
     setPathMode(mode);
     setPathIndex(mode === "sinks" || found.length === 0 ? -1 : 0);
@@ -3934,6 +5366,58 @@ export function CallGraph({
     setPaths([]);
     setPathMode(null);
     setPathFocusOnly(false);
+  };
+
+  // P0-07: Selecting a Feature Flow or toggling "Show only this flow" clears any active Path so
+  // the newly selected flow takes over highlight/isolation immediately.
+  const handleSelectFlow = (id: string | null) => {
+    if (id !== null && (paths.length > 0 || pathMode !== null)) {
+      setPaths([]);
+      setPathMode(null);
+      setPathFocusOnly(false);
+    }
+    setActiveFlowId(id);
+    if (!id) {
+      setFlowFocusOnly(false);
+      if (inspectorMode === "flow") setInspectorMode("none");
+    }
+  };
+
+  const handleFlowFocusOnlyChange = (v: boolean) => {
+    if (v && (paths.length > 0 || pathMode !== null)) {
+      setPaths([]);
+      setPathMode(null);
+      setPathFocusOnly(false);
+    }
+    setFlowFocusOnly(v);
+  };
+
+  const handlePathFocusOnlyChange = (v: boolean) => {
+    if (v) setFlowFocusOnly(false);
+    setPathFocusOnly(v);
+  };
+
+  // P1-15: Clear separation between Reset Filters and Clear All Focus.
+  const resetFilters = () => {
+    setSearch("");
+    setDeferredSearch("");
+    setLanguage("all");
+    setDynamicOnly(false);
+    setLensHighlightOnly(false);
+    setResearchMatchedOnly(false);
+    setFlowFocusOnly(false);
+    setPathFocusOnly(false);
+  };
+
+  const clearAllFocus = () => {
+    resetFilters();
+    setActiveFlowId(null);
+    setPaths([]);
+    setPathMode(null);
+    setAnchors({ a: null, b: null });
+    setSelectedId(null);
+    setInspectorMode("none");
+    onClearDiffOverlay?.();
   };
 
   const setAnchor = (anchor: Anchor, id: string | null) => {
@@ -3992,14 +5476,23 @@ export function CallGraph({
   const filteredEmpty =
     (!!data && data.nodes.length === 0 && serverFiltered) || (!!view && !graphEmpty && visibleCount === 0);
   const flowLike = renderer === "lanes" || renderer === "flow";
-  const activeFilterCount = (search.trim() ? 1 : 0) + (language !== "all" ? 1 : 0) + (dynamicOnly ? 1 : 0);
-  const gaps = topicProjection?.gaps ?? [];
+  const activeFilterCount =
+    (search.trim() ? 1 : 0) +
+    (language !== "all" ? 1 : 0) +
+    (dynamicOnly ? 1 : 0) +
+    (lensHighlightOnly && topicLens !== "feature-trace" ? 1 : 0) +
+    (researchMatchedOnly && !!activeLine ? 1 : 0) +
+    (flowFocusOnly && !!activeFlow ? 1 : 0) +
+    (pathFocusOnly && paths.length > 0 ? 1 : 0);
+  const hasAnyFocusState =
+    activeFilterCount > 0 || !!activeFlow || paths.length > 0 || !!diffOverlay || !!selectedId;
+  const gaps = effectiveProjection?.gaps ?? [];
   const showNodeInspector = !!(selectedNode && data);
   const showFlowInspector = !showNodeInspector && inspectorMode === "flow" && !!activeFlow;
   const showDiffInspector = !showNodeInspector && !showFlowInspector && inspectorMode === "diff" && !!diffOverlay;
   const showInspector = showNodeInspector || showFlowInspector || showDiffInspector;
   const selectedEvidence = selectedNode
-    ? topicProjection?.nodes.find((tn) => tn.id === selectedNode.id)?.evidence
+    ? effectiveProjection?.nodes.find((tn) => tn.id === selectedNode.id)?.evidence
     : undefined;
 
   return (
@@ -4012,26 +5505,38 @@ export function CallGraph({
         {/* Left Controls */}
         <div className="flex min-w-0 flex-nowrap items-center gap-1.5">
           {/* 1. Topic Lens Select */}
-          <Select value={topicLens} onValueChange={(v) => setTopicLens(v as RevlabTopicLens)}>
+          <Select
+            value={topicLens}
+            onValueChange={(v) => {
+              const next = v as RevlabTopicLens;
+              setTopicLens(next);
+              if (next === "feature-trace") setLensHighlightOnly(false);
+            }}
+          >
             <SelectTrigger
-              className="h-7 w-auto max-w-[136px] shrink-0 gap-1 px-2 text-xs font-medium"
+              className="h-7 w-auto max-w-[148px] shrink-0 gap-1 px-2 text-xs font-medium"
               aria-label={t("Feature Trace")}
             >
+              {topicLens !== "feature-trace" && (
+                <span className={cn("size-1.5 shrink-0 rounded-full", LENS_ACCENT[topicLens].dot)} />
+              )}
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="feature-trace" className="text-xs">
-                {t("Feature Trace")}
-              </SelectItem>
-              <SelectItem value="decision-flow" className="text-xs">
-                {t("Decision Flow")}
-              </SelectItem>
-              <SelectItem value="protection-map" className="text-xs">
-                {t("Protection Map")}
-              </SelectItem>
-              <SelectItem value="security-audit" className="text-xs">
-                {t("Security Audit")}
-              </SelectItem>
+              {(["feature-trace", "decision-flow", "protection-map", "security-audit"] as RevlabTopicLens[]).map(
+                (lens) => (
+                  <SelectItem key={lens} value={lens} className="text-xs">
+                    <span className="inline-flex items-center gap-1.5">
+                      <span>{topicLensLabel(lens)}</span>
+                      {lens === topicLens && lens !== "feature-trace" && effectiveProjection && (
+                        <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
+                          ({lensCoreCount})
+                        </span>
+                      )}
+                    </span>
+                  </SelectItem>
+                ),
+              )}
             </SelectContent>
           </Select>
 
@@ -4070,17 +5575,12 @@ export function CallGraph({
             flows={flows}
             activeFlowId={activeFlowId}
             focusOnly={flowFocusOnly}
+            hasActivePath={paths.length > 0}
             pinnedOutline={pinnedOutline}
             search={flowSearch}
             onSearchChange={setFlowSearch}
-            onSelectFlow={(id) => {
-              setActiveFlowId(id);
-              if (!id) {
-                setFlowFocusOnly(false);
-                if (inspectorMode === "flow") setInspectorMode("none");
-              }
-            }}
-            onFocusOnlyChange={setFlowFocusOnly}
+            onSelectFlow={handleSelectFlow}
+            onFocusOnlyChange={handleFlowFocusOnlyChange}
             onPinnedOutlineChange={setPinnedOutline}
             onInspectFlow={() => {
               setSelectedId(null);
@@ -4105,11 +5605,16 @@ export function CallGraph({
               >
                 <SlidersHorizontalIcon className="size-3.5" />
                 <span className="hidden xl:inline">{t("Advanced filters")}</span>
-                {activeFilterCount > 0 && (
+                {activeFilterCount > 0 ? (
                   <Badge variant="default" className="h-4 min-w-4 px-1 text-[10px] tabular-nums">
                     {activeFilterCount}
                   </Badge>
-                )}
+                ) : activeLine && researchMatchedIds.size > 0 ? (
+                  <span
+                    className="size-1.5 shrink-0 rounded-full bg-indigo-500"
+                    title={t("Linked to current research line: {title}", { title: activeLine.title })}
+                  />
+                ) : null}
               </Button>
             </PopoverTrigger>
             <PopoverContent align="start" className="w-80 space-y-2.5 p-3 text-xs">
@@ -4121,11 +5626,7 @@ export function CallGraph({
                     type="button"
                     variant="ghost"
                     className="h-6 px-1.5 text-[11px]"
-                    onClick={() => {
-                      setSearch("");
-                      setLanguage("all");
-                      setDynamicOnly(false);
-                    }}
+                    onClick={resetFilters}
                   >
                     {t("Reset filters")}
                   </Button>
@@ -4161,6 +5662,88 @@ export function CallGraph({
                 <span>{t("Hit only")}</span>
                 <Switch id={`${uid}-hit`} size="sm" checked={dynamicOnly} onCheckedChange={setDynamicOnly} />
               </label>
+              {topicLens !== "feature-trace" && (
+                <label
+                  htmlFor={`${uid}-lens-core`}
+                  className="flex cursor-pointer items-center justify-between gap-2 text-xs"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className={cn("size-2 shrink-0 rounded-full", LENS_ACCENT[topicLens].dot)} />
+                    <span>{t("Lens core only")}</span>
+                    <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
+                      ({lensCoreCount})
+                    </span>
+                  </span>
+                  <Switch
+                    id={`${uid}-lens-core`}
+                    size="sm"
+                    checked={lensHighlightOnly}
+                    onCheckedChange={setLensHighlightOnly}
+                  />
+                </label>
+              )}
+              {activeLine && (
+                <div className="space-y-1">
+                  <label
+                    htmlFor={`${uid}-research-line`}
+                    className="flex cursor-pointer items-center justify-between gap-2 text-xs"
+                    title={activeLine.title}
+                  >
+                    <span className="min-w-0 flex-1">
+                      <span className="flex items-center gap-1.5">
+                        <GitBranchIcon className="size-3.5 shrink-0 text-indigo-500" />
+                        <span className="truncate">
+                          {isZh
+                            ? `仅显示当前研究线（文本推断 ${researchMatchedIds.size}）`
+                            : `Current line only (${researchMatchedIds.size} text-inferred)`}
+                        </span>
+                      </span>
+                      <span className="block truncate pl-5 text-[10px] text-muted-foreground">{activeLine.title}</span>
+                    </span>
+                    <Switch
+                      id={`${uid}-research-line`}
+                      size="sm"
+                      checked={researchMatchedOnly}
+                      onCheckedChange={setResearchMatchedOnly}
+                    />
+                  </label>
+                  {researchMatchedIds.size === 0 && (
+                    <div className="rounded border border-border/60 bg-muted/40 px-2 py-1 text-[10.5px] text-muted-foreground">
+                      {isZh
+                        ? `研究线「${activeLine.title}」· 0 处图节点文本推断命中`
+                        : `Line "${activeLine.title}" · 0 text-inferred graph hits`}
+                    </div>
+                  )}
+                </div>
+              )}
+              {activeFlow && (
+                <label
+                  htmlFor={`${uid}-flow-only-filter`}
+                  className="flex cursor-pointer items-center justify-between gap-2 text-xs"
+                >
+                  <span className="truncate">{t("Show only this flow")}</span>
+                  <Switch
+                    id={`${uid}-flow-only-filter`}
+                    size="sm"
+                    checked={flowFocusOnly}
+                    onCheckedChange={handleFlowFocusOnlyChange}
+                  />
+                </label>
+              )}
+              {paths.length > 0 && (
+                <label
+                  htmlFor={`${uid}-path-only-filter`}
+                  className="flex cursor-pointer items-center justify-between gap-2 text-xs"
+                >
+                  <span className="truncate">{t("Path nodes only")}</span>
+                  <Switch
+                    id={`${uid}-path-only-filter`}
+                    size="sm"
+                    checked={pathFocusOnly}
+                    onCheckedChange={handlePathFocusOnlyChange}
+                  />
+                </label>
+              )}
               {renderer !== "lanes" && (
                 <label
                   htmlFor={`${uid}-cluster`}
@@ -4240,7 +5823,7 @@ export function CallGraph({
                     index={pathIndex}
                     onIndex={setPathIndex}
                     focusOnly={pathFocusOnly}
-                    onFocusOnly={setPathFocusOnly}
+                    onFocusOnly={handlePathFocusOnlyChange}
                     onClear={clearPaths}
                   />
                 )}
@@ -4279,10 +5862,10 @@ export function CallGraph({
             >
               <span>Diff</span>
               <span className="font-mono text-[10px] text-emerald-600 dark:text-emerald-400">
-                +{diffOverlay.added.length}
+                +{diffAddedIds.size}
               </span>
               <span className="font-mono text-[10px] text-amber-600 dark:text-amber-400">
-                ~{diffOverlay.changed.length}
+                ~{diffChangedIds.size}
               </span>
             </Button>
           )}
@@ -4300,15 +5883,19 @@ export function CallGraph({
               >
                 <ShieldCheckIcon className="size-3.5 text-muted-foreground" />
                 <span className="hidden sm:inline">{t("Evidence")}</span>
-                {topicProjection ? (
+                {topicLoading ? (
+                  <Loader2Icon className="size-3 animate-spin text-muted-foreground" />
+                ) : topicError ? (
+                  <AlertTriangleIcon className="size-3 text-amber-500" />
+                ) : effectiveProjection ? (
                   <span className="inline-flex items-center gap-1 font-mono text-[10.5px] tabular-nums">
-                    <span className="text-muted-foreground">S:{topicProjection.stats.static_fact_nodes}</span>
+                    <span className="text-muted-foreground">S:{effectiveProjection.stats.static_fact_nodes}</span>
                     <span className="text-emerald-600 dark:text-emerald-400">
-                      D:{topicProjection.stats.dynamic_verified_nodes}
+                      D:{effectiveProjection.stats.dynamic_verified_nodes}
                     </span>
-                    {topicProjection.stats.conflict_nodes > 0 && (
+                    {effectiveProjection.stats.conflict_nodes > 0 && (
                       <span className="rounded bg-destructive px-1 text-[9.5px] text-destructive-foreground">
-                        !{topicProjection.stats.conflict_nodes}
+                        !{effectiveProjection.stats.conflict_nodes}
                       </span>
                     )}
                   </span>
@@ -4321,34 +5908,65 @@ export function CallGraph({
               </Button>
             </PopoverTrigger>
             <PopoverContent align="end" className="w-80 space-y-2.5 p-3 text-xs">
-              <div className="font-semibold">{t("Evidence")}</div>
-              {topicProjection && (
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold">{t("Evidence")}</span>
+                {topicLoading && <Loader2Icon className="size-3 animate-spin text-muted-foreground" />}
+              </div>
+              {topicError && (
+                <div className="flex items-start justify-between gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-2 text-[11px] text-amber-800 dark:text-amber-300">
+                  <div className="min-w-0 flex-1 break-words">
+                    <div className="font-medium">{isZh ? "视角投影加载失败" : "Topic projection failed"}</div>
+                    <div className="text-[10px] opacity-85">{topicError}</div>
+                  </div>
+                  <Button
+                    size="xs"
+                    type="button"
+                    variant="outline"
+                    className="h-6 shrink-0 px-2 text-[10.5px]"
+                    onClick={() => setTopicRetrySeq((s) => s + 1)}
+                  >
+                    {t("Retry")}
+                  </Button>
+                </div>
+              )}
+              {effectiveProjection && (
                 <div className="grid grid-cols-2 gap-1.5">
                   <div className="flex items-center justify-between rounded border px-2 py-1">
                     <span className="text-muted-foreground">S · {t("Static")}</span>
-                    <strong className="font-mono tabular-nums">{topicProjection.stats.static_fact_nodes}</strong>
+                    <strong className="font-mono tabular-nums">{effectiveProjection.stats.static_fact_nodes}</strong>
                   </div>
                   <div className="flex items-center justify-between rounded border px-2 py-1 text-emerald-700 dark:text-emerald-400">
                     <span>D · {t("Dynamic hit")}</span>
-                    <strong className="font-mono tabular-nums">{topicProjection.stats.dynamic_verified_nodes}</strong>
+                    <strong className="font-mono tabular-nums">{effectiveProjection.stats.dynamic_verified_nodes}</strong>
                   </div>
                   <div className="flex items-center justify-between rounded border px-2 py-1">
                     <span className="text-muted-foreground">? · {t("Inferred by AI")}</span>
-                    <strong className="font-mono tabular-nums">{topicProjection.stats.inferred_nodes}</strong>
+                    <strong className="font-mono tabular-nums">{effectiveProjection.stats.inferred_nodes}</strong>
                   </div>
                   <div
                     className={cn(
                       "flex items-center justify-between rounded border px-2 py-1",
-                      topicProjection.stats.conflict_nodes > 0 && "border-destructive/50 bg-destructive/10 text-destructive",
+                      effectiveProjection.stats.conflict_nodes > 0 && "border-destructive/50 bg-destructive/10 text-destructive",
                     )}
                   >
                     <span>! · {t("Counterevidence")}</span>
-                    <strong className="font-mono tabular-nums">{topicProjection.stats.conflict_nodes}</strong>
+                    <strong className="font-mono tabular-nums">{effectiveProjection.stats.conflict_nodes}</strong>
                   </div>
                   <div className="col-span-2 flex items-center justify-between rounded border px-2 py-1">
                     <span className="text-muted-foreground">✓ · {t("Reviewed")}</span>
-                    <strong className="font-mono tabular-nums">{topicProjection.stats.human_reviewed_nodes}</strong>
+                    <strong className="font-mono tabular-nums">{effectiveProjection.stats.human_reviewed_nodes}</strong>
                   </div>
+                  {topicLens !== "feature-trace" && (
+                    <div className="col-span-2 flex items-center justify-between rounded border px-2 py-1">
+                      <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+                        <span className={cn("size-2 shrink-0 rounded-full", LENS_ACCENT[topicLens].dot)} />
+                        {topicLensLabel(topicLens)} · {t("Lens core")}
+                      </span>
+                      <strong className="font-mono tabular-nums">
+                        {lensCoreCount}/{effectiveProjection.stats.total_nodes}
+                      </strong>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -4395,10 +6013,12 @@ export function CallGraph({
               {/* Quick Lane Jump inside Evidence/Overview Popover */}
               {renderer === "lanes" && view && visibleCount > 0 && (
                 <div className="space-y-1 border-t pt-2">
-                  <div className="font-medium text-[11px] text-muted-foreground">{t("5-lane view")}</div>
+                  <div className="font-medium text-[11px] text-muted-foreground">
+                    {topicLens === "feature-trace" ? t("5-lane view") : topicLensLabel(topicLens)}
+                  </div>
                   <div className="flex flex-wrap gap-1">
-                    {LAYER_ORDER.map((l, i) => {
-                      const m = layerMeta(l);
+                    {activeSwimlanes.map((l, i) => {
+                      const m = swimlaneMeta(l, topicLens);
                       return (
                         <button
                           key={l}
@@ -4451,42 +6071,67 @@ export function CallGraph({
                   </span>
                 </div>
                 <div className="min-h-0 flex-1 divide-y overflow-y-auto">
-                  {gaps.map((g) => (
-                    <button
-                      key={g.id}
-                      type="button"
-                      disabled={!g.anchor_node_id}
-                      onClick={() => {
-                        if (g.anchor_node_id) {
-                          selectMethod(g.anchor_node_id);
-                          setCenterRequest({ id: g.anchor_node_id, seq: Date.now() });
-                        }
-                      }}
-                      className="flex w-full flex-col gap-1 px-3 py-2 text-left text-xs transition-colors hover:bg-muted/60 disabled:cursor-default disabled:opacity-60"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <Badge
-                          variant="outline"
-                          className="h-4 border-amber-500/40 bg-amber-500/10 px-1.5 font-mono text-[10px] text-amber-700 dark:text-amber-300"
+                  {gaps.map((g) => {
+                    const localized = formatGapTexts(g, byId);
+                    const anchorNode = g.anchor_node_id ? byId.get(g.anchor_node_id) : undefined;
+                    const anchorLabel = g.source_label || (anchorNode ? displayName(anchorNode) : g.anchor_node_id);
+                    return (
+                      <div key={g.id} className="flex w-full flex-col gap-1 px-3 py-2 text-left text-xs">
+                        <button
+                          type="button"
+                          disabled={!g.anchor_node_id}
+                          onClick={() => {
+                            if (g.anchor_node_id) {
+                              locate([g.anchor_node_id]);
+                            }
+                          }}
+                          className="flex w-full flex-col gap-1 rounded text-left transition-colors hover:bg-muted/60 disabled:cursor-default disabled:opacity-60"
                         >
-                          {g.reason}
-                        </Badge>
-                        {g.anchor_node_id && (
-                          <span className="truncate font-mono text-[10px] text-muted-foreground">
-                            {g.anchor_node_id}
-                          </span>
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex min-w-0 items-center gap-1">
+                              <Badge
+                                variant="outline"
+                                className="h-4 shrink-0 border-amber-500/40 bg-amber-500/10 px-1.5 text-[10px] text-amber-700 dark:text-amber-300"
+                              >
+                                {gapReasonLabel(g.reason)}
+                              </Badge>
+                              {g.lens_relevant && topicLens !== "feature-trace" && (
+                                <Badge
+                                  variant="outline"
+                                  className={cn("h-4 shrink-0 px-1 text-[9.5px]", LENS_ACCENT[topicLens].chip)}
+                                >
+                                  {t("Current lens")}
+                                </Badge>
+                              )}
+                            </div>
+                            {anchorLabel && (
+                              <span className="truncate font-mono text-[10px] text-muted-foreground" title={g.anchor_node_id}>
+                                {anchorLabel}
+                              </span>
+                            )}
+                          </div>
+                          <p className="whitespace-normal break-words text-[11.5px] text-foreground/90 leading-snug">
+                            {localized.summary}
+                          </p>
+                          {localized.action && (
+                            <p className="whitespace-normal break-words text-[10.5px] text-muted-foreground">
+                              → {localized.action}
+                            </p>
+                          )}
+                        </button>
+                        {localized.rawTechnical && (
+                          <details className="rounded border border-border/60 bg-muted/30 px-2 py-1 text-[10px] text-muted-foreground">
+                            <summary className="cursor-pointer select-none font-medium">
+                              {isZh ? "查看原始技术说明" : "Raw technical details"}
+                            </summary>
+                            <pre className="mt-1 whitespace-pre-wrap break-words font-mono text-[10px]">
+                              {localized.rawTechnical}
+                            </pre>
+                          </details>
                         )}
                       </div>
-                      <p className="whitespace-normal break-words text-[11.5px] text-foreground/90 leading-snug">
-                        {g.summary}
-                      </p>
-                      {g.suggested_action && (
-                        <p className="whitespace-normal break-words text-[10.5px] text-muted-foreground">
-                          → {g.suggested_action}
-                        </p>
-                      )}
-                    </button>
-                  ))}
+                    );
+                  })}
                 </div>
               </PopoverContent>
             </Popover>
@@ -4561,7 +6206,10 @@ export function CallGraph({
                   variant="outline"
                   className="h-7 w-full gap-1.5 text-xs"
                   disabled={loading}
-                  onClick={() => setReloadKey((k) => k + 1)}
+                  onClick={() => {
+                    setReloadKey((k) => k + 1);
+                    setTopicRetrySeq((s) => s + 1);
+                  }}
                 >
                   <RefreshCwIcon className={cn("size-3.5", loading && "animate-spin")} />
                   {t("Refresh")}
@@ -4624,7 +6272,23 @@ export function CallGraph({
                 className="text-xs"
               >
                 <Maximize2Icon className="size-3.5" />
-                {t("Reset")}
+                {isZh ? "适应视野" : "Fit view"}
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                disabled={activeFilterCount === 0}
+                onSelect={resetFilters}
+                className="text-xs"
+              >
+                <SlidersHorizontalIcon className="size-3.5" />
+                {t("Reset filters")}
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                disabled={!hasAnyFocusState}
+                onSelect={clearAllFocus}
+                className="text-xs"
+              >
+                <XIcon className="size-3.5" />
+                {isZh ? "清除全部聚焦" : "Clear all focus"}
               </DropdownMenuItem>
               {diffOverlay && onClearDiffOverlay && (
                 <>
@@ -4647,16 +6311,11 @@ export function CallGraph({
             flows={flows}
             activeFlowId={activeFlowId}
             focusOnly={flowFocusOnly}
+            hasActivePath={paths.length > 0}
             search={flowSearch}
             onSearchChange={setFlowSearch}
-            onSelectFlow={(id) => {
-              setActiveFlowId(id);
-              if (!id) {
-                setFlowFocusOnly(false);
-                if (inspectorMode === "flow") setInspectorMode("none");
-              }
-            }}
-            onFocusOnlyChange={setFlowFocusOnly}
+            onSelectFlow={handleSelectFlow}
+            onFocusOnlyChange={handleFlowFocusOnlyChange}
             onInspectFlow={() => {
               setSelectedId(null);
               setInspectorMode("flow");
@@ -4723,14 +6382,7 @@ export function CallGraph({
                 <Button
                   size="sm"
                   variant="outline"
-                  onClick={() => {
-                    setDynamicOnly(false);
-                    setLanguage("all");
-                    setSearch("");
-                    setActiveFlowId(null);
-                    setFlowFocusOnly(false);
-                    setPathFocusOnly(false);
-                  }}
+                  onClick={resetFilters}
                 >
                   {t("Clear filters")}
                 </Button>
@@ -4742,7 +6394,19 @@ export function CallGraph({
               <FlowCanvas
                 view={view}
                 layout={renderer === "lanes" ? "lanes" : "layered"}
-                layerOf={layerOf}
+                topicLens={topicLens}
+                activeSwimlanes={activeSwimlanes}
+                swimlaneOf={swimlaneOf}
+                lensHighlightedIds={lensHighlightedIds}
+                diffAddedIds={diffAddedIds}
+                diffChangedIds={diffChangedIds}
+                diffActive={diffActive}
+                researchMatchedIds={researchMatchedIds}
+                activeLineTitle={activeLine?.title ?? null}
+                lensHighlightOnly={lensHighlightOnly}
+                onToggleLensHighlightOnly={() => setLensHighlightOnly((v) => !v)}
+                researchMatchedOnly={researchMatchedOnly}
+                onToggleResearchMatchedOnly={() => setResearchMatchedOnly((v) => !v)}
                 selectedId={selectedId}
                 highlight={highlight}
                 anchors={anchors}
@@ -4757,6 +6421,17 @@ export function CallGraph({
             <G6Canvas
               view={view}
               clustered={clustered}
+              topicLens={topicLens}
+              lensHighlightedIds={lensHighlightedIds}
+              diffAddedIds={diffAddedIds}
+              diffChangedIds={diffChangedIds}
+              diffActive={diffActive}
+              researchMatchedIds={researchMatchedIds}
+              activeLineTitle={activeLine?.title ?? null}
+              lensHighlightOnly={lensHighlightOnly}
+              onToggleLensHighlightOnly={() => setLensHighlightOnly((v) => !v)}
+              researchMatchedOnly={researchMatchedOnly}
+              onToggleResearchMatchedOnly={() => setResearchMatchedOnly((v) => !v)}
               selectedId={selectedId}
               highlight={highlight}
               centerRequest={centerRequest}
@@ -4783,6 +6458,7 @@ export function CallGraph({
                 target={target}
                 lens={topicLens}
                 activeLine={activeLine}
+                businessProjectId={businessProjectId}
                 onSelectLine={onSelectLine}
                 onResearchMutated={onResearchMutated}
                 onLaunchNodeAITask={(prompt, title) => {
@@ -4807,7 +6483,7 @@ export function CallGraph({
                 index={activeFlowIndex}
                 steps={activeSteps}
                 focusOnly={flowFocusOnly}
-                onFocusOnly={setFlowFocusOnly}
+                onFocusOnly={handleFlowFocusOnlyChange}
                 onLocate={locate}
                 onLaunch={() => launch({ flow: activeFlow })}
                 onReport={() => void openReport(activeFlow)}

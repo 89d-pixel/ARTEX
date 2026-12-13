@@ -22,7 +22,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
-import { t } from "@/i18n";
+import { locale, t } from "@/i18n";
 
 import {
   approveVerificationPlan,
@@ -52,6 +52,7 @@ export interface NodeAIWorkbenchProps {
   evidence?: RevlabEvidenceFlags;
   lens: RevlabTopicLens;
   activeLine?: RevlabResearchLine;
+  businessProjectId?: string;
   onSelectLine?: (lineId: string) => void;
   onResearchMutated?: () => void;
   onLaunchNodeAITask?: (prompt: string, title: string) => void;
@@ -65,12 +66,86 @@ const NODE_ACTIONS = [
   { id: "verify", label: "Verification matrix" },
 ] as const;
 
+function actionDisplayLabel(actionId: string): string {
+  const found = NODE_ACTIONS.find((a) => a.id === actionId);
+  return found ? t(found.label) : actionId;
+}
+
+function egressModeLabel(mode?: string): string {
+  const isZh = locale === "zh-CN";
+  switch (mode) {
+    case "allow_external":
+      return isZh ? "允许外部模型" : "Allow External";
+    case "local_only":
+      return isZh ? "仅本地模型" : "Local Only";
+    case "redacted_only":
+    default:
+      return isZh ? "仅脱敏外发" : "Redacted Only";
+  }
+}
+
+const PLAN_STATUS_LABELS: Record<string, [string, string]> = {
+  draft: ["草稿", "Draft"],
+  pending: ["待审批", "Pending Approval"],
+  pending_approval: ["待审批", "Pending Approval"],
+  approved: ["已批准", "Approved"],
+  rejected: ["已拒绝", "Rejected"],
+  running: ["执行中", "Running"],
+  completed: ["已完成", "Completed"],
+  done: ["已完成", "Completed"],
+  failed: ["失败", "Failed"],
+  error: ["失败", "Failed"],
+};
+
+function planStatusLabel(status: string): string {
+  const pair = PLAN_STATUS_LABELS[status.toLowerCase()];
+  if (!pair) return status;
+  return locale === "zh-CN" ? pair[0] : pair[1];
+}
+
+const VERDICT_LABELS: Record<string, [string, string]> = {
+  "client-trust-flaw": ["客户端信任缺陷", "Client Trust Flaw"],
+  "stability-logic-bug": ["稳定性/逻辑缺陷", "Stability / Logic Bug"],
+  "server-enforced": ["服务端强校验", "Server Enforced"],
+  server_authoritative: ["服务端强校验", "Server Enforced"],
+  "server-authoritative": ["服务端强校验", "Server Enforced"],
+  "protection-triggered": ["触发防护机制", "Protection Triggered"],
+  protection_triggered: ["触发防护机制", "Protection Triggered"],
+  "protection-blocked": ["触发防护机制", "Protection Triggered"],
+  inconclusive: ["结论未定", "Inconclusive"],
+  pass: ["验证通过", "Verified"],
+  verified: ["验证通过", "Verified"],
+};
+
+function verdictLabel(verdict: string): string {
+  const pair = VERDICT_LABELS[verdict.toLowerCase()];
+  if (!pair) return verdict;
+  return locale === "zh-CN" ? pair[0] : pair[1];
+}
+
+const RESTORE_STATUS_LABELS: Record<string, [string, string]> = {
+  restored: ["环境已恢复", "Restored"],
+  ok: ["环境已恢复", "Restored"],
+  verified: ["环境已恢复", "Restored"],
+  failed: ["恢复失败", "Restore Failed"],
+  pending: ["待确认恢复", "Restore Pending"],
+  unverified: ["待确认恢复", "Restore Pending"],
+};
+
+function restoreStatusLabel(status: string): string {
+  const isZh = locale === "zh-CN";
+  const pair = RESTORE_STATUS_LABELS[status.toLowerCase()];
+  if (pair) return isZh ? pair[0] : pair[1];
+  return isZh ? `恢复状态：${status}` : `restore=${status}`;
+}
+
 export function NodeAIWorkbench({
   target,
   node,
   evidence,
   lens,
   activeLine,
+  businessProjectId,
   onSelectLine,
   onResearchMutated,
   onLaunchNodeAITask,
@@ -101,6 +176,10 @@ export function NodeAIWorkbench({
   const ctxReqSeqRef = React.useRef(0);
   const planReqSeqRef = React.useRef(0);
   const mountedRef = React.useRef(true);
+  const selectedActionRef = React.useRef(selectedAction);
+  selectedActionRef.current = selectedAction;
+  const promptInputRef = React.useRef(promptInput);
+  promptInputRef.current = promptInput;
 
   React.useEffect(() => {
     mountedRef.current = true;
@@ -163,32 +242,42 @@ export function NodeAIWorkbench({
 
   const nodeDisplayName = node.semantic_name || node.label || node.symbol || node.id;
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reset plan drafts only when target or node changes.
   React.useEffect(() => {
-    setAiContext(null);
     setPlans([]);
     setRenameDraft(node.semantic_name || "");
     setPlanTitle(`${node.semantic_name || node.label || node.id} ${t("verification")}`);
-    void refreshContext("explain", "");
     void refreshPlans();
-  }, [target.id, node.id, activeLine?.id, lens]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [target.id, node.id]);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: refresh AI context with latest action/prompt refs when node, line or lens changes.
+  React.useEffect(() => {
+    setAiContext(null);
+    void refreshContext(selectedActionRef.current, promptInputRef.current);
+  }, [target.id, node.id, activeLine?.id, lens]);
 
   const handleSaveNoteToActiveLine = async () => {
     setBusy(true);
     try {
       let lineId = activeLine?.id;
       if (!lineId) {
-        const created = await createResearchLine(target.id, { title: t("Main research line") });
+        const created = await createResearchLine(target.id, { title: t("Main research line") }, businessProjectId);
         lineId = created.id;
         onSelectLine?.(created.id);
       }
-      await createResearchEntry(target.id, lineId, {
-        kind: evidence?.conflict ? "conflict" : "hypothesis",
-        title: `[${nodeDisplayName}] ${selectedAction}`,
-        body:
-          promptInput.trim() ||
-          t("Anchored node investigation in {lens} lens.", { lens }),
-        source: node.id,
-      });
+      await createResearchEntry(
+        target.id,
+        lineId,
+        {
+          kind: evidence?.conflict ? "conflict" : "hypothesis",
+          title: `[${nodeDisplayName}] ${actionDisplayLabel(selectedAction)}`,
+          body:
+            promptInput.trim() ||
+            t("Anchored node investigation in {lens} lens.", { lens }),
+          source: node.id,
+        },
+        businessProjectId,
+      );
       toast.success(t("Saved anchored note to active research line"));
       onResearchMutated?.();
     } catch (e) {
@@ -201,16 +290,25 @@ export function NodeAIWorkbench({
   const handleUpgradeToBranch = async () => {
     setBusy(true);
     try {
-      const branch = await createResearchLine(target.id, {
-        title: `${t("Branch")}: ${nodeDisplayName}`,
-        summary: t("Forked from node {node} ({lens})", { node: node.id, lens }),
-      });
-      await createResearchEntry(target.id, branch.id, {
-        kind: "checkpoint",
-        title: t("Branch anchor: {name}", { name: nodeDisplayName }),
-        body: promptInput.trim() || t("Node-scoped investigation branch."),
-        source: node.id,
-      });
+      const branch = await createResearchLine(
+        target.id,
+        {
+          title: `${t("Branch")}: ${nodeDisplayName}`,
+          summary: t("Forked from node {node} ({lens})", { node: node.id, lens }),
+        },
+        businessProjectId,
+      );
+      await createResearchEntry(
+        target.id,
+        branch.id,
+        {
+          kind: "checkpoint",
+          title: t("Branch anchor: {name}", { name: nodeDisplayName }),
+          body: promptInput.trim() || t("Node-scoped investigation branch."),
+          source: node.id,
+        },
+        businessProjectId,
+      );
       onSelectLine?.(branch.id);
       onResearchMutated?.();
       toast.success(t("Created node research branch"));
@@ -257,7 +355,7 @@ export function NodeAIWorkbench({
       });
       setAiContext(fresh);
       if (onLaunchNodeAITask) {
-        onLaunchNodeAITask(fresh.safe_prompt_envelope, `${nodeDisplayName} · ${selectedAction}`);
+        onLaunchNodeAITask(fresh.safe_prompt_envelope, `${nodeDisplayName} · ${actionDisplayLabel(selectedAction)}`);
       } else {
         toast.success(t("Prepared frozen AI context envelope"));
       }
@@ -562,7 +660,7 @@ export function NodeAIWorkbench({
                 <span className="truncate">
                   {t("Egress")}:{" "}
                   <strong className="text-foreground">
-                    {aiContext.policy?.egress_mode ?? aiContext.egress_mode ?? "redacted_only"}
+                    {egressModeLabel(aiContext.policy?.egress_mode ?? aiContext.egress_mode ?? "redacted_only")}
                   </strong>
                 </span>
               </div>
@@ -641,7 +739,7 @@ export function NodeAIWorkbench({
                     <span className="min-w-0 break-words font-medium text-foreground">{p.title}</span>
                     <div className="flex shrink-0 items-center gap-1">
                       <Badge variant="outline" className="h-4 px-1 text-[10px]">
-                        {p.status}
+                        {planStatusLabel(p.status)}
                       </Badge>
                       {p.verdict && (
                         <Badge
@@ -652,7 +750,7 @@ export function NodeAIWorkbench({
                           }
                           className="h-4 px-1 text-[10px]"
                         >
-                          {p.verdict}
+                          {verdictLabel(p.verdict)}
                         </Badge>
                       )}
                     </div>
@@ -660,7 +758,7 @@ export function NodeAIWorkbench({
                   {(p.verdict_summary || (typeof p.results?.summary === "string" ? p.results.summary : "") || p.restore_status) && (
                     <div className="break-words text-[10.5px] text-muted-foreground">
                       {p.verdict_summary || (typeof p.results?.summary === "string" ? p.results.summary : "")}
-                      {p.restore_status ? ` · restore=${p.restore_status}` : ""}
+                      {p.restore_status ? ` · ${restoreStatusLabel(p.restore_status)}` : ""}
                     </div>
                   )}
                   <div className="flex flex-wrap items-center gap-1.5 pt-0.5">

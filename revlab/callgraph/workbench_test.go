@@ -145,12 +145,36 @@ func TestProjectTopicGraphLensesEvidenceConflictsAndGaps(t *testing.T) {
 			t.Fatalf("expected sorted deduplicated seq_numbers [1 2 3], got %v", ev.SeqNumbers)
 		}
 
-		// Verify all 6 GapAnchor reasons are synthesized.
+		// Verify HighlightedNodes & LensCoreNodes match nodes with Highlight == true.
+		hlCount := 0
+		for _, tn := range proj.Nodes {
+			if tn.Highlight {
+				hlCount++
+			}
+		}
+		if proj.Stats.HighlightedNodes != hlCount || proj.Stats.LensCoreNodes != hlCount {
+			t.Fatalf("lens %s: expected highlighted_nodes=%d lens_core_nodes=%d, got %+v", lens, hlCount, hlCount, proj.Stats)
+		}
+
+		// Verify all 6 GapAnchor reasons are synthesized with structured localization hints
+		// and lens-relevant gaps sorted before non-relevant gaps.
 		gapReasons := make(map[string]bool)
+		seenNonRelevant := false
 		for _, gap := range proj.Gaps {
 			gapReasons[gap.Reason] = true
 			if gap.SuggestedAction == "" || gap.Summary == "" {
 				t.Fatalf("gap %+v missing summary/action", gap)
+			}
+			if gap.TemplateKey == "" || gap.SourceLabel == "" {
+				t.Fatalf("gap %+v missing template_key or source_label", gap)
+			}
+			if gap.TemplateKey == "reflection_dispatch" && gap.TargetLabel == "" {
+				t.Fatalf("reflection_dispatch gap %+v missing target_label", gap)
+			}
+			if !gap.LensRelevant {
+				seenNonRelevant = true
+			} else if seenNonRelevant {
+				t.Fatalf("lens %s: lens_relevant gap %+v appeared after non-relevant gap", lens, gap)
 			}
 		}
 		for _, want := range []string{GapPacked, GapReflection, GapAsync, GapPermission, GapTruncated, GapUnobserved} {
@@ -160,7 +184,7 @@ func TestProjectTopicGraphLensesEvidenceConflictsAndGaps(t *testing.T) {
 		}
 	}
 
-	// Verify lens-specific swimlane classification.
+	// Verify lens-specific swimlane classification and gap ordering.
 	secProj := ProjectTopicGraph(g, LensSecurityAudit, reviewed)
 	for _, n := range secProj.Nodes {
 		if n.ID == "ue:APlayer::ServerBuyItem" && n.Swimlane != "server_rpc" {
@@ -172,6 +196,13 @@ func TestProjectTopicGraphLensesEvidenceConflictsAndGaps(t *testing.T) {
 		if n.ID == "jni:libguard.so!Java_com_demo_Auth_nativeCheck" && n.Swimlane != "anti_debug" {
 			t.Fatalf("expected anti_debug node in anti_debug swimlane, got %s", n.Swimlane)
 		}
+	}
+	if len(protProj.Gaps) == 0 || protProj.Gaps[0].Reason != GapPacked || !protProj.Gaps[0].LensRelevant {
+		t.Fatalf("protection-map should prioritize packed gap first, got %+v", protProj.Gaps)
+	}
+	decProj := ProjectTopicGraph(g, LensDecisionFlow, reviewed)
+	if len(decProj.Gaps) == 0 || decProj.Gaps[0].Reason != GapUnobserved || !decProj.Gaps[0].LensRelevant {
+		t.Fatalf("decision-flow should prioritize unobserved gap first, got %+v", decProj.Gaps)
 	}
 
 	// Nil graph safety.

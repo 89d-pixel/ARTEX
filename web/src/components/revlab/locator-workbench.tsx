@@ -805,8 +805,12 @@ export function LocatorWorkbench({ target, onJumpNode, onGraphMutated }: Locator
                   variant="ghost"
                   className="h-7 gap-1 text-xs"
                   onClick={async () => {
-                    await copyText(bridgeScript);
-                    toast.success(t("Copied sync script"));
+                    const ok = await copyText(bridgeScript);
+                    if (ok) {
+                      toast.success(t("Copied sync script"));
+                    } else {
+                      toast.error(t("Clipboard access was blocked"));
+                    }
                   }}
                 >
                   <CopyIcon className="size-3" />

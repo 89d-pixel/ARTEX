@@ -242,59 +242,220 @@ const FALLBACK_CATALOG: RevlabTool[] = [
   },
 ];
 
+function localizedToolPurpose(tool: RevlabTool): string {
+  switch (tool.id) {
+    case "jadx":
+      return t("DEX-to-Java decompilation (with --deobf), class/method graph, string and endpoint extraction via JADX/REA MCP.");
+    case "apktool":
+      return t("Decode APK resources and smali, rebuild AndroidManifest, and repackage patched APKs.");
+    case "aapt2":
+      return t("Dump APK badging, permissions, exported components, SDK versions, and sign rebuilt APKs.");
+    case "androguard":
+      return t("Programmatic DEX analysis: cross-references, method call graph, certificate and manifest parsing.");
+    case "apkid":
+      return t("Fingerprint Android compilers, packers (jiagu/secneo/bangcle), obfuscators, and anti-VM/anti-debug guards.");
+    case "apkinspector":
+      return t("Inspect ZIP tampering, APK v1/v2/v3 signatures, and modified manifest headers.");
+    case "dex2jar":
+      return t("Convert DEX to JAR for bytecode-level inspection when Java decompilation fails.");
+    case "class-dump":
+      return t("Recover Objective-C class/protocol/method declarations and Swift type metadata from Mach-O binaries.");
+    case "ipsw":
+      return t("Parse IPA, Info.plist and entitlements; extract dyld_shared_cache and dump Mach-O/Swift metadata.");
+    case "otool-nm":
+      return t("Inspect Mach-O load commands, cryptid, linked dylibs, symbols, and fat-binary slices on macOS.");
+    case "ida":
+      return t("Headless batch analysis via idalib/idat and interactive queries via ida-mcp on local IDA Pro + Hex-Rays.");
+    case "ghidra":
+      return t("Decompile native binaries, resolve JNI_OnLoad/exports, rank attack surface, and export native call graphs.");
+    case "neverd":
+      return t("High-speed native C++ binary engine: fast annotated disassembly, C/Rust decompilation, CFG/call graph extraction, and string/import analysis.");
+    case "radare2":
+      return t("Scriptable disassembly, ESIL analysis, binary diffing, and CFG export via radare2 / Rizin.");
+    case "yara":
+      return t("Signature scanning for crypto constants, packers, VMProtect/OLLVM patterns, and malware rules.");
+    case "lief":
+      return t("Parse and instrument ELF, PE, and Mach-O headers, sections, imports/exports, and relocations.");
+    case "hopper":
+      return t("macOS/iOS Objective-C and Swift Mach-O decompilation fallback via Hopper.");
+    case "goomba":
+      return t("Simplify Mixed Boolean-Arithmetic (MBA) expressions inside the Hex-Rays decompiler (IDA Pro 9.5).");
+    case "d810-ng":
+      return t("IDA Hex-Rays microcode plugin that unflattens OLLVM CFF, eliminates opaque predicates, and simplifies MBA with Z3.");
+    case "msynth":
+      return t("AST-based Mixed Boolean-Arithmetic expression synthesis and simplification using pre-computed oracles.");
+    case "triton":
+      return t("Dynamic binary analysis, taint tracking, symbolic execution, and LLVM-IR lifting for trace-based VM devirtualization.");
+    case "angr":
+      return t("Symbolic execution and CFG recovery for ARM64/x86_64 binaries; resolves OLLVM dispatchers and opaque predicates via Z3.");
+    case "miasm":
+      return t("Python IR lifting, symbolic execution, and custom VM bytecode handler analysis/devirtualization scripting.");
+    case "vtil":
+      return t("Compiler optimization IR designed for lifting and devirtualizing virtualized native code (stack/register folding, DCE).");
+    case "novmp":
+      return t("VTIL-powered static devirtualizer for VMProtect 3.x x64 binaries: lifts VM handlers to optimized IR and native CFG.");
+    case "z3":
+      return t("SMT constraint solver backing opaque-predicate resolution, MBA equivalence checking, and check inversion.");
+    case "simplify":
+      return t("Dalvik VM virtual execution deobfuscator: decrypts DEX strings, resolves reflection, and folds obfuscated constants.");
+    case "de4dot":
+      return t("Deobfuscate and unpack .NET assemblies (Windows PE apps and Unity Mono DLLs).");
+    case "webcrack":
+      return t("JavaScript AST deobfuscator and bundler unpacker for obfuscator.io, Webpack, hybrid WebView, and Electron bundles.");
+    case "unidbg":
+      return t("Emulate Android JNI .so (and experimental iOS) libraries with JNI/syscall shims to run or trace protected crypto without a device.");
+    case "unicorn":
+      return t("Emulate isolated ARM/ARM64/x86/x64 functions (crypto, string-mangling, anti-debug) without a physical device.");
+    case "qiling":
+      return t("Full binary emulation with a faked OS layer running inside a sandbox container.");
+    case "frida":
+      return t("Attach/spawn instrumentation: hook Java/Obj-C/Swift/native/PE methods, log args/returns/stacks, and feed Stalker traces.");
+    case "objection":
+      return t("Frida-backed runtime exploration (SSL pinning bypass, class enumeration, keystore/keychain dump).");
+    case "adb":
+      return t("Install/launch/pull APKs, inspect logcat, and execute am/pm/dumpsys commands on connected Android emulators or USB devices.");
+    case "uiautomator2":
+      return t("Drive and scrape Android UI trees to automatically walk screens and reach guarded code paths.");
+    case "scrcpy":
+      return t("Low-latency screen mirror and touch/key injection powering the live device view.");
+    case "pymobiledevice3":
+      return t("Cross-platform iOS USB pairing, IPA install, syslog, DDI mount, and screenshots over usbmuxd.");
+    case "lldb":
+      return t("Hardware/software breakpoints, register inspection, and remote debugserver stepping on macOS and jailbroken iOS.");
+    case "x64dbg":
+      return t("Interactive and scripted x86/x64 Windows PE debugging, Scylla IAT dump, hardware breakpoints, and trace export.");
+    case "windbg":
+      return t("Headless Windows user-mode and crash-dump debugging with symbol resolution via WinDbg / CDB.");
+    case "upx":
+      return t("Detect and unpack standard or modified UPX-packed ELF, PE, and Mach-O binaries.");
+    case "frida-dexdump":
+      return t("Dump decrypted DEX files from runtime memory to defeat Android packers and shells.");
+    case "frida-ios-dump":
+      return t("Decrypt App Store FairPlay Mach-O (cryptid=1->0) from memory on a jailbroken iOS device.");
+    case "blutter":
+      return t("Reconstruct Dart/Flutter symbols, object pools, and IDA scripts from libapp.so / App.framework AOT snapshots.");
+    case "il2cppdumper":
+      return t("Recover C# metadata, dummy DLLs, and IDA/Ghidra method scripts from Unity IL2CPP global-metadata and binaries.");
+    case "mumu":
+      return t("Primary ARM64/x86_64 Android emulator on macOS and Windows with writable rootfs for CA/Frida.");
+    case "ldplayer":
+      return t("Windows Android emulator automation via dnconsole.exe (boot, snapshot, ADB port, root).");
+    case "avd":
+      return t("Boot and snapshot local Android Studio AVDs (Apple Silicon HVF on macOS, WHPX on Windows).");
+    case "redroid":
+      return t("Containerized Android on Linux servers for disposable, scalable dynamic analysis runs.");
+    case "corellium":
+      return t("Commercial cloud virtual iOS/Android devices via API when no jailbroken hardware is attached.");
+    case "artex-mitm":
+      return t("Route device traffic through the native :8788 MITM recording proxy, install CA, and bind captured exchanges to evidence.");
+    default:
+      return tool.purpose;
+  }
+}
+
+function localizedDeobfTier(tier: DeobfTier): { title: string; targets: string; output: string } {
+  switch (tier.level) {
+    case "L1":
+      return {
+        title: t("Symbol / String / AST"),
+        targets: t("ProGuard/R8, DEX string encryption & reflection, .NET/Unity Mono, JS obfuscator.io / Webpack"),
+        output: t("Readable source, plaintext strings & API endpoints"),
+      };
+    case "L2":
+      return {
+        title: t("Control Flow & MBA (OLLVM)"),
+        targets: t("OLLVM fla (CFF), bcf (bogus CFG), sub, opaque predicates, Mixed Boolean-Arithmetic (MBA)"),
+        output: t("Recovered CFG & clean Hex-Rays pseudocode"),
+      };
+    case "L3":
+      return {
+        title: t("VM / VMP Devirtualization"),
+        targets: t("VMProtect 3.x (x64), custom ARM64 native VMP, JS-VMP"),
+        output: t("Devirtualized IR / native CFG or runnable verification script"),
+      };
+  }
+}
+
+function toolClassLabel(cls: RevlabToolClass): string {
+  switch (cls) {
+    case "static":
+      return t("Static");
+    case "deobfuscate":
+      return t("Deobf / VM");
+    case "emulation":
+      return t("Emulation");
+    case "dynamic":
+      return t("Dynamic");
+    case "unpack":
+      return t("Unpack");
+    case "provisioning":
+      return t("Provisioning");
+    case "network":
+      return t("Network");
+  }
+}
+
+function toolPlaneLabel(plane: RevlabExecutionPlane): string {
+  switch (plane) {
+    case "sandbox_mcp":
+      return t("Sandbox MCP");
+    case "host_daemon":
+      return t("Host Daemon");
+    case "sidecar":
+      return t("Sidecar");
+  }
+}
+
 const PLANE_META: Record<
   RevlabExecutionPlane,
-  { label: string; badge: string; icon: React.ComponentType<{ className?: string }> }
+  { badge: string; icon: React.ComponentType<{ className?: string }> }
 > = {
   sandbox_mcp: {
-    label: "Sandbox MCP",
     badge: "bg-sky-500/15 text-sky-700 dark:text-sky-300",
     icon: BoxIcon,
   },
   host_daemon: {
-    label: "Host Daemon",
     badge: "bg-violet-500/15 text-violet-700 dark:text-violet-300",
     icon: ServerIcon,
   },
   sidecar: {
-    label: "Sidecar",
     badge: "bg-teal-500/15 text-teal-700 dark:text-teal-300",
     icon: LayersIcon,
   },
 };
 
-const CLASS_META: Record<RevlabToolClass, { label: string; color: string }> = {
-  static: { label: "Static", color: "bg-slate-500/15 text-slate-700 dark:text-slate-300" },
-  deobfuscate: { label: "Deobf / VM", color: "bg-purple-500/15 text-purple-700 dark:text-purple-300" },
-  emulation: { label: "Emulation", color: "bg-indigo-500/15 text-indigo-700 dark:text-indigo-300" },
-  dynamic: { label: "Dynamic", color: "bg-orange-500/15 text-orange-700 dark:text-orange-300" },
-  unpack: { label: "Unpack", color: "bg-rose-500/15 text-rose-700 dark:text-rose-300" },
-  provisioning: { label: "Provisioning", color: "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300" },
-  network: { label: "Network", color: "bg-cyan-500/15 text-cyan-700 dark:text-cyan-300" },
+const CLASS_META: Record<RevlabToolClass, { color: string }> = {
+  static: { color: "bg-slate-500/15 text-slate-700 dark:text-slate-300" },
+  deobfuscate: { color: "bg-purple-500/15 text-purple-700 dark:text-purple-300" },
+  emulation: { color: "bg-indigo-500/15 text-indigo-700 dark:text-indigo-300" },
+  dynamic: { color: "bg-orange-500/15 text-orange-700 dark:text-orange-300" },
+  unpack: { color: "bg-rose-500/15 text-rose-700 dark:text-rose-300" },
+  provisioning: { color: "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300" },
+  network: { color: "bg-cyan-500/15 text-cyan-700 dark:text-cyan-300" },
 };
 
-const PLANE_FILTERS: Array<{ value: RevlabExecutionPlane | "all"; label: string }> = [
-  { value: "all", label: "All Planes" },
-  { value: "sandbox_mcp", label: "sandbox_mcp" },
-  { value: "host_daemon", label: "host_daemon" },
-  { value: "sidecar", label: "sidecar" },
+const PLANE_FILTERS: Array<{ value: RevlabExecutionPlane | "all"; label: () => string }> = [
+  { value: "all", label: () => t("All Planes") },
+  { value: "sandbox_mcp", label: () => t("Sandbox MCP") },
+  { value: "host_daemon", label: () => t("Host Daemon") },
+  { value: "sidecar", label: () => t("Sidecar") },
 ];
 
-const CLASS_FILTERS: Array<{ value: RevlabToolClass | "all"; label: string }> = [
-  { value: "all", label: "All Classes" },
-  { value: "static", label: "static" },
-  { value: "deobfuscate", label: "deobfuscate" },
-  { value: "emulation", label: "emulation" },
-  { value: "dynamic", label: "dynamic" },
-  { value: "unpack", label: "unpack" },
-  { value: "provisioning", label: "provisioning" },
-  { value: "network", label: "network" },
+const CLASS_FILTERS: Array<{ value: RevlabToolClass | "all"; label: () => string }> = [
+  { value: "all", label: () => t("All Classes") },
+  { value: "static", label: () => t("Static") },
+  { value: "deobfuscate", label: () => t("Deobf / VM") },
+  { value: "emulation", label: () => t("Emulation") },
+  { value: "dynamic", label: () => t("Dynamic") },
+  { value: "unpack", label: () => t("Unpack") },
+  { value: "provisioning", label: () => t("Provisioning") },
+  { value: "network", label: () => t("Network") },
 ];
 
-const APPROVAL_FILTERS: Array<{ value: RevlabToolApprovalTier | "all"; label: string }> = [
-  { value: "all", label: "All Approvals" },
-  { value: "read_only", label: "read_only (allow)" },
-  { value: "mutating", label: "mutating (ask)" },
+const APPROVAL_FILTERS: Array<{ value: RevlabToolApprovalTier | "all"; label: () => string }> = [
+  { value: "all", label: () => t("All Approvals") },
+  { value: "read_only", label: () => t("Read-only (auto-allow)") },
+  { value: "mutating", label: () => t("Mutating (approval required)") },
 ];
 
 export function ToolkitPanel({ tools, hosts = [], loading = false, className }: ToolkitPanelProps) {
@@ -335,8 +496,7 @@ export function ToolkitPanel({ tools, hosts = [], loading = false, className }: 
       if (approval !== "all" && item.approval !== approval) return false;
       if (activeTierToolIds && !activeTierToolIds.has(item.id)) return false;
       if (q) {
-        const hay =
-          `${item.id} ${item.name} ${item.purpose} ${item.skill ?? ""} ${item.platforms.join(" ")}`.toLowerCase();
+        const hay = `${item.id} ${item.name} ${item.purpose} ${localizedToolPurpose(item)} ${item.skill ?? ""} ${item.platforms.join(" ")}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -374,6 +534,7 @@ export function ToolkitPanel({ tools, hosts = [], loading = false, className }: 
           {DEOBF_MATRIX.map((tier) => {
             const selected = activeTier === tier.level;
             const onlineReady = tier.toolIds.filter((id) => detectedHostMap.has(id)).length;
+            const locTier = localizedDeobfTier(tier);
             return (
               <button
                 key={tier.level}
@@ -388,17 +549,17 @@ export function ToolkitPanel({ tools, hosts = [], loading = false, className }: 
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <Badge className={cn("font-mono text-xs", tier.badgeClass)}>{tier.level}</Badge>
-                    <span className="text-xs font-semibold">{tier.title}</span>
+                    <span className="text-xs font-semibold">{locTier.title}</span>
                   </div>
                   {onlineReady > 0 && (
                     <span className="inline-flex items-center gap-1 font-mono text-[10px] text-emerald-600 dark:text-emerald-400">
                       <CheckCircle2Icon className="size-3" />
-                      {onlineReady} host-ready
+                      {t("{count} host-ready", { count: onlineReady })}
                     </span>
                   )}
                 </div>
                 <p className="text-[11px] text-muted-foreground">
-                  <span className="font-medium text-foreground">{t("Targets")}:</span> {tier.targets}
+                  <span className="font-medium text-foreground">{t("Targets")}:</span> {locTier.targets}
                 </p>
                 <p className="font-mono text-[11px] leading-relaxed text-muted-foreground">{tier.pipeline}</p>
                 <div className="mt-auto flex flex-wrap gap-1 pt-1">
@@ -464,10 +625,10 @@ export function ToolkitPanel({ tools, hosts = [], loading = false, className }: 
                 key={f.value}
                 size="xs"
                 variant={plane === f.value ? "default" : "outline"}
-                className="font-mono text-[11px]"
+                className="text-[11px]"
                 onClick={() => setPlane(f.value)}
               >
-                {f.label}
+                {f.label()}
               </Button>
             ))}
           </div>
@@ -479,10 +640,10 @@ export function ToolkitPanel({ tools, hosts = [], loading = false, className }: 
                 key={f.value}
                 size="xs"
                 variant={approval === f.value ? "default" : "outline"}
-                className="font-mono text-[11px]"
+                className="text-[11px]"
                 onClick={() => setApproval(f.value)}
               >
-                {f.label}
+                {f.label()}
               </Button>
             ))}
           </div>
@@ -496,10 +657,10 @@ export function ToolkitPanel({ tools, hosts = [], loading = false, className }: 
               key={f.value}
               size="xs"
               variant={toolClass === f.value ? "secondary" : "ghost"}
-              className={cn("font-mono text-[11px]", toolClass === f.value && "ring-1 ring-border")}
+              className={cn("text-[11px]", toolClass === f.value && "ring-1 ring-border")}
               onClick={() => setToolClass(f.value)}
             >
-              {f.label}
+              {f.label()}
             </Button>
           ))}
         </div>
@@ -540,22 +701,22 @@ export function ToolkitPanel({ tools, hosts = [], loading = false, className }: 
                     {tool.approval === "mutating" ? (
                       <Badge className="shrink-0 gap-1 bg-amber-500/15 text-amber-700 dark:text-amber-300">
                         <ShieldQuestionIcon className="size-3" />
-                        ask
+                        {t("Approval required")}
                       </Badge>
                     ) : (
                       <Badge variant="outline" className="shrink-0 gap-1 text-emerald-700 dark:text-emerald-400">
                         <ShieldCheckIcon className="size-3" />
-                        allow
+                        {t("Auto-allow")}
                       </Badge>
                     )}
                   </div>
 
                   <div className="mt-2 flex flex-wrap gap-1.5">
-                    <Badge className={cn("h-5 gap-1 font-mono text-[10px]", planeMeta.badge)}>
+                    <Badge className={cn("h-5 gap-1 text-[10px]", planeMeta.badge)}>
                       <PlaneIcon className="size-2.5" />
-                      {tool.plane}
+                      {toolPlaneLabel(tool.plane)}
                     </Badge>
-                    <Badge className={cn("h-5 font-mono text-[10px]", classMeta.color)}>{classMeta.label}</Badge>
+                    <Badge className={cn("h-5 text-[10px]", classMeta.color)}>{toolClassLabel(tool.class)}</Badge>
                     {onlineHosts.length > 0 && (
                       <Badge className="h-5 gap-1 bg-emerald-500/15 font-mono text-[10px] text-emerald-700 dark:text-emerald-300">
                         <CheckCircle2Icon className="size-2.5" />
@@ -566,7 +727,7 @@ export function ToolkitPanel({ tools, hosts = [], loading = false, className }: 
                 </CardHeader>
 
                 <CardContent className="flex flex-1 flex-col justify-between gap-2.5 pt-0">
-                  <p className="text-xs leading-relaxed text-muted-foreground">{tool.purpose}</p>
+                  <p className="text-xs leading-relaxed text-muted-foreground">{localizedToolPurpose(tool)}</p>
 
                   <div className="space-y-1.5 border-t pt-2">
                     <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] text-muted-foreground">

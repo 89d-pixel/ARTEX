@@ -75,12 +75,15 @@ type EvidenceFlags struct {
 
 // GapReason enumerates explicit break/blind-spot categories on the graph.
 const (
-	GapPacked     = "packed"
-	GapReflection = "reflection"
-	GapAsync      = "async"
-	GapPermission = "permission"
-	GapTruncated  = "truncated"
-	GapUnobserved = "unobserved"
+	GapPacked         = "packed"
+	GapReflection     = "reflection"
+	GapAsync          = "async"
+	GapPermission     = "permission"
+	GapTruncated      = "truncated"
+	GapUnobserved     = "unobserved"
+	GapNativeBoundary = "native_boundary"
+	GapServerBoundary = "server_boundary"
+	GapObfuscated     = "obfuscated"
 )
 
 // GapAnchor represents an explicit, actionable discontinuity or blind spot in
@@ -89,9 +92,13 @@ const (
 type GapAnchor struct {
 	ID              string `json:"id"`
 	AnchorNodeID    string `json:"anchor_node_id"`
-	Reason          string `json:"reason"` // packed | reflection | async | permission | truncated | unobserved
+	Reason          string `json:"reason"` // packed | reflection | async | permission | truncated | unobserved | native_boundary | server_boundary | obfuscated
 	Summary         string `json:"summary"`
 	SuggestedAction string `json:"suggested_action"`
+	SourceLabel     string `json:"source_label,omitempty"`
+	TargetLabel     string `json:"target_label,omitempty"`
+	TemplateKey     string `json:"template_key,omitempty"`
+	LensRelevant    bool   `json:"lens_relevant"`
 }
 
 // TopicNode is a graph node enriched with swimlane placement, granularity,
@@ -128,6 +135,8 @@ type TopicStats struct {
 	ConflictNodes        int `json:"conflict_nodes"`
 	ConflictEdges        int `json:"conflict_edges"`
 	GapCount             int `json:"gap_count"`
+	HighlightedNodes     int `json:"highlighted_nodes"`
+	LensCoreNodes        int `json:"lens_core_nodes"`
 }
 
 // TopicProjection is the output of ProjectTopicGraph for a specific TopicLens.
@@ -251,8 +260,9 @@ func ProjectTopicGraph(g *Graph, lens TopicLens, reviewedSymbols map[string]bool
 
 	// Build TopicNodes with swimlanes, lens relevance, and evidence flags.
 	topicNodes := make([]TopicNode, 0, len(rawNodes))
+	topicNodeByID := make(map[string]TopicNode, len(rawNodes))
 	gapMap := make(map[string]GapAnchor)
-	addGap := func(anchorID, reason, summary, action string) {
+	addGap := func(anchorID, reason, summary, action, templateKey, sourceLabel, targetLabel string) {
 		id := fmt.Sprintf("gap:%s:%s", reason, anchorID)
 		if _, exists := gapMap[id]; exists {
 			return
@@ -263,6 +273,9 @@ func ProjectTopicGraph(g *Graph, lens TopicLens, reviewedSymbols map[string]bool
 			Reason:          reason,
 			Summary:         summary,
 			SuggestedAction: action,
+			SourceLabel:     sourceLabel,
+			TargetLabel:     targetLabel,
+			TemplateKey:     templateKey,
 		}
 	}
 
@@ -289,7 +302,12 @@ func ProjectTopicGraph(g *Graph, lens TopicLens, reviewedSymbols map[string]bool
 			Highlight:    rel >= 0.7 || ev.Conflict,
 		}
 		topicNodes = append(topicNodes, tn)
+		topicNodeByID[n.ID] = tn
 
+		if tn.Highlight {
+			stats.HighlightedNodes++
+			stats.LensCoreNodes++
+		}
 		if ev.StaticFact {
 			stats.StaticFactNodes++
 		}
@@ -313,20 +331,43 @@ func ProjectTopicGraph(g *Graph, lens TopicLens, reviewedSymbols map[string]bool
 	// Also detect reflection gaps on edges.
 	for _, e := range rawEdges {
 		if e.Kind == EdgeReflect {
+			srcLabel := e.SrcID
+			if sn, ok := nodeByID[e.SrcID]; ok {
+				srcLabel = nodeDisplayName(sn)
+			}
+			dstLabel := e.DstID
+			if dn, ok := nodeByID[e.DstID]; ok {
+				dstLabel = nodeDisplayName(dn)
+			}
 			addGap(
 				e.SrcID,
 				GapReflection,
 				fmt.Sprintf("Reflective dispatch from %s to %s may hide additional runtime targets", e.SrcID, e.DstID),
 				"Attach Frida reflection/ClassLoader trace or run action-diff capture to enumerate dynamic targets",
+				"reflection_dispatch",
+				srcLabel,
+				dstLabel,
 			)
 		}
 	}
 
 	gaps := make([]GapAnchor, 0, len(gapMap))
 	for _, gap := range gapMap {
+		tn, hasNode := topicNodeByID[gap.AnchorNodeID]
+		gap.LensRelevant = isGapRelevantForLens(gap, tn, hasNode, lens)
 		gaps = append(gaps, gap)
 	}
-	sort.Slice(gaps, func(i, j int) bool { return gaps[i].ID < gaps[j].ID })
+	sort.Slice(gaps, func(i, j int) bool {
+		if gaps[i].LensRelevant != gaps[j].LensRelevant {
+			return gaps[i].LensRelevant
+		}
+		pi := gapPriorityForLens(gaps[i].Reason, lens)
+		pj := gapPriorityForLens(gaps[j].Reason, lens)
+		if pi != pj {
+			return pi < pj
+		}
+		return gaps[i].ID < gaps[j].ID
+	})
 
 	stats.TotalNodes = len(topicNodes)
 	stats.TotalEdges = len(topicEdges)
@@ -565,12 +606,120 @@ func classifyNodeForLens(n Node, layer NodeLayer, lens TopicLens) (swimlane stri
 	return string(layer), 0.5
 }
 
+func isGapRelevantForLens(gap GapAnchor, tn TopicNode, hasNode bool, lens TopicLens) bool {
+	switch lens {
+	case LensProtectionMap:
+		if gap.Reason == GapPacked || gap.Reason == GapPermission || gap.Reason == GapObfuscated {
+			return true
+		}
+		return hasNode && tn.Highlight && (tn.Swimlane == "anti_debug" || tn.Swimlane == "anti_hook" || tn.Swimlane == "packer_vm" || tn.Swimlane == "integrity_sink")
+	case LensDecisionFlow:
+		if gap.Reason == GapUnobserved || gap.Reason == GapAsync {
+			return true
+		}
+		return hasNode && tn.Highlight && (tn.Swimlane == "guard_check" || tn.Swimlane == "decision_core" || tn.Swimlane == "outcome_sink")
+	case LensSecurityAudit:
+		if gap.Reason == GapServerBoundary || gap.Reason == GapReflection || gap.Reason == GapUnobserved || gap.Reason == GapPermission {
+			return true
+		}
+		return hasNode && tn.Highlight && (tn.Swimlane == "server_rpc" || tn.Swimlane == "auth_boundary" || tn.Swimlane == "high_risk_sink" || tn.Swimlane == "privilege_native")
+	default:
+		if gap.Reason == GapReflection || gap.Reason == GapUnobserved || gap.Reason == GapNativeBoundary || gap.Reason == GapAsync {
+			return true
+		}
+		return hasNode && tn.Highlight
+	}
+}
+
+func gapPriorityForLens(reason string, lens TopicLens) int {
+	switch lens {
+	case LensProtectionMap:
+		switch reason {
+		case GapPacked:
+			return 0
+		case GapObfuscated:
+			return 1
+		case GapPermission:
+			return 2
+		case GapReflection:
+			return 3
+		case GapUnobserved:
+			return 4
+		case GapNativeBoundary:
+			return 5
+		case GapAsync:
+			return 6
+		case GapTruncated:
+			return 7
+		default:
+			return 8
+		}
+	case LensDecisionFlow:
+		switch reason {
+		case GapUnobserved:
+			return 0
+		case GapAsync:
+			return 1
+		case GapReflection:
+			return 2
+		case GapServerBoundary:
+			return 3
+		case GapTruncated:
+			return 4
+		case GapNativeBoundary:
+			return 5
+		case GapPacked:
+			return 6
+		default:
+			return 7
+		}
+	case LensSecurityAudit:
+		switch reason {
+		case GapServerBoundary:
+			return 0
+		case GapReflection:
+			return 1
+		case GapUnobserved:
+			return 2
+		case GapPermission:
+			return 3
+		case GapNativeBoundary:
+			return 4
+		case GapPacked:
+			return 5
+		case GapAsync:
+			return 6
+		default:
+			return 7
+		}
+	default:
+		switch reason {
+		case GapReflection:
+			return 0
+		case GapUnobserved:
+			return 1
+		case GapNativeBoundary:
+			return 2
+		case GapAsync:
+			return 3
+		case GapPacked:
+			return 4
+		case GapTruncated:
+			return 5
+		case GapPermission:
+			return 6
+		default:
+			return 7
+		}
+	}
+}
+
 func detectNodeGaps(
 	n Node,
 	layer NodeLayer,
 	outEdges []Edge,
 	graphHasDynamic bool,
-	addGap func(anchorID, reason, summary, action string),
+	addGap func(anchorID, reason, summary, action, templateKey, sourceLabel, targetLabel string),
 ) {
 	blob := strings.ToLower(strings.Join([]string{
 		n.ID,
@@ -580,6 +729,7 @@ func detectNodeGaps(
 		strings.Join(metaStrings(n.Meta, "static_evidence"), " "),
 		strings.Join(metaStrings(n.Meta, "indicators"), " "),
 	}, " "))
+	label := nodeDisplayName(n)
 
 	// 1. Packed boundary without runtime dump recovery.
 	if (metaBool(n.Meta, "is_packed") || containsAny(blob, "packer:", "upx", "vmprotect", "themida", "jiagu", "bangcle", "secneo", "packed")) &&
@@ -587,8 +737,11 @@ func detectNodeGaps(
 		addGap(
 			n.ID,
 			GapPacked,
-			fmt.Sprintf("Node %s appears packed or protected; static disassembly may be incomplete", nodeDisplayName(n)),
+			fmt.Sprintf("Node %s appears packed or protected; static disassembly may be incomplete", label),
 			"Run spawn-mode dump / memory unpack and call IngestRuntimeDump to recover static symbols",
+			"packed_binary",
+			label,
+			"",
 		)
 	}
 
@@ -598,8 +751,11 @@ func detectNodeGaps(
 		addGap(
 			n.ID,
 			GapReflection,
-			fmt.Sprintf("Node %s uses reflective or dynamic symbol resolution", nodeDisplayName(n)),
+			fmt.Sprintf("Node %s uses reflective or dynamic symbol resolution", label),
 			"Enable Frida dynamic trace or reflection hook to capture resolved callees",
+			"reflection_node",
+			label,
+			"",
 		)
 	}
 
@@ -609,8 +765,11 @@ func detectNodeGaps(
 		addGap(
 			n.ID,
 			GapAsync,
-			fmt.Sprintf("Node %s crosses an asynchronous thread/queue dispatch boundary", nodeDisplayName(n)),
+			fmt.Sprintf("Node %s crosses an asynchronous thread/queue dispatch boundary", label),
 			"Correlate caller and worker via timestamped timeline events or thread-aware packet backtrace",
+			"async_dispatch",
+			label,
+			"",
 		)
 	}
 
@@ -620,8 +779,11 @@ func detectNodeGaps(
 		addGap(
 			n.ID,
 			GapPermission,
-			fmt.Sprintf("Observation at %s was restricted by OS/sandbox permissions", nodeDisplayName(n)),
+			fmt.Sprintf("Observation at %s was restricted by OS/sandbox permissions", label),
 			"Switch to authorized test device or run offline Unicorn boundary emulation",
+			"permission_restricted",
+			label,
+			"",
 		)
 	}
 
@@ -631,8 +793,11 @@ func detectNodeGaps(
 		addGap(
 			n.ID,
 			GapTruncated,
-			fmt.Sprintf("Subgraph expansion around %s was truncated by safety/depth limits", nodeDisplayName(n)),
+			fmt.Sprintf("Subgraph expansion around %s was truncated by safety/depth limits", label),
 			"Run targeted decompiler or local subgraph expansion anchored at this node",
+			"subgraph_truncated",
+			label,
+			"",
 		)
 	}
 
@@ -643,8 +808,11 @@ func detectNodeGaps(
 		addGap(
 			n.ID,
 			GapUnobserved,
-			fmt.Sprintf("Bridge/boundary node %s has static edges but zero runtime observations", nodeDisplayName(n)),
+			fmt.Sprintf("Bridge/boundary node %s has static edges but zero runtime observations", label),
 			"Trigger the target feature with Frida attach/spawn or run action-diff capture to verify execution",
+			"unobserved_bridge",
+			label,
+			"",
 		)
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -645,6 +646,14 @@ func (s *Server) toolNeverDAnalyze(ctx context.Context, rawArgs json.RawMessage)
 	}
 
 	args := []string{action}
+	var mobileTaskDir, mobileOutAbs, mobileOutRel string
+	if action == "mobile" {
+		mobileTaskDir, mobileOutAbs, mobileOutRel, err = s.prepareNeverDMobileOutputDir(a.TaskID, a.RelPath)
+		if err != nil {
+			return mcpErrorResult("prepare neverd mobile output directory: " + err.Error())
+		}
+		args = append(args, "-o", mobileOutAbs)
+	}
 	if action == "disasm" {
 		args = append(args, "--annotate")
 	}
@@ -664,14 +673,133 @@ func (s *Server) toolNeverDAnalyze(ctx context.Context, rawArgs json.RawMessage)
 	if err != nil {
 		return mcpErrorResult("neverd execution failed: " + err.Error())
 	}
-	return mcpJSONResult(map[string]any{
+	payload := map[string]any{
 		"action":      action,
 		"func":        fn,
 		"exit_code":   res.ExitCode,
 		"duration_ms": res.DurationMs,
 		"stdout":      truncateStr(res.Stdout, 32768),
 		"stderr":      truncateStr(res.Stderr, 4096),
+	}
+	if action == "mobile" {
+		payload["output_dir"] = mobileOutRel
+		if res.ExitCode == 0 {
+			payload["extracted_native_libs"] = collectNeverDMobileArtifacts(mobileTaskDir, mobileOutAbs)
+		} else {
+			payload["extracted_native_libs"] = []string{}
+		}
+	}
+	return mcpJSONResult(payload)
+}
+
+const neverdMobileMaxWalkEntries = 500
+
+func sanitizeNeverDMobileStem(relPath string) string {
+	base := filepath.Base(strings.ReplaceAll(strings.TrimSpace(relPath), "\\", "/"))
+	stem := strings.TrimSuffix(base, filepath.Ext(base))
+	var b strings.Builder
+	for _, r := range stem {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	out := strings.Trim(b.String(), "._-")
+	if len(out) > 48 {
+		out = strings.TrimRight(out[:48], "._-")
+	}
+	if out == "" {
+		return "sample"
+	}
+	return out
+}
+
+// prepareNeverDMobileOutputDir ensures <task_workspace>/neverd-mobile exists and
+// returns the resolved task directory plus a guaranteed-non-existing leaf
+// directory path inside it for `neverd mobile -o`.
+func (s *Server) prepareNeverDMobileOutputDir(taskID, relPath string) (taskDir, absDir, relDir string, err error) {
+	if err := validateTaskID(taskID); err != nil {
+		return "", "", "", err
+	}
+	taskDir, err = safeJoin(s.cfg.WorkspaceRoot, taskID)
+	if err != nil {
+		return "", "", "", err
+	}
+	parentDir, err := safeJoin(taskDir, "neverd-mobile")
+	if err != nil {
+		return "", "", "", err
+	}
+	if err := os.MkdirAll(parentDir, 0o750); err != nil {
+		return "", "", "", fmt.Errorf("create neverd-mobile parent dir: %w", err)
+	}
+	// Resolve taskDir after MkdirAll so WalkDir paths share the exact canonical
+	// prefix on platforms where TempDir or WorkspaceRoot traverses a symlink
+	// (e.g. macOS /var -> /private/var).
+	if realTaskDir, rErr := filepath.EvalSymlinks(taskDir); rErr == nil {
+		taskDir = realTaskDir
+	}
+	stem := sanitizeNeverDMobileStem(relPath)
+	for attempt := 0; attempt < 8; attempt++ {
+		leaf := fmt.Sprintf("%s-%d", stem, time.Now().UnixNano())
+		if attempt > 0 {
+			var rnd [4]byte
+			_, _ = rand.Read(rnd[:])
+			leaf += "-" + hex.EncodeToString(rnd[:])
+		}
+		candRel := "neverd-mobile/" + leaf
+		candAbs, err := safeJoin(taskDir, candRel)
+		if err != nil {
+			return "", "", "", err
+		}
+		if _, statErr := os.Lstat(candAbs); errors.Is(statErr, os.ErrNotExist) {
+			return taskDir, candAbs, candRel, nil
+		}
+	}
+	return "", "", "", errors.New("could not allocate unique neverd mobile output directory")
+}
+
+func isNeverDMobileExtractedLib(name string) bool {
+	lower := strings.ToLower(name)
+	switch filepath.Ext(lower) {
+	case ".so", ".dylib", ".dll", ".dex":
+		return true
+	}
+	return strings.Contains(lower, ".so.")
+}
+
+// collectNeverDMobileArtifacts walks a newly populated neverd mobile output
+// directory (bounded to neverdMobileMaxWalkEntries) and returns sorted
+// workspace-relative paths to extracted native/DEX binaries.
+func collectNeverDMobileArtifacts(taskDir, outAbsDir string) []string {
+	libs := make([]string, 0)
+	entries := 0
+	_ = filepath.WalkDir(outAbsDir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if entries >= neverdMobileMaxWalkEntries {
+			return filepath.SkipAll
+		}
+		entries++
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		if d.IsDir() {
+			return nil
+		}
+		if !isNeverDMobileExtractedLib(d.Name()) {
+			return nil
+		}
+		rel, rErr := filepath.Rel(taskDir, p)
+		if rErr != nil || !filepath.IsLocal(rel) {
+			return nil
+		}
+		libs = append(libs, filepath.ToSlash(rel))
+		return nil
 	})
+	sort.Strings(libs)
+	return libs
 }
 
 func (s *Server) toolDeobfRun(ctx context.Context, rawArgs json.RawMessage) MCPToolCallResult {

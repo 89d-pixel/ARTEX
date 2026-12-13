@@ -2978,7 +2978,7 @@ func (s *Server) revlabLaunchTask(w http.ResponseWriter, r *http.Request) {
 			warnings = append(warnings, "device binding not stored: "+err.Error())
 		}
 	}
-	tasks.start(taskID, spec.Description+" "+spec.Goal)
+	tasks.start(taskID, revlabLaunchSeedText(req.Description, req.Goal))
 
 	var taskOut any = map[string]any{"id": taskID}
 	if dto, ok := tasks.dto(taskID); ok {
@@ -3036,6 +3036,9 @@ func revlabBuildLaunchSpec(t revlabstore.TargetRecord, name, desc, goal, rel, de
 		"分析结论用 revlab_callgraph_upsert 实时回写（flows[].steps 传字符串数组），关键事实/检查点用 revlab_research_append 记入研究线。"+
 		"Native 汇编/反编译可优先使用 hostd 的 revlab_neverd_analyze（高速 disasm/decompile/funcs/callgraph）配合 IDA/Ghidra；"+
 		"需要设备操作、Frida/动态调试或 revlab-static 容器工具时，先执行 Skill(\"revlab-hybrid-orchestrator\") 或用 ToolSearch 解锁 revlab-hostd 与 revlab-static 工具。", t.ID)
+	b.WriteString("\n\n[路径规则]\n" +
+		"- 内置文件工具（LS、Read、Write、Grep、Glob）以当前 intent 目录为根，始终传相对路径（如 `.`、`work/...`），绝不要传 `/workspace/...`。\n" +
+		"- `Bash` 使用 `/workspace/...`；`revlab-hostd` MCP 工具的 `rel_path` 传任务根相对路径（如 `" + rel + "` 或 `i36/work/...`，服务端会自动从任务工作区同步）。")
 
 	goal = revlabCleanText(strings.TrimSpace(goal), revlabMaxTaskGoalBytes)
 	if goal == "" {
@@ -3048,6 +3051,18 @@ func revlabBuildLaunchSpec(t revlabstore.TargetRecord, name, desc, goal, rel, de
 		goal += " [targetless]"
 	}
 	return revlabTaskSpec{Name: name, Description: b.String(), Goal: goal}
+}
+
+// revlabLaunchSeedText extracts only an explicit http(s):// web target URL from
+// caller-supplied launch text so RevLab sample metadata (ADB device serials like
+// 127.0.0.1:26624, Android package names, or APK filenames) is never seeded as
+// an HTTP web target site.
+func revlabLaunchSeedText(desc, goal string) string {
+	combined := strings.TrimSpace(desc + " " + goal)
+	if m := reURL.FindString(combined); m != "" {
+		return trimURLTail(m)
+	}
+	return ""
 }
 
 // revlabTargetTasks lists the ARTEX tasks attributed to a project with live

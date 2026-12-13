@@ -759,8 +759,15 @@ export async function downloadCACert(): Promise<void> {
 
 // ---------- Research workspace (goal, lines, evidence entries, snapshot import) ----------
 
-export async function getProjectResearch(targetId: string): Promise<RevlabResearchWorkspace> {
-  const res = await revlabJson<Partial<RevlabResearchWorkspace> | null>(`/targets/${enc(targetId)}/research`);
+function researchProjectQuery(projectId?: string): string {
+  const pid = projectId?.trim();
+  return pid ? `?project_id=${enc(pid)}` : "";
+}
+
+export async function getProjectResearch(targetId: string, projectId?: string): Promise<RevlabResearchWorkspace> {
+  const res = await revlabJson<Partial<RevlabResearchWorkspace> | null>(
+    `/targets/${enc(targetId)}/research${researchProjectQuery(projectId)}`,
+  );
   return {
     target_id: res?.target_id ?? targetId,
     research_goal: typeof res?.research_goal === "string" ? res.research_goal : "",
@@ -785,12 +792,23 @@ export async function updateProjectResearchGoal(
 
 export async function createResearchLine(
   targetId: string,
-  input: { title: string; summary?: string; status?: RevlabResearchLineStatus },
+  input: { title: string; summary?: string; status?: RevlabResearchLineStatus; project_id?: string },
+  projectId?: string,
 ): Promise<RevlabResearchLine> {
-  const line = await revlabJson<RevlabResearchLine>(`/targets/${enc(targetId)}/research/lines`, {
-    method: "POST",
-    body: JSON.stringify(input),
-  });
+  const pid = (projectId ?? input.project_id)?.trim() || undefined;
+  const body = {
+    title: input.title,
+    ...(input.summary !== undefined ? { summary: input.summary } : {}),
+    ...(input.status !== undefined ? { status: input.status } : {}),
+    ...(pid ? { project_id: pid } : {}),
+  };
+  const line = await revlabJson<RevlabResearchLine>(
+    `/targets/${enc(targetId)}/research/lines${researchProjectQuery(pid)}`,
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
+  );
   return { ...line, entries: Array.isArray(line.entries) ? line.entries : [] };
 }
 
@@ -798,28 +816,39 @@ export async function updateResearchLine(
   targetId: string,
   lineId: string,
   patch: { title?: string; summary?: string; status?: RevlabResearchLineStatus },
+  projectId?: string,
 ): Promise<RevlabResearchLine> {
-  return revlabJson<RevlabResearchLine>(`/targets/${enc(targetId)}/research/lines/${enc(lineId)}`, {
-    method: "PATCH",
-    body: JSON.stringify(patch),
-  });
+  return revlabJson<RevlabResearchLine>(
+    `/targets/${enc(targetId)}/research/lines/${enc(lineId)}${researchProjectQuery(projectId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    },
+  );
 }
 
-export async function deleteResearchLine(targetId: string, lineId: string): Promise<void> {
-  await revlabJson<unknown>(`/targets/${enc(targetId)}/research/lines/${enc(lineId)}`, {
-    method: "DELETE",
-  });
+export async function deleteResearchLine(targetId: string, lineId: string, projectId?: string): Promise<void> {
+  await revlabJson<unknown>(
+    `/targets/${enc(targetId)}/research/lines/${enc(lineId)}${researchProjectQuery(projectId)}`,
+    {
+      method: "DELETE",
+    },
+  );
 }
 
 export async function createResearchEntry(
   targetId: string,
   lineId: string,
   input: { kind: RevlabResearchKind; title: string; body: string; source: string; task_id?: number },
+  projectId?: string,
 ): Promise<RevlabResearchEntry> {
-  return revlabJson<RevlabResearchEntry>(`/targets/${enc(targetId)}/research/lines/${enc(lineId)}/entries`, {
-    method: "POST",
-    body: JSON.stringify(input),
-  });
+  return revlabJson<RevlabResearchEntry>(
+    `/targets/${enc(targetId)}/research/lines/${enc(lineId)}/entries${researchProjectQuery(projectId)}`,
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    },
+  );
 }
 
 export async function updateResearchEntry(
@@ -833,24 +862,38 @@ export async function updateResearchEntry(
     source?: string;
     task_id?: number;
   },
+  projectId?: string,
 ): Promise<RevlabResearchEntry> {
-  return revlabJson<RevlabResearchEntry>(`/targets/${enc(targetId)}/research/entries/${enc(entryId)}`, {
-    method: "PATCH",
-    body: JSON.stringify(patch),
-  });
+  return revlabJson<RevlabResearchEntry>(
+    `/targets/${enc(targetId)}/research/entries/${enc(entryId)}${researchProjectQuery(projectId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    },
+  );
 }
 
-export async function deleteResearchEntry(targetId: string, entryId: string): Promise<void> {
-  await revlabJson<unknown>(`/targets/${enc(targetId)}/research/entries/${enc(entryId)}`, {
-    method: "DELETE",
-  });
+export async function deleteResearchEntry(targetId: string, entryId: string, projectId?: string): Promise<void> {
+  await revlabJson<unknown>(
+    `/targets/${enc(targetId)}/research/entries/${enc(entryId)}${researchProjectQuery(projectId)}`,
+    {
+      method: "DELETE",
+    },
+  );
 }
 
-export async function importResearchSnapshot(targetId: string, payload: unknown): Promise<RevlabResearchImportResult> {
-  return revlabJson<RevlabResearchImportResult>(`/targets/${enc(targetId)}/research/import`, {
-    method: "POST",
-    body: JSON.stringify(payload),
-  });
+export async function importResearchSnapshot(
+  targetId: string,
+  payload: unknown,
+  projectId?: string,
+): Promise<RevlabResearchImportResult> {
+  return revlabJson<RevlabResearchImportResult>(
+    `/targets/${enc(targetId)}/research/import${researchProjectQuery(projectId)}`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+  );
 }
 
 // ---------- Multi-object business projects & version diff ----------

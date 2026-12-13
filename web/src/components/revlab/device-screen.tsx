@@ -137,6 +137,70 @@ function errText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
+function classifyDeviceError(raw: string): { heading: string; hint?: string } {
+  const s = raw.toLowerCase();
+  if (
+    s.includes("lease_conflict") ||
+    s.includes("lease conflict") ||
+    s.includes("locked by") ||
+    s.includes("already controlled") ||
+    s.includes("already held") ||
+    /\b409\b/.test(s)
+  ) {
+    return {
+      heading: t("Device control lease conflict"),
+      hint: t("Another operator or agent holds control. Wait for the lease to expire or retry taking over."),
+    };
+  }
+  if (
+    s.includes("permission_denied") ||
+    s.includes("permission denied") ||
+    s.includes("unauthorized") ||
+    s.includes("forbidden") ||
+    /\b401\b|\b403\b/.test(s)
+  ) {
+    return {
+      heading: t("Device permission denied"),
+      hint: t("Accept the USB debugging prompt on the device or check operator authorization."),
+    };
+  }
+  if (s.includes("timeout") || s.includes("timed out") || s.includes("deadline exceeded") || /\b504\b/.test(s)) {
+    return {
+      heading: t("Device operation timed out"),
+      hint: t("The host or device did not respond in time. Retry or verify emulator responsiveness."),
+    };
+  }
+  if (
+    s.includes("offline") ||
+    s.includes("not connected") ||
+    s.includes("no devices") ||
+    s.includes("not found") ||
+    s.includes("unreachable") ||
+    s.includes("connection refused") ||
+    s.includes("econnrefused") ||
+    /\b502\b|\b503\b/.test(s)
+  ) {
+    return {
+      heading: t("Device is offline or unreachable"),
+      hint: t("Check the ADB/USB connection and verify revlab-hostd is online."),
+    };
+  }
+  if (s.includes("scrcpy") || s.includes("screencap") || s.includes("stream") || s.includes("frame")) {
+    return {
+      heading: t("Live screen stream error"),
+      hint: t("Verify scrcpy / adb screencap availability on the host and restart the mirror."),
+    };
+  }
+  if (s.includes("proxy") || s.includes("adb reverse")) {
+    return {
+      heading: t("Device proxy configuration failed"),
+    };
+  }
+  return {
+    heading: t("Device operation failed"),
+  };
+}
+
 function caLoadErrorText(e: unknown): string {
   if (e instanceof ApiError && e.status === 404) {
     return t(
@@ -780,7 +844,9 @@ export function DeviceScreen({
     placeholder = (
       <>
         <span>{t("The device mirror is stopped. Start it to watch the agent and take over when needed.")}</span>
-        {status.error && <span className="text-red-600 dark:text-red-400">{status.error}</span>}
+        {status.error && (
+          <span className="text-red-600 dark:text-red-400">{classifyDeviceError(status.error).heading}</span>
+        )}
         <Button size="sm" disabled={busy !== null} onClick={() => void control("start")}>
           {busy === "start" ? <Loader2Icon className="size-3.5 animate-spin" /> : <PlayIcon className="size-3.5" />}
           {t("Start mirror")}
@@ -958,11 +1024,28 @@ export function DeviceScreen({
         </div>
       </div>
 
-      {(error || status.error) && (
-        <div className="rounded-md border border-red-500/40 bg-red-500/5 px-3 py-2 text-xs text-red-600 dark:text-red-400">
-          {error || status.error}
-        </div>
-      )}
+      {(error || status.error) &&
+        (() => {
+          const rawErr = error || status.error || "";
+          const info = classifyDeviceError(rawErr);
+          return (
+            <div
+              role="alert"
+              className="min-w-0 space-y-1 rounded-md border border-red-500/40 bg-red-500/5 px-3 py-2 text-xs text-red-600 dark:text-red-400"
+            >
+              <div className="font-medium">{info.heading}</div>
+              {info.hint && <div className="text-[11px] opacity-90">{info.hint}</div>}
+              <details className="pt-0.5 text-[11px]">
+                <summary className="cursor-pointer select-none opacity-80 hover:opacity-100">
+                  {t("Technical details")}
+                </summary>
+                <pre className="mt-1 max-w-full overflow-x-auto whitespace-pre-wrap break-all rounded bg-red-500/10 p-1.5 font-mono text-[10.5px]">
+                  {rawErr}
+                </pre>
+              </details>
+            </div>
+          );
+        })()}
       {notice && (
         <div className="flex flex-col gap-2 rounded-md border border-sky-500/40 bg-sky-500/5 px-3 py-2 text-xs text-sky-700 dark:text-sky-300">
           <span>{notice}</span>

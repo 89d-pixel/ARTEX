@@ -2,7 +2,16 @@
 
 import * as React from "react";
 
-import { BinaryIcon, CopyIcon, PlusIcon, SaveIcon, SparklesIcon, Trash2Icon } from "lucide-react";
+import {
+  AlertTriangleIcon,
+  BinaryIcon,
+  CopyIcon,
+  PlusIcon,
+  RefreshCwIcon,
+  SaveIcon,
+  SparklesIcon,
+  Trash2Icon,
+} from "lucide-react";
 import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
@@ -57,76 +66,183 @@ function defaultSizeForType(ty: RevlabStructField["type"]): number {
   }
 }
 
-export function StructInspectorPanel({ target, compact = false }: { target: RevlabTarget; compact?: boolean }) {
+export interface StructInspectorPanelProps {
+  target: RevlabTarget;
+  compact?: boolean;
+  focusRequest?: { structId?: string; fieldOffset?: number; seq: number } | null;
+  refreshVersion?: number;
+}
+
+const DEFAULT_FIELDS: RevlabStructField[] = [
+  { offset: 0, name: "skill_id", type: "uint32", size: 4, endian: "little", verified: false },
+  { offset: 4, name: "cooldown_sec", type: "float32", size: 4, endian: "little", verified: false },
+];
+
+function computeDecodeSnapshotKey(opts: {
+  activeId: string;
+  name: string;
+  baseAddr: string;
+  protocolHint: string;
+  fields: RevlabStructField[];
+  hexInput: string;
+}): string {
+  return JSON.stringify(opts);
+}
+
+export function StructInspectorPanel({
+  target,
+  compact = false,
+  focusRequest = null,
+  refreshVersion = 0,
+}: StructInspectorPanelProps) {
   const [structs, setStructs] = React.useState<RevlabStructRecord[]>([]);
   const [activeId, setActiveId] = React.useState<string>("");
   const [name, setName] = React.useState("SkillRuntimeState");
   const [baseAddr, setBaseAddr] = React.useState("0x0");
   const [protocolHint, setProtocolHint] = React.useState("binary");
-  const [fields, setFields] = React.useState<RevlabStructField[]>([
-    { offset: 0, name: "skill_id", type: "uint32", size: 4, endian: "little", verified: false },
-    { offset: 4, name: "cooldown_sec", type: "float32", size: 4, endian: "little", verified: false },
-  ]);
+  const [fields, setFields] = React.useState<RevlabStructField[]>(DEFAULT_FIELDS);
   const [hexInput, setHexInput] = React.useState("64000000 0000a040");
   const [decoded, setDecoded] = React.useState<RevlabStructDecodeResult | null>(null);
+  const [decodedSnapshotKey, setDecodedSnapshotKey] = React.useState<string>("");
   const [busy, setBusy] = React.useState(false);
+  const [loadingList, setLoadingList] = React.useState(false);
+  const [loadError, setLoadError] = React.useState<string | null>(null);
+  const [highlightedFieldOffset, setHighlightedFieldOffset] = React.useState<number | null>(null);
 
-  const load = React.useCallback(async () => {
-    try {
-      const list = await listTargetStructs(target.id);
-      setStructs(list);
-      if (list.length > 0 && !activeId) {
-        const first = list[0];
-        setActiveId(first.id);
-        setName(first.name);
-        setBaseAddr(first.base_addr || "0x0");
-        setProtocolHint(first.protocol_hint || "binary");
-        setFields(first.fields.length ? first.fields : []);
-      }
-    } catch {
-      /* ignore */
-    }
-  }, [target.id, activeId]);
+  const loadSeqRef = React.useRef(0);
+  const activeTargetIdRef = React.useRef(target.id);
+  activeTargetIdRef.current = target.id;
+  const activeIdRef = React.useRef(activeId);
+  activeIdRef.current = activeId;
+  const fieldsContainerRef = React.useRef<HTMLDivElement>(null);
+  const handledFocusSeqRef = React.useRef<number>(0);
+  const refetchedForFocusSeqRef = React.useRef<number>(0);
+  const highlightTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  React.useEffect(() => {
-    setActiveId("");
-    setName("SkillRuntimeState");
-    setBaseAddr("0x0");
-    setProtocolHint("binary");
-    setFields([
-      { offset: 0, name: "skill_id", type: "uint32", size: 4, endian: "little", verified: false },
-      { offset: 4, name: "cooldown_sec", type: "float32", size: 4, endian: "little", verified: false },
-    ]);
-    setDecoded(null);
-    let cancelled = false;
-    void listTargetStructs(target.id)
-      .then((list) => {
-        if (cancelled) return;
-        setStructs(list);
-        if (list.length > 0) {
-          const first = list[0];
-          setActiveId(first.id);
-          setName(first.name);
-          setBaseAddr(first.base_addr || "0x0");
-          setProtocolHint(first.protocol_hint || "binary");
-          setFields(first.fields.length ? first.fields : []);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) setStructs([]);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [target.id]);
+  const currentSnapshotKey = React.useMemo(
+    () => computeDecodeSnapshotKey({ activeId, name, baseAddr, protocolHint, fields, hexInput }),
+    [activeId, name, baseAddr, protocolHint, fields, hexInput],
+  );
+  const isDecodeStale = Boolean(decoded) && decodedSnapshotKey !== currentSnapshotKey;
 
-  const selectStruct = (s: RevlabStructRecord) => {
+  const selectStruct = React.useCallback((s: RevlabStructRecord) => {
     setActiveId(s.id);
     setName(s.name);
     setBaseAddr(s.base_addr || "0x0");
     setProtocolHint(s.protocol_hint || "binary");
-    setFields(s.fields);
+    setFields(s.fields.length ? s.fields : []);
     setDecoded(null);
+    setDecodedSnapshotKey("");
+  }, []);
+
+  const triggerFieldHighlight = React.useCallback((offset: number) => {
+    setHighlightedFieldOffset(offset);
+    if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+    highlightTimerRef.current = setTimeout(() => {
+      setHighlightedFieldOffset(null);
+    }, 3000);
+    requestAnimationFrame(() => {
+      const container = fieldsContainerRef.current;
+      if (!container) return;
+      const el = container.querySelector<HTMLElement>(`[data-struct-field-offset="${offset}"]`);
+      el?.scrollIntoView({ behavior: "smooth", block: "center" });
+    });
+  }, []);
+
+  React.useEffect(
+    () => () => {
+      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+    },
+    [],
+  );
+
+  const load = React.useCallback(
+    async (opts?: { selectFirstIfUnset?: boolean }) => {
+      const reqSeq = ++loadSeqRef.current;
+      const reqTargetId = target.id;
+      setLoadingList(true);
+      try {
+        const list = await listTargetStructs(reqTargetId);
+        if (loadSeqRef.current !== reqSeq || activeTargetIdRef.current !== reqTargetId) return;
+        setStructs(list);
+        setLoadError(null);
+        const shouldAutoSelect = opts?.selectFirstIfUnset ?? true;
+        if (shouldAutoSelect && list.length > 0 && !activeIdRef.current) {
+          selectStruct(list[0]);
+        }
+      } catch (e) {
+        if (loadSeqRef.current !== reqSeq || activeTargetIdRef.current !== reqTargetId) return;
+        setLoadError(e instanceof Error ? e.message : t("Failed to load structs"));
+      } finally {
+        if (loadSeqRef.current === reqSeq && activeTargetIdRef.current === reqTargetId) {
+          setLoadingList(false);
+        }
+      }
+    },
+    [target.id, selectStruct],
+  );
+
+  // Reset target-scoped editor state when switching target
+  React.useEffect(() => {
+    setStructs([]);
+    setActiveId("");
+    setName("SkillRuntimeState");
+    setBaseAddr("0x0");
+    setProtocolHint("binary");
+    setFields(DEFAULT_FIELDS);
+    setHexInput("64000000 0000a040");
+    setDecoded(null);
+    setDecodedSnapshotKey("");
+    setLoadError(null);
+    setHighlightedFieldOffset(null);
+    void load({ selectFirstIfUnset: true });
+  }, [target.id, load]);
+
+  // Re-fetch structs when parent bumps refreshVersion (preserving editor state & last-known structs on error)
+  const prevRefreshVersionRef = React.useRef(refreshVersion);
+  React.useEffect(() => {
+    if (prevRefreshVersionRef.current === refreshVersion) return;
+    prevRefreshVersionRef.current = refreshVersion;
+    void load({ selectFirstIfUnset: !activeIdRef.current });
+  }, [refreshVersion, load]);
+
+  // P0-04: Handle cross-panel focusRequest (select matching structId & highlight/scroll fieldOffset)
+  React.useEffect(() => {
+    if (!focusRequest || focusRequest.seq === handledFocusSeqRef.current) return;
+
+    if (focusRequest.structId) {
+      const matched = structs.find((s) => s.id === focusRequest.structId);
+      if (!matched) {
+        if (!loadingList && refetchedForFocusSeqRef.current !== focusRequest.seq) {
+          refetchedForFocusSeqRef.current = focusRequest.seq;
+          void load({ selectFirstIfUnset: false });
+        }
+        return;
+      }
+      selectStruct(matched);
+      handledFocusSeqRef.current = focusRequest.seq;
+      if (focusRequest.fieldOffset !== undefined) {
+        triggerFieldHighlight(focusRequest.fieldOffset);
+      }
+      return;
+    }
+
+    handledFocusSeqRef.current = focusRequest.seq;
+    if (focusRequest.fieldOffset !== undefined) {
+      triggerFieldHighlight(focusRequest.fieldOffset);
+    }
+  }, [focusRequest, structs, loadingList, load, selectStruct, triggerFieldHighlight]);
+
+  const handleNewStruct = () => {
+    setActiveId("");
+    setName("NewStruct");
+    setBaseAddr("0x0");
+    setProtocolHint("binary");
+    setFields([{ offset: 0, name: "magic", type: "uint32", size: 4, endian: "little", verified: false }]);
+    setHexInput("");
+    setDecoded(null);
+    setDecodedSnapshotKey("");
+    setHighlightedFieldOffset(null);
   };
 
   const handleSave = async () => {
@@ -141,7 +257,7 @@ export function StructInspectorPanel({ target, compact = false }: { target: Revl
         fields,
       });
       setActiveId(saved.id);
-      await load();
+      await load({ selectFirstIfUnset: false });
       toast.success(t("Saved struct schema"));
     } catch (e) {
       toast.error(e instanceof Error ? e.message : t("Failed to save struct"));
@@ -154,8 +270,12 @@ export function StructInspectorPanel({ target, compact = false }: { target: Revl
     setBusy(true);
     try {
       await deleteTargetStruct(target.id, id);
-      if (activeId === id) setActiveId("");
-      await load();
+      if (activeId === id) {
+        setActiveId("");
+        setDecoded(null);
+        setDecodedSnapshotKey("");
+      }
+      await load({ selectFirstIfUnset: true });
       toast.success(t("Deleted struct schema"));
     } catch (e) {
       toast.error(e instanceof Error ? e.message : t("Failed to delete struct"));
@@ -172,11 +292,22 @@ export function StructInspectorPanel({ target, compact = false }: { target: Revl
         hex: hexInput,
         auto_infer: autoInfer,
       });
-      setDecoded(res);
+      const nextFields = autoInfer && res.struct_def?.fields?.length ? res.struct_def.fields : fields;
       if (autoInfer && res.struct_def?.fields?.length) {
         setFields(res.struct_def.fields);
         toast.success(t("Auto-inferred {count} fields from hex", { count: res.struct_def.fields.length }));
       }
+      setDecoded(res);
+      setDecodedSnapshotKey(
+        computeDecodeSnapshotKey({
+          activeId,
+          name,
+          baseAddr,
+          protocolHint,
+          fields: nextFields,
+          hexInput,
+        }),
+      );
     } catch (e) {
       toast.error(e instanceof Error ? e.message : t("Failed to decode bytes"));
     } finally {
@@ -202,28 +333,49 @@ export function StructInspectorPanel({ target, compact = false }: { target: Revl
             : "min-w-0 space-y-2 rounded-lg border border-border/70 bg-card p-3 lg:col-span-3"
         }
       >
-        <div className="flex items-center justify-between">
-          <span className="flex items-center gap-1.5 text-sm font-medium">
-            <BinaryIcon className="size-4 text-primary" />
-            {t("Memory & Protocol Structs")}
+        <div className="flex items-center justify-between gap-2">
+          <span className="flex min-w-0 items-center gap-1.5 text-sm font-medium">
+            <BinaryIcon className="size-4 shrink-0 text-primary" />
+            <span className="truncate">{t("Memory & Protocol Structs")}</span>
           </span>
           <Button
             size="sm"
             variant="outline"
-            className="h-7 px-2 text-xs"
-            onClick={() => {
-              setActiveId("");
-              setName("NewStruct");
-              setFields([{ offset: 0, name: "magic", type: "uint32", size: 4, endian: "little" }]);
-              setDecoded(null);
-            }}
+            className="h-7 shrink-0 px-2 text-xs"
+            title={t("New struct")}
+            aria-label={t("New struct")}
+            onClick={handleNewStruct}
           >
             <PlusIcon className="size-3.5" />
           </Button>
         </div>
+
+        {loadError && (
+          <div
+            role="alert"
+            className="flex min-w-0 items-center justify-between gap-2 rounded-md border border-red-500/40 bg-red-500/5 px-2.5 py-1.5 text-xs text-red-600 dark:text-red-400"
+          >
+            <span className="min-w-0 flex-1 break-words">{loadError}</span>
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-6 shrink-0 gap-1 px-2 text-[11px]"
+              disabled={loadingList}
+              onClick={() => void load({ selectFirstIfUnset: !activeId })}
+            >
+              <RefreshCwIcon className={loadingList ? "size-3 animate-spin" : "size-3"} />
+              {t("Retry")}
+            </Button>
+          </div>
+        )}
+
         <div className="space-y-1">
           {structs.length === 0 ? (
-            <div className="py-4 text-center text-xs text-muted-foreground">{t("No saved structs yet")}</div>
+            !loadError && (
+              <div className="py-4 text-center text-xs text-muted-foreground">
+                {loadingList ? t("Loading structs…") : t("No saved structs yet")}
+              </div>
+            )
           ) : (
             structs.map((s) => (
               <div
@@ -238,7 +390,7 @@ export function StructInspectorPanel({ target, compact = false }: { target: Revl
                     {s.fields.length} {t("fields")} · {s.base_addr || "0x0"}
                   </div>
                 </button>
-                <Button size="icon" variant="ghost" className="size-6" onClick={() => handleDelete(s.id)}>
+                <Button size="icon" variant="ghost" className="size-6 shrink-0" onClick={() => handleDelete(s.id)}>
                   <Trash2Icon className="size-3 text-muted-foreground" />
                 </Button>
               </div>
@@ -276,78 +428,104 @@ export function StructInspectorPanel({ target, compact = false }: { target: Revl
           />
         </div>
 
-        <div className="min-w-0 space-y-2">
-          {fields.map((f, idx) => (
-            <div
-              key={idx}
-              className="grid min-w-0 grid-cols-12 items-center gap-1.5 rounded border border-border/50 bg-muted/20 p-2 text-xs"
-            >
-              <Input
-                value={f.name}
-                onChange={(e) =>
-                  setFields((prev) => prev.map((it, i) => (i === idx ? { ...it, name: e.target.value } : it)))
-                }
-                className={compact ? "col-span-6 h-7 w-full min-w-0 text-[11px]" : "col-span-7 h-7 w-full min-w-0 text-[11px] 2xl:col-span-4"}
-                placeholder={t("Field name")}
-              />
-              <select
-                value={f.type}
-                onChange={(e) => {
-                  const ty = e.target.value as RevlabStructField["type"];
-                  setFields((prev) =>
-                    prev.map((it, i) => (i === idx ? { ...it, type: ty, size: defaultSizeForType(ty) } : it)),
-                  );
-                }}
-                className={
-                  compact
-                    ? "col-span-4 h-7 w-full min-w-0 rounded-md border border-input bg-background px-1.5 text-[11px]"
-                    : "col-span-4 h-7 w-full min-w-0 rounded-md border border-input bg-background px-1.5 text-[11px] 2xl:col-span-3"
-                }
+        <div ref={fieldsContainerRef} className="min-w-0 space-y-2">
+          {fields.map((f, idx) => {
+            const isHighlighted = highlightedFieldOffset !== null && f.offset === highlightedFieldOffset;
+            return (
+              <div
+                key={idx}
+                data-struct-field-offset={f.offset}
+                className={`grid min-w-0 grid-cols-12 items-center gap-1.5 rounded border p-2 text-xs transition-all ${
+                  isHighlighted
+                    ? "border-primary bg-primary/10 ring-2 ring-primary/50"
+                    : "border-border/50 bg-muted/20"
+                }`}
               >
-                {FIELD_TYPES.map((ty) => (
-                  <option key={ty} value={ty}>
-                    {ty}
-                  </option>
-                ))}
-              </select>
-              <Button
-                size="icon"
-                variant="ghost"
-                className={compact ? "col-span-2 size-7 justify-self-end" : "col-span-1 size-7 justify-self-end 2xl:order-last"}
-                onClick={() => setFields((prev) => prev.filter((_, i) => i !== idx))}
-              >
-                <Trash2Icon className="size-3" />
-              </Button>
-              <div className={compact ? "col-span-6 flex min-w-0 items-center gap-1" : "col-span-6 flex min-w-0 items-center gap-1 2xl:col-span-2"}>
-                <span className="shrink-0 font-mono text-[10px] text-muted-foreground">{t("Offset")}</span>
                 <Input
-                  type="number"
-                  value={f.offset}
+                  value={f.name}
                   onChange={(e) =>
-                    setFields((prev) =>
-                      prev.map((it, i) => (i === idx ? { ...it, offset: Number(e.target.value) || 0 } : it)),
-                    )
+                    setFields((prev) => prev.map((it, i) => (i === idx ? { ...it, name: e.target.value } : it)))
                   }
-                  className="h-7 w-full min-w-0 font-mono text-[11px]"
-                  title={t("Offset")}
-                />
-              </div>
-              <div className={compact ? "col-span-6 flex min-w-0 items-center gap-1" : "col-span-6 flex min-w-0 items-center gap-1 2xl:col-span-2"}>
-                <span className="shrink-0 font-mono text-[10px] text-muted-foreground">{t("Size")}</span>
-                <Input
-                  type="number"
-                  value={f.size}
-                  onChange={(e) =>
-                    setFields((prev) =>
-                      prev.map((it, i) => (i === idx ? { ...it, size: Number(e.target.value) || 1 } : it)),
-                    )
+                  className={
+                    compact
+                      ? "col-span-6 h-7 w-full min-w-0 text-[11px]"
+                      : "col-span-7 h-7 w-full min-w-0 text-[11px] 2xl:col-span-4"
                   }
-                  className="h-7 w-full min-w-0 font-mono text-[11px]"
-                  title={t("Size")}
+                  placeholder={t("Field name")}
                 />
+                <select
+                  value={f.type}
+                  onChange={(e) => {
+                    const ty = e.target.value as RevlabStructField["type"];
+                    setFields((prev) =>
+                      prev.map((it, i) => (i === idx ? { ...it, type: ty, size: defaultSizeForType(ty) } : it)),
+                    );
+                  }}
+                  className={
+                    compact
+                      ? "col-span-4 h-7 w-full min-w-0 rounded-md border border-input bg-background px-1.5 text-[11px]"
+                      : "col-span-4 h-7 w-full min-w-0 rounded-md border border-input bg-background px-1.5 text-[11px] 2xl:col-span-3"
+                  }
+                >
+                  {FIELD_TYPES.map((ty) => (
+                    <option key={ty} value={ty}>
+                      {ty}
+                    </option>
+                  ))}
+                </select>
+                <Button
+                  size="icon"
+                  variant="ghost"
+                  className={
+                    compact ? "col-span-2 size-7 justify-self-end" : "col-span-1 size-7 justify-self-end 2xl:order-last"
+                  }
+                  onClick={() => setFields((prev) => prev.filter((_, i) => i !== idx))}
+                >
+                  <Trash2Icon className="size-3" />
+                </Button>
+                <div
+                  className={
+                    compact
+                      ? "col-span-6 flex min-w-0 items-center gap-1"
+                      : "col-span-6 flex min-w-0 items-center gap-1 2xl:col-span-2"
+                  }
+                >
+                  <span className="shrink-0 font-mono text-[10px] text-muted-foreground">{t("Offset")}</span>
+                  <Input
+                    type="number"
+                    value={f.offset}
+                    onChange={(e) =>
+                      setFields((prev) =>
+                        prev.map((it, i) => (i === idx ? { ...it, offset: Number(e.target.value) || 0 } : it)),
+                      )
+                    }
+                    className="h-7 w-full min-w-0 font-mono text-[11px]"
+                    title={t("Offset")}
+                  />
+                </div>
+                <div
+                  className={
+                    compact
+                      ? "col-span-6 flex min-w-0 items-center gap-1"
+                      : "col-span-6 flex min-w-0 items-center gap-1 2xl:col-span-2"
+                  }
+                >
+                  <span className="shrink-0 font-mono text-[10px] text-muted-foreground">{t("Size")}</span>
+                  <Input
+                    type="number"
+                    value={f.size}
+                    onChange={(e) =>
+                      setFields((prev) =>
+                        prev.map((it, i) => (i === idx ? { ...it, size: Number(e.target.value) || 1 } : it)),
+                      )
+                    }
+                    className="h-7 w-full min-w-0 font-mono text-[11px]"
+                    title={t("Size")}
+                  />
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
 
         <div className="flex flex-wrap gap-2">
@@ -389,14 +567,36 @@ export function StructInspectorPanel({ target, compact = false }: { target: Revl
         </div>
 
         {decoded && (
-          <div className="space-y-2 text-xs">
-            <div className="space-y-1">
+          <div className="min-w-0 space-y-2 text-xs">
+            {isDecodeStale && (
+              <div className="flex min-w-0 items-center justify-between gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300">
+                <span className="flex min-w-0 items-center gap-1.5">
+                  <AlertTriangleIcon className="size-3.5 shrink-0" />
+                  <span className="min-w-0 break-words">
+                    {t("Modified since last decode — please re-decode or export again")}
+                  </span>
+                </span>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-6 shrink-0 px-2 text-[10px]"
+                  disabled={busy}
+                  onClick={() => void handleDecode(false)}
+                >
+                  {t("Re-decode")}
+                </Button>
+              </div>
+            )}
+            <div className={isDecodeStale ? "space-y-1 opacity-60" : "space-y-1"}>
               {decoded.fields.map((df, i) => (
-                <div key={i} className="flex items-center justify-between rounded border border-border/50 bg-muted/20 px-2 py-1">
-                  <span className="font-mono text-[11px]">
+                <div
+                  key={i}
+                  className="flex min-w-0 items-center justify-between gap-2 rounded border border-border/50 bg-muted/20 px-2 py-1"
+                >
+                  <span className="min-w-0 truncate font-mono text-[11px]">
                     +0x{df.offset.toString(16)} <strong>{df.name}</strong> ({df.type})
                   </span>
-                  <Badge variant="secondary" className="font-mono text-[11px]">
+                  <Badge variant="secondary" className="shrink-0 font-mono text-[11px]">
                     {df.value}
                   </Badge>
                 </div>
@@ -407,9 +607,11 @@ export function StructInspectorPanel({ target, compact = false }: { target: Revl
                 size="sm"
                 variant="outline"
                 className="h-7 gap-1 text-[11px]"
+                disabled={isDecodeStale}
                 onClick={async () => {
-                  await copyText(decoded.c_header);
-                  toast.success(t("Copied C header"));
+                  const ok = await copyText(decoded.c_header);
+                  if (ok) toast.success(t("Copied C header"));
+                  else toast.error(t("Clipboard access was blocked"));
                 }}
               >
                 <CopyIcon className="size-3" />
@@ -419,16 +621,22 @@ export function StructInspectorPanel({ target, compact = false }: { target: Revl
                 size="sm"
                 variant="outline"
                 className="h-7 gap-1 text-[11px]"
+                disabled={isDecodeStale}
                 onClick={async () => {
-                  await copyText(decoded.python_struct);
-                  toast.success(t("Copied Python ctypes"));
+                  const ok = await copyText(decoded.python_struct);
+                  if (ok) toast.success(t("Copied Python ctypes"));
+                  else toast.error(t("Clipboard access was blocked"));
                 }}
               >
                 <CopyIcon className="size-3" />
                 {t("Copy Python ctypes")}
               </Button>
             </div>
-            <pre className="max-h-40 max-w-full overflow-auto rounded bg-muted/40 p-2 font-mono text-[10px]">
+            <pre
+              className={`max-h-40 max-w-full overflow-auto rounded bg-muted/40 p-2 font-mono text-[10px] ${
+                isDecodeStale ? "opacity-60" : ""
+              }`}
+            >
               {decoded.c_header}
             </pre>
           </div>

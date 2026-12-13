@@ -4,18 +4,21 @@ import * as React from "react";
 
 import {
   ActivityIcon,
+  AlertTriangleIcon,
   ArrowUpRightIcon,
   BookOpenIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
+  ClockIcon,
   RadioIcon,
+  RefreshCwIcon,
   ShieldIcon,
 } from "lucide-react";
 import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { t } from "@/i18n";
+import { intlLocale, t } from "@/i18n";
 
 import {
   getRevlabCapabilities,
@@ -51,46 +54,286 @@ export interface UnifiedTimelinePanelProps {
   compact?: boolean;
   onJumpNode?: (nodeId: string) => void;
   onApplyPlaybook?: (pb: RevlabPlaybook) => void;
+  focusSeqRequest?: { seq: number; requestSeq: number } | null;
+  refreshVersion?: number;
 }
 
 export type UnifiedTimelineProps = UnifiedTimelinePanelProps;
+
+function timelineKindLabel(kind: string): string {
+  switch (kind) {
+    case "graph_delta":
+      return t("Call graph delta");
+    case "static_analysis":
+      return t("Static analysis");
+    case "dynamic_trace":
+      return t("Dynamic trace");
+    case "verification":
+      return t("Controlled verification");
+    case "verification_created":
+      return t("Verification created");
+    case "verification_approved":
+      return t("Verification approved");
+    case "verification_rejected":
+      return t("Verification rejected");
+    case "verification_completed":
+      return t("Verification completed");
+    case "research":
+    case "research_entry":
+      return t("Research note");
+    case "struct_update":
+    case "struct_updated":
+      return t("Struct update");
+    case "struct_deleted":
+      return t("Struct deleted");
+    case "baseline_freeze":
+    case "baseline_frozen":
+      return t("Baseline frozen");
+    case "regression_diff":
+      return t("Regression diff");
+    case "task_event":
+      return t("AI task");
+    case "action_diff":
+      return t("Action diff");
+    case "packet_backtrace":
+      return t("Packet backtrace");
+    case "watchpoint":
+      return t("Memory watchpoint");
+    case "runtime_dump":
+      return t("Runtime dump");
+    case "adapter_import":
+      return t("Engine metadata import");
+    case "bridge_sync":
+      return t("External bridge sync");
+    case "policy_updated":
+      return t("Policy updated");
+    default:
+      return kind;
+  }
+}
+
+function capabilityStatusLabel(status: string): string {
+  switch (status) {
+    case "verified":
+      return t("Verified");
+    case "available":
+      return t("Available");
+    case "preview_only":
+      return t("Preview only");
+    case "unavailable":
+      return t("Unavailable");
+    default:
+      return status;
+  }
+}
+
+function capabilityNameLabel(cap: string): string {
+  switch (cap) {
+    case "static_analysis":
+      return t("Static analysis");
+    case "device_inventory":
+      return t("Device inventory");
+    case "frida_attach":
+      return t("Frida attach");
+    case "frida_spawn":
+      return t("Frida spawn");
+    default:
+      return cap;
+  }
+}
+
+function lensLabel(lens: RevlabTopicLens | string): string {
+  switch (lens) {
+    case "feature-trace":
+      return t("Feature trace");
+    case "decision-flow":
+      return t("Decision flow");
+    case "protection-map":
+      return t("Protection map");
+    case "security-audit":
+      return t("Security audit");
+    default:
+      return String(lens);
+  }
+}
+
+function localizePlaybookStepTitle(stepId: string, fallback: string): string {
+  switch (stepId) {
+    case "static-skeleton":
+      return t("Extract Static Call-Graph Skeleton");
+    case "action-diff":
+      return t("Capture Baseline vs Triggered Action Diff");
+    case "packet-backtrace":
+      return t("Correlate Outbound Packet Call Stack");
+    case "struct-decode":
+      return t("Recover Payload Struct & Export C/Python");
+    case "adapter-import":
+      return t("Import Engine Metadata (Unity IL2CPP / Unreal SDK)");
+    case "watchpoint":
+      return t("Map Cooldown / Damage State Watchpoints");
+    case "policy-auth":
+      return t("Confirm Authorized Test Policy");
+    case "dual-side-verify":
+      return t("Execute Approved Dual-Side Authority Verification");
+    case "protection-lens":
+      return t("Project Protection-Map Topic Lens");
+    case "gap-review":
+      return t("Inspect Packed & Reflection Gap Anchors");
+    case "dump-ingest":
+      return t("Re-Ingest Unpacked Runtime Dump");
+    case "exec-report":
+      return t("Export Executive Hardening Summary");
+    case "bridge-sync":
+      return t("Sync Existing Symbols via IDA/Ghidra/JADX Bridge");
+    case "boundary-emul":
+      return t("Run Offline Boundary Emulation on Critical Parsers");
+    case "freeze-baseline":
+      return t("Freeze Version Baseline Snapshot");
+    case "regression-diff":
+      return t("Run Cross-Version Regression & Stale-Evidence Check");
+    default:
+      return fallback;
+  }
+}
+
+function localizePlaybook(pb: RevlabPlaybook): {
+  title: string;
+  summary: string;
+  stepTitles: string[];
+} {
+  let title = pb.title;
+  let summary = pb.summary;
+  switch (pb.id) {
+    case "feature-implementation":
+      title = t("Feature Implementation & Protocol Recovery");
+      summary = t(
+        "Trace a target user feature from UI entry through Java/Native bridges to network serialization and recover structured request/response schemas.",
+      );
+      break;
+    case "game-skill-audit":
+    case "game-logic-audit":
+      title = t("Game Skill & ServerRPC Authority Audit");
+      summary = t(
+        "Import Unity IL2CPP or Unreal SDK metadata, surface ServerRPC boundaries, and verify server-side authority on authorized test builds.",
+      );
+      break;
+    case "self-protection-map":
+    case "anti-tamper-map":
+      title = t("Self-Protection & Anti-Tamper Coverage Map");
+      summary = t(
+        "Map anti-debug, anti-hook, packer/VM, and integrity checks across early startup and runtime phases to evaluate defensive coverage.",
+      );
+      break;
+    case "legacy-takeover":
+      title = t("Legacy Binary Takeover & Regression Baseline");
+      summary = t(
+        "Establish a reproducible symbol knowledge base, sync reviewed renames with IDA/Ghidra/JADX, and track cross-version regressions.",
+      );
+      break;
+    case "license-gate-audit":
+      title = t("License & Entitlement Decision Audit");
+      summary = t(
+        "Trace entitlement checks, signature verifiers, and server/local decision branches to assess authorization boundaries.",
+      );
+      break;
+    default:
+      break;
+  }
+
+  const stepTitles = (pb.steps ?? []).map((step) => {
+    if (typeof step === "string") return step;
+    return localizePlaybookStepTitle(step.id, step.title);
+  });
+
+  return { title, summary, stepTitles };
+}
+
+function formatEventTimestamp(iso?: string): string {
+  if (!iso) return "";
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return iso;
+  try {
+    return new Date(ts).toLocaleString(intlLocale, {
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23",
+    });
+  } catch {
+    return iso;
+  }
+}
+
+function errMsg(reason: unknown, fallback: string): string {
+  if (reason instanceof Error && reason.message.trim()) return reason.message;
+  if (typeof reason === "string" && reason.trim()) return reason;
+  return fallback;
+}
 
 export function UnifiedTimelinePanel({
   target,
   compact = false,
   onJumpNode,
   onApplyPlaybook,
+  focusSeqRequest = null,
+  refreshVersion = 0,
 }: UnifiedTimelinePanelProps) {
   const [events, setEvents] = React.useState<RevlabTimelineEvent[]>([]);
   const [selectedSeq, setSelectedSeq] = React.useState<number | null>(null);
+  const [highlightedSeq, setHighlightedSeq] = React.useState<number | null>(null);
   const [sseConnected, setSseConnected] = React.useState(false);
+  const [sseError, setSseError] = React.useState<string | null>(null);
+  const [loadingInitial, setLoadingInitial] = React.useState(false);
+  const [initialLoadError, setInitialLoadError] = React.useState<string | null>(null);
   const [kindFilter, setKindFilter] = React.useState("all");
   const [auxTab, setAuxTab] = React.useState<"playbooks" | "policy">("playbooks");
   const [playbooks, setPlaybooks] = React.useState<RevlabPlaybook[]>([]);
+  const [playbooksError, setPlaybooksError] = React.useState<string | null>(null);
   const [caps, setCaps] = React.useState<RevlabCapabilitiesResponse | null>(null);
+  const [capabilitiesError, setCapabilitiesError] = React.useState<string | null>(null);
   const [policy, setPolicy] = React.useState<RevlabTargetPolicy | null>(null);
+  const [policyError, setPolicyError] = React.useState<string | null>(null);
   const [savingPolicy, setSavingPolicy] = React.useState(false);
+  const [reloadNonce, setReloadNonce] = React.useState(0);
 
   const mountedRef = React.useRef(true);
   const activeTargetIdRef = React.useRef(target.id);
   activeTargetIdRef.current = target.id;
+  const prevTargetIdRef = React.useRef<string>("");
   const lastConfirmedSeqRef = React.useRef<number>(0);
   const backfillChainRef = React.useRef<Promise<void>>(Promise.resolve());
   const pendingRecoveryTargetSeqRef = React.useRef<number>(0);
   const pendingEventsRef = React.useRef<Map<number, RevlabTimelineEvent>>(new Map());
   const retrySchedulerRef = React.useRef<BackfillRetryScheduler | null>(null);
+  const listContainerRef = React.useRef<HTMLDivElement>(null);
+  const handledFocusRequestSeqRef = React.useRef<number>(0);
+  const highlightTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
 
   React.useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       retrySchedulerRef.current?.cancel();
+      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
     };
+  }, []);
+
+  const scrollSeqIntoView = React.useCallback((seq: number) => {
+    requestAnimationFrame(() => {
+      const container = listContainerRef.current;
+      if (!container) return;
+      const row = container.querySelector<HTMLElement>(`[data-timeline-seq="${seq}"]`);
+      row?.scrollIntoView({ behavior: "smooth", block: "center" });
+    });
   }, []);
 
   React.useEffect(() => {
     let active = true;
     const currentTargetId = target.id;
+    const isTargetSwitch = prevTargetIdRef.current !== currentTargetId;
+    prevTargetIdRef.current = currentTargetId;
     let stream: ReturnType<typeof openTargetEventsStream> | null = null;
 
     retrySchedulerRef.current?.cancel();
@@ -100,13 +343,26 @@ export function UnifiedTimelinePanel({
     );
     retrySchedulerRef.current = retryScheduler;
 
-    lastConfirmedSeqRef.current = 0;
     pendingRecoveryTargetSeqRef.current = 0;
     pendingEventsRef.current.clear();
     backfillChainRef.current = Promise.resolve();
-    setEvents([]);
-    setSelectedSeq(null);
     setSseConnected(false);
+    setSseError(null);
+    setLoadingInitial(true);
+
+    if (isTargetSwitch) {
+      lastConfirmedSeqRef.current = 0;
+      setEvents([]);
+      setSelectedSeq(null);
+      setHighlightedSeq(null);
+      setInitialLoadError(null);
+      setPlaybooks([]);
+      setPlaybooksError(null);
+      setCaps(null);
+      setCapabilitiesError(null);
+      setPolicy(null);
+      setPolicyError(null);
+    }
 
     const isStale = () => !active || !mountedRef.current || activeTargetIdRef.current !== currentTargetId;
 
@@ -188,7 +444,6 @@ export function UnifiedTimelinePanel({
             );
             if (isStale()) return;
 
-            // Merge ONLY strictly contiguous confirmed events and advance cursor ONLY to reachedSeq.
             if (gapResult.events.length > 0) {
               setEvents((prev) => mergeTimelineBatch(prev, gapResult.events, MAX_TIMELINE_WINDOW));
             }
@@ -196,11 +451,9 @@ export function UnifiedTimelinePanel({
               lastConfirmedSeqRef.current = gapResult.reachedSeq;
             }
 
-            // ONLY apply deferred incoming SSE event(s) once gap recovery reached targetSeq - 1 completely.
             if (gapResult.complete && gapResult.reachedSeq >= targetSeq - 1) {
               drainContiguousPending();
             } else {
-              // Prune any buffered events already covered by the confirmed prefix.
               for (const seq of pendingEventsRef.current.keys()) {
                 if (seq <= lastConfirmedSeqRef.current) {
                   pendingEventsRef.current.delete(seq);
@@ -212,8 +465,6 @@ export function UnifiedTimelinePanel({
               retryScheduler.cancel();
               pendingRecoveryTargetSeqRef.current = 0;
             } else {
-              // Incomplete recovery (hole, hitMaxPages, error, or newer SSE high-water mark):
-              // schedule background catch-up retry even if no new SSE events ever arrive.
               scheduleRetry(gapResult.hitMaxPages && gapResult.reachedSeq > startSeq);
             }
           } else {
@@ -233,68 +484,125 @@ export function UnifiedTimelinePanel({
         });
     };
 
-    const init = async () => {
-      try {
-        const tlPromise = getTargetTimeline(currentTargetId, { limit: 200 });
-        const auxPromises = compact
-          ? Promise.resolve<[RevlabPlaybook[], RevlabCapabilitiesResponse | null, RevlabTargetPolicy | null]>([
-              [],
-              null,
-              null,
-            ])
-          : Promise.all([
-              listRevlabPlaybooks().catch(() => []),
-              getRevlabCapabilities().catch(() => null),
-              getTargetPolicy(currentTargetId).catch(() => null),
-            ]);
-
-        const [tl, [pbs, capRes, pol]] = await Promise.all([tlPromise, auxPromises]);
+    const connectStream = () => {
+      if (isStale()) return;
+      stream = openTargetEventsStream(currentTargetId, lastConfirmedSeqRef.current);
+      stream.onopen = () => {
+        if (!isStale()) {
+          setSseConnected(true);
+          setSseError(null);
+        }
+      };
+      stream.onmessage = (msg: MessageEvent) => {
         if (isStale()) return;
+        try {
+          const parsed = JSON.parse(String(msg.data)) as RevlabTimelineEvent;
+          if (!parsed || typeof parsed.seq !== "number") return;
+          if (parsed.seq <= lastConfirmedSeqRef.current) return;
 
+          const gapStart = computeBackfillStartSeq(lastConfirmedSeqRef.current, parsed.seq);
+          if (gapStart !== null || pendingRecoveryTargetSeqRef.current > lastConfirmedSeqRef.current) {
+            bufferPendingEvent(parsed);
+            retryScheduler.cancel();
+            enqueueGapBackfill(parsed.seq);
+          } else {
+            lastConfirmedSeqRef.current = parsed.seq;
+            setEvents((prev) => mergeTimelineEvent(prev, parsed, MAX_TIMELINE_WINDOW));
+          }
+        } catch {
+          /* ignore heartbeat */
+        }
+      };
+      stream.onerror = () => {
+        if (!isStale()) {
+          setSseConnected(false);
+          setSseError(t("Live stream interrupted — retrying"));
+        }
+      };
+    };
+
+    const init = async () => {
+      const tlPromise = getTargetTimeline(currentTargetId, { limit: 200 });
+      const auxPromises = compact
+        ? Promise.resolve<
+            [
+              PromiseSettledResult<RevlabPlaybook[]>,
+              PromiseSettledResult<RevlabCapabilitiesResponse>,
+              PromiseSettledResult<RevlabTargetPolicy>,
+            ]
+          >([
+            { status: "fulfilled", value: [] },
+            { status: "fulfilled", value: { hosts: [], matrix: [] } },
+            {
+              status: "fulfilled",
+              value: {
+                target_id: currentTargetId,
+                auth_mode: "read_only",
+                egress_mode: "redacted_only",
+                require_approval: true,
+              },
+            },
+          ])
+        : Promise.allSettled([
+            listRevlabPlaybooks(),
+            getRevlabCapabilities(),
+            getTargetPolicy(currentTargetId),
+          ]);
+
+      const [tlRes, auxResults] = await Promise.all([
+        tlPromise.then(
+          (value) => ({ status: "fulfilled" as const, value }),
+          (reason) => ({ status: "rejected" as const, reason }),
+        ),
+        auxPromises,
+      ]);
+
+      if (isStale()) return;
+      setLoadingInitial(false);
+
+      if (tlRes.status === "fulfilled") {
+        const tl = tlRes.value;
         const mergedInitial = mergeTimelineBatch([], tl.events ?? [], MAX_TIMELINE_WINDOW);
         const latestInitialSeq = mergedInitial.length > 0 ? mergedInitial[mergedInitial.length - 1].seq : 0;
         lastConfirmedSeqRef.current = Math.max(tl.latest_seq ?? 0, latestInitialSeq);
 
+        setInitialLoadError(null);
         setEvents(mergedInitial);
-        setSelectedSeq(mergedInitial.length > 0 ? mergedInitial[mergedInitial.length - 1].seq : null);
-        if (!compact) {
-          setPlaybooks(pbs);
-          setCaps(capRes);
-          setPolicy(pol);
+        setSelectedSeq((prev) => {
+          if (prev !== null && mergedInitial.some((ev) => ev.seq === prev)) return prev;
+          return mergedInitial.length > 0 ? mergedInitial[mergedInitial.length - 1].seq : null;
+        });
+      } else {
+        setInitialLoadError(errMsg(tlRes.reason, t("Failed to load timeline events")));
+      }
+
+      if (!compact) {
+        const [pbRes, capRes, polRes] = auxResults;
+        if (pbRes.status === "fulfilled") {
+          setPlaybooks(pbRes.value);
+          setPlaybooksError(null);
+        } else {
+          setPlaybooksError(errMsg(pbRes.reason, t("Failed to load playbook catalog")));
         }
 
-        stream = openTargetEventsStream(currentTargetId, lastConfirmedSeqRef.current);
-        stream.onopen = () => {
-          if (!isStale()) setSseConnected(true);
-        };
-        stream.onmessage = (msg: MessageEvent) => {
-          if (isStale()) return;
-          try {
-            const parsed = JSON.parse(String(msg.data)) as RevlabTimelineEvent;
-            if (!parsed || typeof parsed.seq !== "number") return;
-            if (parsed.seq <= lastConfirmedSeqRef.current) return;
+        if (capRes.status === "fulfilled") {
+          setCaps(capRes.value);
+          setCapabilitiesError(null);
+        } else {
+          setCapabilitiesError(errMsg(capRes.reason, t("Failed to load capability matrix")));
+        }
 
-            const gapStart = computeBackfillStartSeq(lastConfirmedSeqRef.current, parsed.seq);
-            if (gapStart !== null || pendingRecoveryTargetSeqRef.current > lastConfirmedSeqRef.current) {
-              // Defer merging until contiguous gap recovery confirms everything up to parsed.seq - 1.
-              bufferPendingEvent(parsed);
-              retryScheduler.cancel();
-              enqueueGapBackfill(parsed.seq);
-            } else {
-              lastConfirmedSeqRef.current = parsed.seq;
-              setEvents((prev) => mergeTimelineEvent(prev, parsed, MAX_TIMELINE_WINDOW));
-            }
-          } catch {
-            /* ignore heartbeat */
-          }
-        };
-        stream.onerror = () => {
-          if (!isStale()) setSseConnected(false);
-        };
-      } catch {
-        /* ignore */
+        if (polRes.status === "fulfilled") {
+          setPolicy(polRes.value);
+          setPolicyError(null);
+        } else {
+          setPolicyError(errMsg(polRes.reason, t("Failed to load target policy")));
+        }
       }
+
+      connectStream();
     };
+
     void init();
     return () => {
       active = false;
@@ -303,12 +611,31 @@ export function UnifiedTimelinePanel({
       pendingEventsRef.current.clear();
       stream?.close();
     };
-  }, [target.id, compact]);
+  }, [target.id, compact, refreshVersion, reloadNonce]);
 
   const filtered = React.useMemo(
     () => (kindFilter === "all" ? events : events.filter((e) => e.kind === kindFilter)),
     [events, kindFilter],
   );
+
+  // P0-06: Handle cross-panel focusSeqRequest
+  React.useEffect(() => {
+    if (!focusSeqRequest || focusSeqRequest.requestSeq === handledFocusRequestSeqRef.current) return;
+    const targetEv = events.find((e) => e.seq === focusSeqRequest.seq);
+    if (!targetEv && loadingInitial) return;
+
+    handledFocusRequestSeqRef.current = focusSeqRequest.requestSeq;
+    if (targetEv && kindFilter !== "all" && targetEv.kind !== kindFilter) {
+      setKindFilter("all");
+    }
+    setSelectedSeq(focusSeqRequest.seq);
+    setHighlightedSeq(focusSeqRequest.seq);
+    if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+    highlightTimerRef.current = setTimeout(() => {
+      setHighlightedSeq(null);
+    }, 3000);
+    scrollSeqIntoView(focusSeqRequest.seq);
+  }, [focusSeqRequest, events, kindFilter, loadingInitial, scrollSeqIntoView]);
 
   const windowSelection = React.useMemo(
     () => resolveSelectedTimelineEvent(events, selectedSeq),
@@ -322,11 +649,20 @@ export function UnifiedTimelinePanel({
   const selectedEvent = filteredSelection.event;
   const activeIdx = filteredSelection.index;
 
+  const selectEvent = React.useCallback(
+    (ev: RevlabTimelineEvent, opts?: { scroll?: boolean }) => {
+      setSelectedSeq(ev.seq);
+      if (opts?.scroll) {
+        scrollSeqIntoView(ev.seq);
+      }
+    },
+    [scrollSeqIntoView],
+  );
+
   const selectByIndex = (idx: number) => {
     const ev = filtered[idx];
     if (!ev) return;
-    setSelectedSeq(ev.seq);
-    if (ev.node_id && onJumpNode) onJumpNode(ev.node_id);
+    selectEvent(ev, { scroll: true });
   };
 
   const stepCursor = (delta: number) => {
@@ -341,6 +677,7 @@ export function UnifiedTimelinePanel({
     try {
       const updated = await updateTargetPolicy(target.id, { ...policy, ...patch });
       setPolicy(updated);
+      setPolicyError(null);
       toast.success(t("Updated target security & egress policy"));
     } catch (e) {
       toast.error(e instanceof Error ? e.message : t("Failed to save policy"));
@@ -351,6 +688,15 @@ export function UnifiedTimelinePanel({
 
   const kinds = React.useMemo(() => Array.from(new Set(events.map((e) => e.kind))), [events]);
 
+  const selectedPayloadText = React.useMemo(() => {
+    if (!selectedEvent?.payload || Object.keys(selectedEvent.payload).length === 0) return "";
+    try {
+      return JSON.stringify(selectedEvent.payload, null, 2);
+    } catch {
+      return "";
+    }
+  }, [selectedEvent]);
+
   return (
     <div className={compact ? "min-w-0 space-y-2 text-xs" : "min-w-0 space-y-4 text-xs"}>
       {/* Unified Sequenced Timeline + Replay Scrubber */}
@@ -359,9 +705,17 @@ export function UnifiedTimelinePanel({
           <div className="flex min-w-0 items-center gap-2 font-medium text-sm">
             <ActivityIcon className="size-4 shrink-0 text-primary" />
             <span className="truncate">{t("Unified Sequenced Timeline (R13)")}</span>
-            <Badge variant={sseConnected ? "secondary" : "outline"} className="shrink-0 gap-1 text-[10px]">
-              <RadioIcon className={`size-3 ${sseConnected ? "text-emerald-500" : "text-muted-foreground"}`} />
-              {sseConnected ? t("Live SSE") : t("Snapshot")}
+            <Badge
+              variant={sseConnected ? "secondary" : sseError ? "destructive" : "outline"}
+              className="shrink-0 gap-1 text-[10px]"
+              title={sseError ?? undefined}
+            >
+              <RadioIcon
+                className={`size-3 ${
+                  sseConnected ? "text-emerald-500" : sseError ? "text-current" : "text-muted-foreground"
+                }`}
+              />
+              {sseConnected ? t("Live SSE") : sseError ? t("Reconnecting") : t("Snapshot")}
             </Badge>
             {windowSelection.evicted && selectedSeq !== null && (
               <Badge variant="outline" className="shrink-0 font-mono text-[10px] text-amber-600 dark:text-amber-300">
@@ -386,7 +740,7 @@ export function UnifiedTimelinePanel({
               <option value="all">{t("All events")}</option>
               {kinds.map((k) => (
                 <option key={k} value={k}>
-                  {k}
+                  {timelineKindLabel(k)}
                 </option>
               ))}
             </select>
@@ -413,6 +767,28 @@ export function UnifiedTimelinePanel({
           </div>
         </div>
 
+        {initialLoadError && (
+          <div
+            role="alert"
+            className="flex min-w-0 items-center justify-between gap-2 rounded-md border border-red-500/40 bg-red-500/5 px-2.5 py-1.5 text-xs text-red-600 dark:text-red-400"
+          >
+            <span className="flex min-w-0 items-center gap-1.5">
+              <AlertTriangleIcon className="size-3.5 shrink-0" />
+              <span className="min-w-0 break-words">{initialLoadError}</span>
+            </span>
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-6 shrink-0 gap-1 px-2 text-[11px]"
+              disabled={loadingInitial}
+              onClick={() => setReloadNonce((n) => n + 1)}
+            >
+              <RefreshCwIcon className={loadingInitial ? "size-3 animate-spin" : "size-3"} />
+              {t("Retry")}
+            </Button>
+          </div>
+        )}
+
         {filtered.length > 0 && (
           <div className="flex min-w-0 items-center gap-2">
             <span className="shrink-0 font-mono text-[10px] text-muted-foreground tabular-nums">
@@ -430,22 +806,88 @@ export function UnifiedTimelinePanel({
           </div>
         )}
 
-        <div className={`${compact ? "max-h-44" : "max-h-64"} min-w-0 space-y-1 overflow-y-auto`}>
+        {/* Selected-event detail summary strip (P1-02) */}
+        {selectedEvent && (
+          <div className="min-w-0 space-y-1.5 rounded-md border border-primary/30 bg-primary/5 p-2 text-xs">
+            <div className="flex min-w-0 flex-wrap items-center justify-between gap-1.5">
+              <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                <Badge variant="outline" className="shrink-0 font-mono text-[10px]">
+                  #{selectedEvent.seq}
+                </Badge>
+                <Badge variant="secondary" className="shrink-0 text-[10px]">
+                  {timelineKindLabel(selectedEvent.kind)}
+                </Badge>
+                {selectedEvent.created_at && (
+                  <span className="inline-flex shrink-0 items-center gap-1 font-mono text-[10px] text-muted-foreground">
+                    <ClockIcon className="size-2.5" />
+                    {formatEventTimestamp(selectedEvent.created_at)}
+                  </span>
+                )}
+              </div>
+              {selectedEvent.node_id && onJumpNode && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-6 shrink-0 gap-1 px-2 text-[10.5px]"
+                  onClick={() => onJumpNode(selectedEvent.node_id!)}
+                >
+                  <ArrowUpRightIcon className="size-3" />
+                  {t("Locate graph node")}
+                </Button>
+              )}
+            </div>
+            <div className="min-w-0 space-y-0.5">
+              {selectedEvent.title && (
+                <div className="break-words font-medium text-foreground">{selectedEvent.title}</div>
+              )}
+              {selectedEvent.summary && selectedEvent.summary !== selectedEvent.title && (
+                <div className="break-words text-[11px] text-muted-foreground">{selectedEvent.summary}</div>
+              )}
+              {selectedEvent.node_id && (
+                <div className="truncate font-mono text-[10px] text-muted-foreground" title={selectedEvent.node_id}>
+                  {selectedEvent.node_id}
+                </div>
+              )}
+            </div>
+            {selectedPayloadText && (
+              <pre
+                className={`${
+                  compact ? "max-h-14" : "max-h-24"
+                } max-w-full overflow-auto rounded border border-border/50 bg-background/70 p-1.5 font-mono text-[10px] leading-snug text-muted-foreground`}
+              >
+                {selectedPayloadText}
+              </pre>
+            )}
+          </div>
+        )}
+
+        <div ref={listContainerRef} className={`${compact ? "max-h-44" : "max-h-64"} min-w-0 space-y-1 overflow-y-auto`}>
           {filtered.length === 0 ? (
-            <div className="py-5 text-center text-muted-foreground">{t("No timeline events recorded yet")}</div>
+            !initialLoadError && (
+              <div className="py-5 text-center text-muted-foreground">
+                {loadingInitial ? t("Loading timeline events…") : t("No timeline events recorded yet")}
+              </div>
+            )
           ) : (
             filtered.map((ev) => {
               const isSelected = selectedSeq === ev.seq;
+              const isHighlighted = highlightedSeq === ev.seq;
+              const kindText = timelineKindLabel(ev.kind);
               return (
                 <div
                   key={ev.seq}
-                  className={`flex min-w-0 items-center justify-between gap-2 rounded border px-2.5 py-1.5 transition-colors ${
-                    isSelected ? "border-primary bg-primary/5" : "border-border/50 hover:bg-muted/30"
+                  data-timeline-seq={ev.seq}
+                  className={`flex min-w-0 items-center justify-between gap-2 rounded border px-2.5 py-1.5 transition-all ${
+                    isHighlighted
+                      ? "border-primary bg-primary/10 ring-2 ring-primary/50"
+                      : isSelected
+                        ? "border-primary bg-primary/5"
+                        : "border-border/50 hover:bg-muted/30"
                   }`}
                 >
                   <button
                     type="button"
-                    onClick={() => setSelectedSeq(ev.seq)}
+                    onClick={() => selectEvent(ev)}
                     className="min-w-0 flex-1 text-left"
                   >
                     <div className="flex min-w-0 items-center gap-1.5">
@@ -453,10 +895,10 @@ export function UnifiedTimelinePanel({
                         #{ev.seq}
                       </Badge>
                       <Badge variant="secondary" className="shrink-0 text-[10px]">
-                        {ev.kind}
+                        {kindText}
                       </Badge>
                       <span className="min-w-0 truncate font-medium text-foreground">
-                        {ev.summary || ev.title || ev.kind}
+                        {ev.summary || ev.title || kindText}
                       </span>
                     </div>
                     {ev.node_id && (
@@ -509,31 +951,83 @@ export function UnifiedTimelinePanel({
           </div>
 
           {auxTab === "playbooks" ? (
-            <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
-              {playbooks.map((pb) => (
-                <div key={pb.id} className="min-w-0 space-y-1 rounded border border-border/60 bg-muted/20 p-2.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="min-w-0 truncate font-medium text-foreground">{pb.title}</span>
-                    <Badge variant="outline" className="shrink-0 text-[10px]">
-                      {pb.recommended_lens as RevlabTopicLens}
-                    </Badge>
-                  </div>
-                  <div className="text-[11px] text-muted-foreground">{pb.summary}</div>
-                  {onApplyPlaybook && (
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      className="mt-1 h-7 text-[11px]"
-                      onClick={() => onApplyPlaybook(pb)}
-                    >
-                      {t("Apply Playbook")}
-                    </Button>
-                  )}
+            <div className="min-w-0 space-y-2">
+              {playbooksError && (
+                <div className="flex min-w-0 items-center justify-between gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300">
+                  <span className="flex min-w-0 items-center gap-1.5">
+                    <AlertTriangleIcon className="size-3.5 shrink-0" />
+                    <span className="min-w-0 break-words">{playbooksError}</span>
+                  </span>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="h-6 shrink-0 px-2 text-[10px]"
+                    onClick={() => setReloadNonce((n) => n + 1)}
+                  >
+                    {t("Retry")}
+                  </Button>
                 </div>
-              ))}
+              )}
+              <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
+                {playbooks.map((pb) => {
+                  const loc = localizePlaybook(pb);
+                  return (
+                    <div key={pb.id} className="min-w-0 space-y-1.5 rounded border border-border/60 bg-muted/20 p-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="min-w-0 truncate font-medium text-foreground">{loc.title}</span>
+                        <Badge variant="outline" className="shrink-0 text-[10px]">
+                          {lensLabel(pb.recommended_lens)}
+                        </Badge>
+                      </div>
+                      <div className="text-[11px] text-muted-foreground">{loc.summary}</div>
+                      {loc.stepTitles.length > 0 && (
+                        <div className="flex flex-wrap gap-1 pt-0.5">
+                          {loc.stepTitles.map((st, idx) => (
+                            <Badge
+                              key={`${pb.id}-step-${idx}`}
+                              variant="secondary"
+                              className="max-w-full truncate text-[10px] font-normal"
+                              title={st}
+                            >
+                              {idx + 1}. {st}
+                            </Badge>
+                          ))}
+                        </div>
+                      )}
+                      {onApplyPlaybook && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          className="mt-1 h-7 text-[11px]"
+                          onClick={() => onApplyPlaybook({ ...pb, title: loc.title })}
+                        >
+                          {t("Apply Playbook")}
+                        </Button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           ) : (
             <div className="min-w-0 space-y-3">
+              {policyError && (
+                <div className="flex min-w-0 items-center justify-between gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300">
+                  <span className="flex min-w-0 items-center gap-1.5">
+                    <AlertTriangleIcon className="size-3.5 shrink-0" />
+                    <span className="min-w-0 break-words">{policyError}</span>
+                  </span>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="h-6 shrink-0 px-2 text-[10px]"
+                    onClick={() => setReloadNonce((n) => n + 1)}
+                  >
+                    {t("Retry")}
+                  </Button>
+                </div>
+              )}
+
               {policy && (
                 <div className="grid grid-cols-1 gap-2 rounded border border-border/60 bg-muted/20 p-2.5 sm:grid-cols-2">
                   <label className="min-w-0 space-y-1">
@@ -564,6 +1058,23 @@ export function UnifiedTimelinePanel({
                 </div>
               )}
 
+              {capabilitiesError && (
+                <div className="flex min-w-0 items-center justify-between gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300">
+                  <span className="flex min-w-0 items-center gap-1.5">
+                    <AlertTriangleIcon className="size-3.5 shrink-0" />
+                    <span className="min-w-0 break-words">{capabilitiesError}</span>
+                  </span>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="h-6 shrink-0 px-2 text-[10px]"
+                    onClick={() => setReloadNonce((n) => n + 1)}
+                  >
+                    {t("Retry")}
+                  </Button>
+                </div>
+              )}
+
               <div className="overflow-x-auto rounded border border-border/60">
                 <table className="w-full text-left text-[11px]">
                   <thead className="bg-muted/40 text-muted-foreground">
@@ -579,7 +1090,7 @@ export function UnifiedTimelinePanel({
                       <tr key={idx}>
                         <td className="px-2 py-1 font-medium">{row.platform}</td>
                         <td className="px-2 py-1 font-mono">{row.format}</td>
-                        <td className="px-2 py-1">{row.capability}</td>
+                        <td className="px-2 py-1">{capabilityNameLabel(row.capability)}</td>
                         <td className="px-2 py-1">
                           <Badge
                             variant={
@@ -591,7 +1102,7 @@ export function UnifiedTimelinePanel({
                             }
                             className="text-[10px]"
                           >
-                            {row.status}
+                            {capabilityStatusLabel(row.status)}
                           </Badge>
                         </td>
                       </tr>

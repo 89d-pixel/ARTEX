@@ -887,7 +887,16 @@ export type RevlabTopicLens = "feature-trace" | "decision-flow" | "protection-ma
 
 export type RevlabEdgeGranularity = "module" | "class" | "function" | "branch";
 
-export type RevlabGapReason = "packed" | "reflection" | "async" | "permission" | "truncated" | "unobserved";
+export type RevlabGapReason =
+  | "packed"
+  | "reflection"
+  | "async"
+  | "permission"
+  | "truncated"
+  | "unobserved"
+  | "native_boundary"
+  | "server_boundary"
+  | "obfuscated";
 
 export interface RevlabEvidenceFlags {
   static_fact: boolean;
@@ -903,9 +912,13 @@ export interface RevlabEvidenceFlags {
 export interface RevlabGapAnchor {
   id: string;
   anchor_node_id: string;
-  reason: RevlabGapReason;
+  reason: RevlabGapReason | string;
   summary: string;
   suggested_action?: string;
+  source_label?: string;
+  target_label?: string;
+  template_key?: string;
+  lens_relevant?: boolean;
 }
 
 export interface RevlabTopicNode {
@@ -950,6 +963,8 @@ export interface RevlabTopicProjection {
     conflict_nodes: number;
     conflict_edges?: number;
     gap_count: number;
+    highlighted_nodes?: number;
+    lens_core_nodes?: number;
   };
 }
 
