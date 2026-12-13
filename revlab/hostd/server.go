@@ -66,9 +66,10 @@ type Server struct {
 	emuInflight map[string]bool
 
 	// cacheLocks serializes concurrent IDA/Ghidra runs targeting the same
-	// persistent decompiler cache key (<tool>-<sha256_prefix>).
+	// persistent decompiler cache key (<tool>-<sha256_prefix>) using a
+	// reference-counted lock table that reclaims idle entries immediately.
 	cacheMu    sync.Mutex
-	cacheLocks map[string]*sync.Mutex
+	cacheLocks map[string]*refCountedMutex
 
 	// debugSessions manages bounded stateful read-only debugger sessions (lldb/cdb).
 	debugSessions *DebugSessionManager
@@ -117,7 +118,7 @@ func NewServer(cfg Config) (*Server, error) {
 		screenshotSem: make(chan struct{}, cfg.MaxConcurrentScreenshots),
 		mux:           http.NewServeMux(),
 		sessions:      make(map[string]time.Time),
-		cacheLocks:    make(map[string]*sync.Mutex),
+		cacheLocks:    make(map[string]*refCountedMutex),
 		debugSessions: NewDebugSessionManager(cfg.MaxDebugSessions, cfg.DebugSessionIdleTTL, cfg.DebugSessionFactory),
 	}
 

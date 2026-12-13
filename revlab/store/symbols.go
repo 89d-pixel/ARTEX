@@ -49,6 +49,11 @@ func (s *Store) syncSymbolsLocked(targetID string, changes map[string]SymbolMapp
 		}
 		n.Meta["semantic_name"] = m.SemanticName
 		n.Meta["symbol_reviewed"] = m.Reviewed
+		n.Meta["reviewed"] = m.Reviewed
+		n.Meta["human_reviewed"] = m.Reviewed
+		if m.Reviewed {
+			n.Meta["needs_review"] = false
+		}
 		changed = true
 	}
 	if changed {
@@ -64,7 +69,13 @@ const syncSymbolNodesSQL = `
 , synced AS (
     UPDATE revlab_callgraph_nodes AS n
     SET meta_json = COALESCE(NULLIF(n.meta_json, 'null'::jsonb), '{}'::jsonb)
-        || jsonb_build_object('semantic_name', w.semantic_name, 'symbol_reviewed', w.reviewed)
+        || jsonb_build_object(
+            'semantic_name', w.semantic_name,
+            'symbol_reviewed', w.reviewed,
+            'reviewed', w.reviewed,
+            'human_reviewed', w.reviewed
+        )
+        || CASE WHEN w.reviewed THEN '{"needs_review": false}'::jsonb ELSE '{}'::jsonb END
     FROM written AS w
     WHERE n.target_id = w.target_id AND n.node_id = w.symbol_id
 )
@@ -229,4 +240,35 @@ SELECT count(*), (SELECT count(*) FROM src) - count(*) FROM written`, fromTarget
 		return 0, 0, fmt.Errorf("inherit symbol mappings: %w", err)
 	}
 	return inherited, skippedReviewed, nil
+}
+
+// DeleteSymbolMapping removes a symbol mapping for (targetID, symbolID).
+func (s *Store) DeleteSymbolMapping(ctx context.Context, targetID, symbolID string) (bool, error) {
+	targetID = strings.TrimSpace(targetID)
+	symbolID = callgraph.NormalizeNodeID(symbolID)
+	if targetID == "" || symbolID == "" {
+		return false, nil
+	}
+	if s.db == nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		k := symbolMappingKey(targetID, symbolID)
+		if _, ok := s.mem.symbolMappings[k]; !ok {
+			return false, nil
+		}
+		delete(s.mem.symbolMappings, k)
+		return true, nil
+	}
+	res, err := s.db.ExecContext(ctx, `
+DELETE FROM revlab_symbol_mappings
+WHERE target_id = $1 AND symbol_id = $2
+`, targetID, symbolID)
+	if err != nil {
+		return false, fmt.Errorf("delete symbol mapping %s/%s: %w", targetID, symbolID, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
 }

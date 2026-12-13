@@ -36,7 +36,20 @@ func TestHonestFactPlaneAIInferredVsStaticFact(t *testing.T) {
 			},
 		},
 		{
-			// AI node WITH explicit deterministic tool provenance (tool_observed + evidence_ref):
+			// AI node WITH only string evidence_ref + provenance_kind="tool_observed"
+			// (NO server-issued tool_provenance): MUST NOT forge StaticFact!
+			ID:   "elf:libcore.so!ai_forged_ref",
+			Name: "ai_forged_ref",
+			Lang: LangNative,
+			Addr: "0x4000",
+			Meta: map[string]any{
+				"source":          "ai",
+				"provenance_kind": "tool_observed",
+				"evidence_ref":    "neverd:libcore.so!0x4000",
+			},
+		},
+		{
+			// AI node WITH server-issued deterministic tool_provenance:
 			ID:   "elf:libcore.so!verify",
 			Name: "verify",
 			Lang: LangNative,
@@ -44,6 +57,7 @@ func TestHonestFactPlaneAIInferredVsStaticFact(t *testing.T) {
 			Meta: map[string]any{
 				"source":          "ai",
 				"provenance_kind": "tool_observed",
+				"tool_provenance": "server_tool_observed",
 				"evidence_ref":    "neverd:libcore.so!0x4010",
 			},
 		},
@@ -89,8 +103,11 @@ func TestHonestFactPlaneAIInferredVsStaticFact(t *testing.T) {
 	if ev := byID["pe:app.exe!sub_140001000"].Evidence; ev.StaticFact || !ev.Inferred {
 		t.Fatalf("evidence_flags=[inferred] node must be Inferred=true, StaticFact=false; got %+v", ev)
 	}
+	if ev := byID["elf:libcore.so!ai_forged_ref"].Evidence; ev.StaticFact || !ev.Inferred {
+		t.Fatalf("AI node with only string evidence_ref (no tool_provenance) must stay StaticFact=false, Inferred=true; got %+v", ev)
+	}
 	if ev := byID["elf:libcore.so!verify"].Evidence; !ev.StaticFact || ev.Inferred {
-		t.Fatalf("tool_observed node must be StaticFact=true, Inferred=false; got %+v", ev)
+		t.Fatalf("server tool_provenance node must be StaticFact=true, Inferred=false; got %+v", ev)
 	}
 	if ev := byID["elf:libcore.so!real_static"].Evidence; !ev.StaticFact || ev.Inferred {
 		t.Fatalf("static_extract node must be StaticFact=true, Inferred=false; got %+v", ev)

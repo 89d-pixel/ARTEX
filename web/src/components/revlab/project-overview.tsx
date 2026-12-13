@@ -45,6 +45,7 @@ import { t } from "@/i18n";
 import { cn, copyText } from "@/lib/utils";
 
 import { getHostToolConfig, sampleRelPath, updateProjectResearchGoal } from "./api";
+import { normalizeDetectedTechniques } from "./contract-utils";
 import { hostOsLabel, isMobileTarget, kindMeta, present, targetLabel } from "./device-meta";
 import type { LaunchTaskRequest } from "./launch-task-dialog";
 import { projectKindLabel, shortSha } from "./project-list";
@@ -58,7 +59,12 @@ import type {
   RevlabTarget,
   RevlabTool,
 } from "./types";
-import { type WorkflowGraphSignals, WorkflowPipeline } from "./workflow-pipeline";
+import {
+  type WorkflowGraphSignals,
+  type WorkflowOpenOptions,
+  WorkflowPipeline,
+  type WorkflowSub,
+} from "./workflow-pipeline";
 
 interface ProjectOverviewProps {
   project: RevlabTarget;
@@ -74,7 +80,7 @@ interface ProjectOverviewProps {
   graphSignals?: WorkflowGraphSignals;
   onResearchGoalSaved: (goal: string) => void;
   onLaunchTask: (req: LaunchTaskRequest) => void;
-  onOpenSub: (sub: "overview" | "code" | "graph" | "screen" | "research" | "tasks" | "report") => void;
+  onOpenSub: (sub: WorkflowSub, opts?: WorkflowOpenOptions) => void;
   onAddSample: (source: "upload" | "device") => void;
   onOpenDeviceCenter: () => void;
   onOpenDoctor?: () => void;
@@ -296,11 +302,15 @@ export function ProjectOverview({
 
   const detectedTechniques: RevlabProtectionTechniqueSummary[] = React.useMemo(() => {
     const fromProject = project.protection_summary?.detected_techniques;
-    if (Array.isArray(fromProject) && fromProject.length > 0) return fromProject;
+    if (Array.isArray(fromProject) && fromProject.length > 0) return normalizeDetectedTechniques(fromProject);
     const fromSignals = graphSignals?.protectionSummary?.detected_techniques;
-    if (Array.isArray(fromSignals) && fromSignals.length > 0) return fromSignals;
+    if (Array.isArray(fromSignals) && fromSignals.length > 0) return normalizeDetectedTechniques(fromSignals);
     return [];
   }, [project.protection_summary, graphSignals?.protectionSummary]);
+
+  const hasConfirmedProtections = detectedTechniques.some((tech) => tech.status === "detected");
+  const resolvedNodeCount = graphSignals?.totalNodeCount;
+  const resolvedDynamicHits = graphSignals?.dynamicHitCount;
 
   const relPath = sampleRelPath(project);
   const confidenceText = formatRecognitionConfidence(project.recognition_confidence);
@@ -468,6 +478,10 @@ export function ProjectOverview({
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <button
           type="button"
+          data-testid="overview-kpi-graph"
+          data-overview-nodes={resolvedNodeCount}
+          data-coverage-state={graphSignals?.error ? "error" : resolvedDynamicHits == null ? "loading" : "ready"}
+          data-overview-dynamic-hits={typeof resolvedDynamicHits === "number" ? resolvedDynamicHits : ""}
           onClick={() => onOpenSub("graph")}
           className="flex flex-col gap-1 rounded-xl border bg-card p-3.5 text-left transition-colors hover:border-indigo-500/40"
         >
@@ -476,15 +490,20 @@ export function ProjectOverview({
             {t("Call graph & feature flows")}
           </span>
           <span className="text-lg font-semibold tabular-nums">
-            {t("{nodes} nodes · {flows} flows", { nodes: project.node_count ?? 0, flows: project.flow_count ?? 0 })}
+            {t("{nodes} nodes · {flows} flows", { nodes: resolvedNodeCount ?? "—", flows: project.flow_count ?? "—" })}
           </span>
           <span className="text-[11px] text-muted-foreground">
+            {t("{edges} edges · {sinks} behavior sinks", {
+              edges: project.edge_count ?? "—",
+              sinks: project.sink_count ?? "—",
+            })}
+          </span>
+          <span className="text-[11px] text-muted-foreground" data-testid="overview-verified">
             {graphSignals?.error
               ? t("Dynamic signal read failed (retry in pipeline)")
-              : t("{edges} edges · {sinks} behavior sinks", {
-                  edges: project.edge_count ?? 0,
-                  sinks: project.sink_count ?? 0,
-                })}
+              : typeof resolvedDynamicHits === "number"
+                ? t("{count} dynamically verified", { count: resolvedDynamicHits })
+                : t("Counting runtime hits…")}
           </span>
         </button>
 
@@ -545,7 +564,12 @@ export function ProjectOverview({
       {/* Three-column summary: Artifact Identity | Runtime/Host Environment | Toolchain & Capabilities */}
       <div className="grid gap-4 lg:grid-cols-3">
         {/* Artifact Identity Card (样本身份证) */}
-        <section className="flex flex-col gap-3 rounded-xl border bg-card p-4" aria-label={t("Artifact Identity Card")}>
+        <section
+          data-testid="artifact-identity-card"
+          tabIndex={-1}
+          className="flex flex-col gap-3 rounded-xl border bg-card p-4"
+          aria-label={t("Artifact Identity Card")}
+        >
           <div className="flex items-center justify-between gap-2">
             <h3 className="flex items-center gap-1.5 text-sm font-semibold">
               <BinaryIcon className="size-4 text-indigo-500" />
@@ -594,25 +618,35 @@ export function ProjectOverview({
             <dd className="truncate font-mono" title={relPath}>
               {relPath ?? "—"}
             </dd>
-            <dt className="text-muted-foreground">{t("Protections")}</dt>
+            <dt className="text-muted-foreground">
+              {detectedTechniques.length > 0 && !hasConfirmedProtections
+                ? t("Suspected protections")
+                : t("Protections")}
+            </dt>
             <dd className="flex flex-wrap gap-1">
               {detectedTechniques.length > 0 ? (
-                detectedTechniques.map((tech) => (
-                  <Badge
-                    key={tech.id}
-                    className={cn(
-                      "h-5 gap-1 px-1.5 text-[10px]",
-                      tech.status === "detected"
-                        ? "bg-rose-500/15 text-rose-700 dark:text-rose-300"
-                        : "border border-dashed border-amber-500/50 bg-amber-500/10 text-amber-700 dark:text-amber-300",
-                    )}
-                    title={tech.matched_signals?.join(", ") || tech.label}
-                  >
-                    <ShieldAlertIcon className="size-2.5 shrink-0" />
-                    {tech.label}
-                    {tech.evidence_node_count > 0 ? ` (${tech.evidence_node_count})` : ""}
-                  </Badge>
-                ))
+                detectedTechniques.map((tech) => {
+                  const isDetected = tech.status === "detected";
+                  return (
+                    <Badge
+                      key={tech.id}
+                      data-protection-status={tech.status}
+                      className={cn(
+                        "h-5 gap-1 px-1.5 text-[10px]",
+                        isDetected
+                          ? "bg-rose-500/15 text-rose-700 dark:text-rose-300"
+                          : "border border-dashed border-amber-500/50 bg-amber-500/10 text-amber-800 dark:text-amber-300",
+                      )}
+                      title={`${isDetected ? t("Detected") : t("Suspected")} · ${tech.matched_signals?.join(", ") || tech.label}`}
+                    >
+                      <ShieldAlertIcon className="size-2.5 shrink-0" />
+                      <span className="font-semibold">{isDetected ? t("Detected") : t("Suspected")}</span>
+                      <span>·</span>
+                      <span>{tech.label}</span>
+                      {tech.evidence_node_count > 0 ? ` (${tech.evidence_node_count})` : ""}
+                    </Badge>
+                  );
+                })
               ) : (
                 <>
                   {project.is_packed ? (

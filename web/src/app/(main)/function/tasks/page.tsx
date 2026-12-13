@@ -154,6 +154,7 @@ import {
 } from "./_state/concurrency-settings-dialog.reducer";
 import { createTaskSheetReducer, initialCreateTaskSheetState } from "./_state/create-task-sheet.reducer";
 import { initialTaskArchivesPanelState, taskArchivesPanelReducer } from "./_state/task-archives-panel.reducer";
+import { notifyPause } from "./pause-notice";
 import { bulkControlling, initTasksPageState, moveTaskCategory, tasksPageReducer } from "./_state/tasks-page.reducer";
 
 // POLL_MS is the task-list refresh interval. Task state moves on the server (planner /
@@ -521,13 +522,11 @@ export default function TasksPage() {
     async (id: string, action: "pause" | "resume") => {
       try {
         const result = await api.controlTask(id, action);
-        toast.success(
-          action === "pause"
-            ? t("Task #{id} paused", { id })
-            : result.queued
-              ? t("Task #{id} resumed, queued", { id })
-              : t("Task #{id} resumed", { id }),
-        );
+        if (action === "pause") {
+          notifyPause(t("Task #{id} paused", { id }), [result]);
+        } else {
+          toast.success(result.queued ? t("Task #{id} resumed, queued", { id }) : t("Task #{id} resumed", { id }));
+        }
       } catch (e) {
         toast.error(
           action === "pause"
@@ -711,13 +710,15 @@ export default function TasksPage() {
         const succeeded = result.items.filter((item) => item.ok);
         const failed = result.items.filter((item) => !item.ok);
         if (succeeded.length > 0) {
-          toast.success(
-            action === "pause"
-              ? t("Paused {count} tasks", { count: succeeded.length })
-              : succeeded.some((item) => item.queued)
+          if (action === "pause") {
+            notifyPause(t("Paused {count} tasks", { count: succeeded.length }), succeeded);
+          } else {
+            toast.success(
+              succeeded.some((item) => item.queued)
                 ? t("Resumed {count} tasks, some tasks were queued", { count: succeeded.length })
                 : t("Resumed {count} tasks", { count: succeeded.length }),
-          );
+            );
+          }
         }
         if (failed.length > 0) {
           const details = failed

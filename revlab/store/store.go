@@ -1277,6 +1277,114 @@ ON CONFLICT (target_id, src_id, dst_id, kind) DO UPDATE SET
 	return tx.Commit()
 }
 
+// ApplyCallGraphSemanticInheritance atomically applies explicit semantic
+// inheritance updates directly onto existing stored callgraph nodes (in-memory
+// or PostgreSQL) without routing through preserve-existing Merge semantics, so
+// reviewed / symbol_reviewed / human_reviewed / needs_review remain a single
+// consistent state machine.
+func (s *Store) ApplyCallGraphSemanticInheritance(ctx context.Context, targetID string, updates map[string]callgraph.NodeSemanticInheritanceUpdate) error {
+	targetID = strings.TrimSpace(targetID)
+	if targetID == "" {
+		return errors.New("target_id is required")
+	}
+	if len(updates) == 0 {
+		return nil
+	}
+
+	normUpdates := make(map[string]callgraph.NodeSemanticInheritanceUpdate, len(updates))
+	nodeIDs := make([]string, 0, len(updates))
+	for rawID, upd := range updates {
+		nid := callgraph.NormalizeNodeID(rawID)
+		if nid == "" {
+			continue
+		}
+		if _, dup := normUpdates[nid]; !dup {
+			nodeIDs = append(nodeIDs, nid)
+		}
+		normUpdates[nid] = upd
+	}
+	if len(nodeIDs) == 0 {
+		return nil
+	}
+	sort.Strings(nodeIDs)
+
+	if s.db == nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		g, ok := s.mem.graphs[targetID]
+		if !ok || g == nil {
+			return fmt.Errorf("callgraph for target %q not found", targetID)
+		}
+		for _, nid := range nodeIDs {
+			g.ApplyNodeSemanticInheritance(nid, normUpdates[nid])
+		}
+		return nil
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtext('revlab_cg:' || $1))", targetID); err != nil {
+		return fmt.Errorf("lock callgraph semantic inheritance: %w", err)
+	}
+
+	rows, err := tx.QueryContext(ctx, `
+SELECT node_id, meta_json
+FROM revlab_callgraph_nodes
+WHERE target_id = $1 AND node_id = ANY($2::text[])
+ORDER BY node_id ASC
+FOR UPDATE`, targetID, nodeIDs)
+	if err != nil {
+		return fmt.Errorf("lock callgraph nodes for inheritance: %w", err)
+	}
+	metas := make(map[string]map[string]any, len(nodeIDs))
+	for rows.Next() {
+		var nid string
+		var metaRaw []byte
+		if err := rows.Scan(&nid, &metaRaw); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan callgraph node meta: %w", err)
+		}
+		var m map[string]any
+		if len(metaRaw) > 0 {
+			_ = json.Unmarshal(metaRaw, &m)
+		}
+		metas[nid] = m
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+
+	for _, nid := range nodeIDs {
+		m, exists := metas[nid]
+		if !exists {
+			continue
+		}
+		tmp := callgraph.Node{ID: nid, Meta: m}
+		callgraph.ApplyNodeSemanticInheritanceToNode(&tmp, normUpdates[nid])
+		metaJSON, err := marshalJSONMap(tmp.Meta)
+		if err != nil {
+			return fmt.Errorf("marshal inherited node meta %s: %w", nid, err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+UPDATE revlab_callgraph_nodes
+SET meta_json = $3::jsonb
+WHERE target_id = $1 AND node_id = $2
+`, targetID, nid, string(metaJSON)); err != nil {
+			return fmt.Errorf("update inherited node meta %s: %w", nid, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit callgraph semantic inheritance: %w", err)
+	}
+	return nil
+}
+
 // RecordDynamicHit accumulates a runtime dynamic hit onto a target's call graph,
 // synthesizing missing nodes and dynamic edges when static analysis missed them.
 func (s *Store) RecordDynamicHit(ctx context.Context, targetID string, hit callgraph.DynamicHit) error {

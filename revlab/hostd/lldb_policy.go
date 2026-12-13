@@ -132,7 +132,90 @@ var lldbAllowedOptions = map[string]lldbOptionPolicy{
 	"po":         {short: "fLOT", long: []string{"format", "object-description", "raw-output", "show-types"}},
 }
 
-var errLLDBNotAllowed = errors.New("debugger command not allowed")
+const (
+	DebugPermissionObserve = "observe"
+	DebugPermissionControl = "control"
+)
+
+var (
+	errLLDBNotAllowed        = errors.New("debugger command not allowed")
+	errDebugPermissionDenied = errors.New("debugger command requires control permission_mode")
+)
+
+// lldbObserveAllowedScopes enumerates the strictly read-only inspection scopes
+// permitted in default "observe" permission mode. Execution-control commands
+// (continue/stepi/nexti/run), breakpoints/watchpoints mutation, process
+// lifecycle mutation, and arbitrary expressions require explicit "control" mode.
+var lldbObserveAllowedScopes = map[string]bool{
+	"bt":                true,
+	"thread backtrace":  true,
+	"thread list":       true,
+	"thread info":       true,
+	"thread select":     true,
+	"register read":     true,
+	"memory read":       true,
+	"memory find":       true,
+	"memory region":     true,
+	"x":                 true,
+	"disassemble":       true,
+	"dis":               true,
+	"di":                true,
+	"image list":        true,
+	"image lookup":      true,
+	"image dump":        true,
+	"image show-unwind": true,
+	"target modules":    true,
+	"target list":       true,
+	"target variable":   true,
+	"target symbols":    true,
+	"frame variable":    true,
+	"frame info":        true,
+	"frame select":      true,
+	"watchpoint list":   true,
+	"breakpoint list":   true,
+	"process status":    true,
+}
+
+// cdbObserveAllowedCommands enumerates the strictly read-only CDB commands
+// permitted in default "observe" permission mode.
+var cdbObserveAllowedCommands = map[string]bool{
+	"k":   true,
+	"kb":  true,
+	"kp":  true,
+	"kv":  true,
+	"kn":  true,
+	"r":   true,
+	"db":  true,
+	"dw":  true,
+	"dd":  true,
+	"dq":  true,
+	"da":  true,
+	"du":  true,
+	"dps": true,
+	"dqs": true,
+	"u":   true,
+	"uf":  true,
+	"lm":  true,
+	"lmf": true,
+	"lmv": true,
+	"dv":  true,
+	"bl":  true,
+	"~":   true,
+	"x":   true,
+}
+
+// NormalizeDebugPermissionMode validates and normalizes a debug session
+// permission mode. Empty defaults to "observe" (strictly read-only).
+func NormalizeDebugPermissionMode(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", DebugPermissionObserve:
+		return DebugPermissionObserve, nil
+	case DebugPermissionControl:
+		return DebugPermissionControl, nil
+	default:
+		return "", fmt.Errorf("invalid permission_mode %q (want %q or %q)", raw, DebugPermissionObserve, DebugPermissionControl)
+	}
+}
 
 // splitLLDBTokens splits an LLDB command line into tokens while keeping
 // balanced single-quoted literals together (e.g. -c 'x == 1') and rejecting
@@ -202,15 +285,30 @@ func splitLLDBTokens(raw string) ([]string, error) {
 	return tokens, nil
 }
 
-// ValidateLLDBCommand checks one LLDB command against the strict read-only
-// command + subcommand + per-subcommand option allowlist.
+// ValidateLLDBCommand checks one LLDB command against the full allowed command
+// + subcommand + per-subcommand option allowlist (control mode).
 func ValidateLLDBCommand(raw string) error {
-	return validateLLDBCommand(raw)
+	return validateLLDBCommandForMode(raw, DebugPermissionControl)
+}
+
+// ValidateLLDBCommandForMode validates one LLDB command under the requested
+// permission mode ("observe" for pure read-only inspection, or "control" for
+// controlled stepping/breakpoints/watchpoints).
+func ValidateLLDBCommandForMode(raw, permissionMode string) error {
+	mode, err := NormalizeDebugPermissionMode(permissionMode)
+	if err != nil {
+		return fmt.Errorf("%w: %v", errDebugPermissionDenied, err)
+	}
+	return validateLLDBCommandForMode(raw, mode)
 }
 
 // validateLLDBCommand checks one `lldb -o` or interactive LLDB command against
 // the strict command + subcommand + per-subcommand option allowlist.
 func validateLLDBCommand(raw string) error {
+	return validateLLDBCommandForMode(raw, DebugPermissionControl)
+}
+
+func validateLLDBCommandForMode(raw, mode string) error {
 	if strings.ContainsAny(raw, "\r\n\x00`|><;") {
 		return fmt.Errorf("%w: %q contains forbidden control characters, pipes, redirects, semicolons, or backticks", errLLDBNotAllowed, raw)
 	}
@@ -256,6 +354,10 @@ func validateLLDBCommand(raw string) error {
 		if strings.Contains(tok, "..") {
 			return fmt.Errorf("%w: path traversal token %q is not allowed", errLLDBNotAllowed, tok)
 		}
+	}
+
+	if mode == DebugPermissionObserve && !lldbObserveAllowedScopes[scope] {
+		return fmt.Errorf("%w: %q is not permitted in %q mode (requires %q permission_mode)", errDebugPermissionDenied, scope, DebugPermissionObserve, DebugPermissionControl)
 	}
 
 	switch scope {
@@ -395,11 +497,25 @@ func validateWatchSize(sz string) error {
 	}
 }
 
-// ValidateCDBCommand checks one Windows CDB/WinDbg command against a strict
-// read-only inspection allowlist. It refuses shell escapes (.shell), extensions
-// (!), memory/register writes (e*, f, r reg=val, .writemem), scripts, pipes,
-// redirects, and command chaining.
+// ValidateCDBCommand checks one Windows CDB/WinDbg command against the full
+// allowed CDB inspection/control allowlist. It refuses shell escapes (.shell),
+// extensions (!), memory/register writes (e*, f, r reg=val, .writemem),
+// scripts, pipes, redirects, and command chaining.
 func ValidateCDBCommand(raw string) error {
+	return validateCDBCommandForMode(raw, DebugPermissionControl)
+}
+
+// ValidateCDBCommandForMode validates one CDB command under the requested
+// permission mode ("observe" for pure read-only inspection, or "control").
+func ValidateCDBCommandForMode(raw, permissionMode string) error {
+	mode, err := NormalizeDebugPermissionMode(permissionMode)
+	if err != nil {
+		return fmt.Errorf("%w: %v", errDebugPermissionDenied, err)
+	}
+	return validateCDBCommandForMode(raw, mode)
+}
+
+func validateCDBCommandForMode(raw, mode string) error {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return fmt.Errorf("%w: empty command", errLLDBNotAllowed)
@@ -420,6 +536,16 @@ func ValidateCDBCommand(raw string) error {
 		}
 	}
 	cmd := strings.ToLower(tokens[0])
+	if err := validateCDBCommandSyntax(cmd, tokens); err != nil {
+		return err
+	}
+	if mode == DebugPermissionObserve && !cdbObserveAllowedCommands[cmd] {
+		return fmt.Errorf("%w: CDB command %q is not permitted in %q mode (requires %q permission_mode)", errDebugPermissionDenied, cmd, DebugPermissionObserve, DebugPermissionControl)
+	}
+	return nil
+}
+
+func validateCDBCommandSyntax(cmd string, tokens []string) error {
 	switch cmd {
 	case "k", "kb", "kp", "kv", "kn":
 		if len(tokens) > 2 {

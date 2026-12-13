@@ -141,14 +141,17 @@ type FridaTraceRequest struct {
 
 // FridaTraceHit summarizes real runtime hits observed on one method or symbol.
 type FridaTraceHit struct {
-	NodeID      string   `json:"node_id,omitempty"`
-	Name        string   `json:"name"`
-	HitCount    int64    `json:"hit_count"`
-	SampleArgs  string   `json:"sample_args,omitempty"`
-	SampleRet   string   `json:"sample_ret,omitempty"`
-	CallerID    string   `json:"caller_id,omitempty"`
-	CallerAddr  string   `json:"caller_addr,omitempty"`
-	StackFrames []string `json:"stack_frames,omitempty"`
+	NodeID              string         `json:"node_id,omitempty"`
+	Name                string         `json:"name"`
+	HitCount            int64          `json:"hit_count"`
+	SampleCount         int            `json:"sample_count,omitempty"`
+	CallerCounts        map[string]int `json:"caller_counts,omitempty"`
+	BacktraceConfidence string         `json:"backtrace_confidence,omitempty"`
+	SampleArgs          string         `json:"sample_args,omitempty"`
+	SampleRet           string         `json:"sample_ret,omitempty"`
+	CallerID            string         `json:"caller_id,omitempty"`
+	CallerAddr          string         `json:"caller_addr,omitempty"`
+	StackFrames         []string       `json:"stack_frames,omitempty"`
 }
 
 // FridaJNIRegistration captures a read-only JNI RegisterNatives binding
@@ -2098,7 +2101,34 @@ func nonNilHits(hits []FridaTraceHit) []FridaTraceHit {
 	if hits == nil {
 		return []FridaTraceHit{}
 	}
-	return hits
+	out := make([]FridaTraceHit, len(hits))
+	for i, h := range hits {
+		if len(h.CallerCounts) > 0 {
+			cleaned := make(map[string]int, len(h.CallerCounts))
+			totalSamples := 0
+			for caller, cnt := range h.CallerCounts {
+				k := strings.TrimSpace(caller)
+				if k == "" || cnt <= 0 {
+					continue
+				}
+				cleaned[k] += cnt
+				totalSamples += cnt
+			}
+			if len(cleaned) == 0 {
+				h.CallerCounts = nil
+			} else {
+				h.CallerCounts = cleaned
+				if h.SampleCount < totalSamples {
+					h.SampleCount = totalSamples
+				}
+			}
+		} else {
+			h.CallerCounts = nil
+		}
+		h.BacktraceConfidence = strings.ToLower(strings.TrimSpace(h.BacktraceConfidence))
+		out[i] = h
+	}
+	return out
 }
 
 func normalizeJNIRegistrations(regs []FridaJNIRegistration) []FridaJNIRegistration {
@@ -2172,6 +2202,8 @@ var jniRegistrations = [];
 var jniRegSeen = {};
 var MAX_JNI_REG_PER_CALL = 64;
 var MAX_JNI_REG_TOTAL = 256;
+var MAX_BACKTRACE_SAMPLES_PER_KEY = 64;
+var MAX_CALLER_BUCKETS_PER_KEY = 32;
 
 function pushWarn(msg) {
   if (warnings.length < 24) {
@@ -2233,6 +2265,13 @@ function formatJavaVal(v) {
   }
 }
 
+function shouldSampleBacktrace(key) {
+  if (!captureBacktrace) return false;
+  var existing = hitMap[key];
+  if (!existing) return true;
+  return (existing.sample_count || 0) < MAX_BACKTRACE_SAMPLES_PER_KEY;
+}
+
 function recordHit(key, nodeId, name, sampleArgs, sampleRet, btInfo) {
   var entry = hitMap[key];
   if (!entry) {
@@ -2240,6 +2279,9 @@ function recordHit(key, nodeId, name, sampleArgs, sampleRet, btInfo) {
       node_id: nodeId || '',
       name: name || key,
       hit_count: 0,
+      sample_count: 0,
+      caller_counts: {},
+      backtrace_confidence: '',
       sample_args: '',
       sample_ret: ''
     };
@@ -2252,10 +2294,31 @@ function recordHit(key, nodeId, name, sampleArgs, sampleRet, btInfo) {
   if (!entry.sample_ret && sampleRet) {
     entry.sample_ret = sampleRet;
   }
-  if (btInfo && (!entry.stack_frames || entry.stack_frames.length === 0)) {
-    if (btInfo.caller_id) entry.caller_id = btInfo.caller_id;
-    if (btInfo.caller_addr) entry.caller_addr = btInfo.caller_addr;
-    if (btInfo.stack_frames && btInfo.stack_frames.length > 0) {
+  if (btInfo) {
+    var callerKey = btInfo.caller_id || btInfo.caller_addr || '';
+    var hasFrames = btInfo.stack_frames && btInfo.stack_frames.length > 0;
+    if (callerKey || hasFrames) {
+      entry.sample_count = (entry.sample_count || 0) + 1;
+    }
+    if (callerKey) {
+      if (Object.prototype.hasOwnProperty.call(entry.caller_counts, callerKey)) {
+        entry.caller_counts[callerKey] += 1;
+      } else if (Object.keys(entry.caller_counts).length < MAX_CALLER_BUCKETS_PER_KEY) {
+        entry.caller_counts[callerKey] = 1;
+      }
+      if (!entry.caller_id) {
+        entry.caller_id = btInfo.caller_id || callerKey;
+      }
+    }
+    if (!entry.caller_addr && btInfo.caller_addr) {
+      entry.caller_addr = btInfo.caller_addr;
+    }
+    if (btInfo.confidence) {
+      if (!entry.backtrace_confidence || (entry.backtrace_confidence === 'exact' && btInfo.confidence === 'fuzzy')) {
+        entry.backtrace_confidence = btInfo.confidence;
+      }
+    }
+    if ((!entry.stack_frames || entry.stack_frames.length === 0) && hasFrames) {
       entry.stack_frames = btInfo.stack_frames;
     }
   }
@@ -2264,7 +2327,22 @@ function recordHit(key, nodeId, name, sampleArgs, sampleRet, btInfo) {
 function captureNativeBacktrace(ctx) {
   if (!captureBacktrace || !ctx) return null;
   try {
-    var bt = Thread.backtrace(ctx, Backtracer.FUZZY).slice(0, 6);
+    var bt = [];
+    var confidence = 'fuzzy';
+    try {
+      if (typeof Backtracer !== 'undefined' && Backtracer.ACCURATE) {
+        bt = Thread.backtrace(ctx, Backtracer.ACCURATE).slice(0, 6);
+        if (bt && bt.length > 0) {
+          confidence = 'exact';
+        }
+      }
+    } catch (ae) {
+      bt = [];
+    }
+    if (!bt || bt.length === 0) {
+      bt = Thread.backtrace(ctx, Backtracer.FUZZY).slice(0, 6);
+      confidence = 'fuzzy';
+    }
     var frames = [];
     var callerId = '';
     var callerAddr = '';
@@ -2291,7 +2369,7 @@ function captureNativeBacktrace(ctx) {
         callerId = label;
       }
     }
-    return {caller_id: callerId, caller_addr: callerAddr, stack_frames: frames};
+    return {caller_id: callerId, caller_addr: callerAddr, stack_frames: frames, confidence: confidence};
   } catch (e) {
     return null;
   }
@@ -2313,7 +2391,7 @@ function captureJavaBacktrace() {
       frames.push(cls + '.' + mth + (ln >= 0 ? ':' + ln : ''));
     }
     var caller = frames.length > 1 ? frames[1] : (frames.length > 0 ? frames[0] : '');
-    return {caller_id: caller, caller_addr: '', stack_frames: frames};
+    return {caller_id: caller, caller_addr: '', stack_frames: frames, confidence: 'exact'};
   } catch (e) {
     return null;
   }
@@ -2342,7 +2420,7 @@ function hookJavaMethod(cls, methodName, key, nodeId, displayName) {
         ov.implementation = function() {
           try {
             var btInfo = null;
-            if (captureBacktrace && (!hitMap[key] || !hitMap[key].stack_frames)) {
+            if (shouldSampleBacktrace(key)) {
               btInfo = captureJavaBacktrace();
             }
             recordHit(key, nodeId, displayName, formatJavaArgs(arguments), '', btInfo);
@@ -2405,8 +2483,7 @@ function attachNativePointer(addrPtr, key, nodeId, displayName) {
       if (captureBacktrace) {
         var needBT = false;
         for (var j = 0; j < listeners.length; j++) {
-          var existing = hitMap[listeners[j].key];
-          if (!existing || !existing.stack_frames) { needBT = true; break; }
+          if (shouldSampleBacktrace(listeners[j].key)) { needBT = true; break; }
         }
         if (needBT) {
           btInfo = captureNativeBacktrace(this.context);
@@ -2710,7 +2787,22 @@ rpc.exports = {
     for (var i = 0; i < keys.length; i++) {
       var item = hitMap[keys[i]];
       if (item && item.hit_count > 0) {
-        list.push(item);
+        var outItem = {
+          node_id: item.node_id,
+          name: item.name,
+          hit_count: item.hit_count,
+          sample_args: item.sample_args,
+          sample_ret: item.sample_ret
+        };
+        if (item.sample_count > 0) outItem.sample_count = item.sample_count;
+        if (item.caller_counts && Object.keys(item.caller_counts).length > 0) {
+          outItem.caller_counts = item.caller_counts;
+        }
+        if (item.backtrace_confidence) outItem.backtrace_confidence = item.backtrace_confidence;
+        if (item.caller_id) outItem.caller_id = item.caller_id;
+        if (item.caller_addr) outItem.caller_addr = item.caller_addr;
+        if (item.stack_frames && item.stack_frames.length > 0) outItem.stack_frames = item.stack_frames;
+        list.push(outItem);
       }
     }
     list.sort(function(a, b) {

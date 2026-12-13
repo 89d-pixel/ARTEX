@@ -16,10 +16,11 @@ import (
 const maxBatchControlIDs = 100
 
 type taskControlResult struct {
-	ID     string `json:"id"`
-	Paused bool   `json:"paused"`
-	Queued bool   `json:"queued"`
-	Status string `json:"status"`
+	CleanupWarning string `json:"cleanup_warning,omitempty"`
+	ID             string `json:"id"`
+	Paused         bool   `json:"paused"`
+	Queued         bool   `json:"queued"`
+	Status         string `json:"status"`
 }
 
 type intentControlResult struct {
@@ -63,11 +64,12 @@ func normalizeBatchTaskIDs(raw []string) []parsedTaskID {
 }
 
 type batchControlItem struct {
-	ID     string `json:"id"`
-	OK     bool   `json:"ok"`
-	Status string `json:"status,omitempty"`
-	Queued bool   `json:"queued,omitempty"`
-	Error  string `json:"error,omitempty"`
+	CleanupWarning string `json:"cleanup_warning,omitempty"`
+	ID             string `json:"id"`
+	OK             bool   `json:"ok"`
+	Status         string `json:"status,omitempty"`
+	Queued         bool   `json:"queued,omitempty"`
+	Error          string `json:"error,omitempty"`
 }
 
 func (s *Server) resumeAdmissionMode(t *Task) string {
@@ -123,15 +125,16 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 		if pauseCause == nil {
 			pauseCause = agent.AbortPausedByUser
 		}
-		s.engine.Pause(t.ID, pauseCause)
+		cleanupErr := s.engine.pauseWithCleanup(t.ID, pauseCause)
 		if err := s.m.ApplyTaskPause(t.ID); err != nil {
 			// A safety pause must remain fail-closed if persistence fails. The
 			// operator can retry pause or explicitly resume after recovery.
-			if !wasEnginePaused && !wasQueued && !errors.Is(pauseCause, agent.AbortSandboxUnavailable) {
-				s.engine.Resume(t)
-			}
-			if errors.Is(pauseCause, agent.AbortSandboxUnavailable) {
+			// A host capability warning is not a failed stop request.
+			cleanupFailed := cleanupErr != nil && !errors.Is(cleanupErr, errors.ErrUnsupported)
+			if cleanupFailed || errors.Is(pauseCause, agent.AbortSandboxUnavailable) {
 				s.cancelTaskChat(t.ID, pauseCause)
+			} else if !wasEnginePaused && !wasQueued {
+				s.engine.Resume(t)
 			}
 			return out, err
 		}
@@ -140,6 +143,12 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 		// compensated and does not lose an otherwise valid conversation turn.
 		s.cancelTaskChat(t.ID, agent.AbortChatPausedWithTask)
 		out.Paused, out.Status = true, "paused"
+		if !wasQueued && cleanupErr != nil {
+			out.CleanupWarning = "Process cleanup could not be confirmed. Background work may still be running."
+			if errors.Is(cleanupErr, errors.ErrUnsupported) {
+				out.CleanupWarning = "Detached process cleanup is not supported on this host. Background work may still be running."
+			}
+		}
 		go s.reconcileConcurrency()
 	case "resume":
 		// Admission lifts the pause through Engine.Resume, or keeps it as the
@@ -331,6 +340,7 @@ func (s *Server) controlTasksBatch(w http.ResponseWriter, r *http.Request) {
 			item.Error = err.Error()
 		} else {
 			item.OK, item.Status, item.Queued = true, result.Status, result.Queued
+			item.CleanupWarning = result.CleanupWarning
 		}
 		items = append(items, item)
 	}

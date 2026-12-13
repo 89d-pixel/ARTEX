@@ -115,6 +115,11 @@ import {
   openTargetEventsStream,
   runDynamicTrace,
 } from "./api";
+import {
+  isNodeDynamicallyVerified,
+  normalizeDetectedTechniques,
+  graphPanelCoverage,
+} from "./contract-utils";
 import { isAndroidTarget, isMobileTarget, targetLabel } from "./device-meta";
 import { FlowOutlineRail, FlowPicker } from "./flow-picker";
 import { LaunchTaskDialog, type LaunchTaskRequest, requestLaunchTask } from "./launch-task-dialog";
@@ -648,25 +653,17 @@ function resolveProtectionPills(summary?: RevlabProtectionPostureSummary | null)
   if (!summary) return [];
   // Prefer data-driven detected_techniques emitted dynamically for THIS sample.
   if (Array.isArray(summary.detected_techniques)) {
-    const out: NormalizedProtectionPill[] = [];
-    const seen = new Set<string>();
-    for (const tech of summary.detected_techniques as RevlabProtectionTechniqueSummary[]) {
-      const id = typeof tech?.id === "string" ? tech.id.trim() : "";
-      if (!id || seen.has(id)) continue;
-      if (tech.status !== "detected" && tech.status !== "suspected") continue;
-      seen.add(id);
-      out.push({
-        id,
-        label: tech.label?.trim() || id,
-        group: tech.group?.trim() || id,
-        status: tech.status,
-        evidence_node_count: Number(tech.evidence_node_count ?? 0),
-        dynamic_verified_count: Number(tech.dynamic_verified_count ?? 0),
-        matched_signals: Array.isArray(tech.matched_signals) ? tech.matched_signals : [],
-        representative_node_ids: Array.isArray(tech.representative_node_ids) ? tech.representative_node_ids : [],
-      });
-    }
-    return out;
+    const normalized = normalizeDetectedTechniques(summary.detected_techniques);
+    return normalized.map((tech) => ({
+      id: tech.id,
+      label: tech.label,
+      group: tech.group,
+      status: tech.status,
+      evidence_node_count: Number(tech.evidence_node_count ?? 0),
+      dynamic_verified_count: Number(tech.dynamic_verified_count ?? 0),
+      matched_signals: Array.isArray(tech.matched_signals) ? tech.matched_signals : [],
+      representative_node_ids: Array.isArray(tech.representative_node_ids) ? tech.representative_node_ids : [],
+    }));
   }
   // Backward-compatible fallback for older responses without detected_techniques:
   // ONLY surface actually detected or suspected mechanisms — never clutter with not_found pills.
@@ -733,7 +730,7 @@ function normalizeProtectionCategories(
 function protectionStatusLabel(status: RevlabProtectionCategorySummary["status"]): string {
   switch (status) {
     case "detected":
-      return t("Confirmed");
+      return t("Detected");
     case "suspected":
       return t("Suspected");
     default:
@@ -808,12 +805,14 @@ function ProtectionPostureStrip({
             {item.status === "detected" && (
               <span className="inline-flex items-center gap-0.5 rounded bg-rose-500/20 px-1 font-mono text-[9.5px] leading-tight tabular-nums">
                 <CheckCircle2Icon className="size-2.5 shrink-0" />
-                {item.evidence_node_count > 0 ? item.evidence_node_count : statusText}
+                {statusText}
+                {item.evidence_node_count > 0 ? ` ${item.evidence_node_count}` : ""}
               </span>
             )}
             {item.status === "suspected" && (
               <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/20 px-1 font-mono text-[9.5px] leading-tight tabular-nums">
-                ?{item.evidence_node_count > 0 ? item.evidence_node_count : ""}
+                {statusText}
+                {item.evidence_node_count > 0 ? ` ${item.evidence_node_count}` : ""}
               </span>
             )}
           </button>
@@ -6064,6 +6063,8 @@ interface CallGraphProps {
   focusNodeId?: string | null;
   /** Versioned external focus request so repeated jumps to the same node always re-trigger. */
   focusNodeRequest?: { nodeId: string; seq: number; clear?: boolean } | null;
+  /** Versioned external request from Workflow Stage 4 to focus static + dynamic cross-validation view. */
+  crossFocusRequest?: { seq: number } | null;
   /** When true, blocks changing selected node and notifies the operator. */
   selectionLocked?: boolean;
   /** Optional ARTEX task ID to scope the displayed subgraph (null/undefined = full target graph). */
@@ -6104,6 +6105,7 @@ export function CallGraph({
   hasActiveTask = false,
   focusNodeId,
   focusNodeRequest,
+  crossFocusRequest,
   selectionLocked = false,
   scopeTaskId = null,
   onClearScopeTask,
@@ -6178,6 +6180,7 @@ export function CallGraph({
   const graphReqSeqRef = React.useRef(0);
   const topicReqSeqRef = React.useRef(0);
   const prevTargetIdRef = React.useRef<string | undefined>(targetId);
+  const lastHandledCrossFocusSeqRef = React.useRef<number>(0);
   const prevScopeTaskIdRef = React.useRef<number | null>(scopeTaskId ?? null);
   const prevRefreshVersionRef = React.useRef<number | undefined>(refreshVersion);
   const legacyFocusSeqRef = React.useRef(0);
@@ -6392,12 +6395,13 @@ export function CallGraph({
         .then((g) => {
           if (cancelled || seq !== graphReqSeqRef.current || liveAc?.signal.aborted) return;
           const grown = graphGrowth(fetchedRef.current, g);
+          setError(null);
           setFetched(g);
           setLastSyncAt(Date.now());
           if (grown) setGrowth(grown);
         })
-        .catch(() => {
-          /* keep the last good graph; the manual refresh surfaces errors */
+        .catch((e: unknown) => {
+          if (!cancelled && seq === graphReqSeqRef.current && !liveAc?.signal.aborted) setError(errText(e));
         })
         .finally(() => {
           inFlight = false;
@@ -6760,6 +6764,37 @@ export function CallGraph({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [selectedId, trySetSelectedId]);
+
+  // Stage 4 ("Static & dynamic cross-validation"): focus cross-validated static+dynamic view cleanly.
+  React.useEffect(() => {
+    const seq = crossFocusRequest?.seq ?? 0;
+    if (!seq || seq === lastHandledCrossFocusSeqRef.current) return;
+    if (!data || (targetId && data.target_id !== targetId)) return;
+    lastHandledCrossFocusSeqRef.current = seq;
+    setDynamicOnly(false);
+    setHideNoise(false);
+    setActiveProtectionCategory(null);
+    setFlowFocusOnly(false);
+    const verifiedIds = new Set<string>();
+    for (const n of data.nodes) {
+      if (isNodeDynamicallyVerified(n)) verifiedIds.add(n.id);
+    }
+    if (effectiveProjection) {
+      for (const tn of effectiveProjection.nodes) {
+        if (isNodeDynamicallyVerified(tn)) verifiedIds.add(tn.id);
+      }
+    }
+    const crossFlow = (data.flows ?? []).find((flow) =>
+      [...(flow.node_ids ?? []), flow.entry_node_id ?? "", ...(flow.sink_node_ids ?? [])].some((id) =>
+        verifiedIds.has(id),
+      ),
+    );
+    if (crossFlow) {
+      setActiveFlowId(crossFlow.id);
+      setInspectorMode("flow");
+    }
+    setFitViewSeq((s) => s + 1);
+  }, [crossFocusRequest, data, targetId, effectiveProjection]);
 
   // P0-01 & P1-03 & P1-04: Execute pending external focus / clear request once the target's graph data is loaded.
   React.useEffect(() => {
@@ -7273,6 +7308,14 @@ export function CallGraph({
   const selectedTopicNode = selectedNode ? topicNodeById.get(selectedNode.id) : undefined;
   const selectedEvidence = selectedTopicNode?.evidence;
   const selectedProtectionCategories = selectedTopicNode?.protection_categories;
+  const { state: coverageState, coverage } = graphPanelCoverage(
+    loading || topicLoading, error ?? topicError, data?.stats, effectiveProjection?.stats,
+  );
+  const unifiedDynamicVerifiedCount = coverage?.verified ?? "—";
+  const unifiedTotalNodeCount = coverage?.total ?? "—";
+  const evidenceProtectionPills = resolveProtectionPills(effectiveProjection?.protection_summary);
+  const hasConfirmedEvidenceProtection = evidenceProtectionPills.some((p) => p.status === "detected");
+  const hasSuspectedEvidenceProtection = evidenceProtectionPills.some((p) => p.status === "suspected");
 
   return (
     <div className={cn("@container flex min-h-0 min-w-0 flex-col overflow-hidden rounded-xl border bg-card", heightClass, className)}>
@@ -7691,21 +7734,31 @@ export function CallGraph({
                 size="sm"
                 type="button"
                 variant="outline"
+                data-testid="graph-evidence-trigger"
+                data-coverage-state={coverageState}
+                data-total-nodes={coverage?.total}
+                data-dynamic-verified={coverage?.verified}
+                data-lens={topicLens}
                 className="h-7 shrink-0 gap-1.5 px-2 text-xs"
                 aria-label={t("Evidence")}
                 title={t("Evidence")}
               >
                 <ShieldCheckIcon className="size-3.5 text-muted-foreground" />
                 <span className="hidden @[900px]:inline">{t("Evidence")}</span>
-                {topicLoading ? (
-                  <Loader2Icon className="size-3 animate-spin text-muted-foreground" />
-                ) : topicError ? (
+                {coverageState === "error" ? (
                   <AlertTriangleIcon className="size-3 text-amber-500" />
+                ) : coverageState === "loading" ? (
+                  <Loader2Icon className="size-3 animate-spin text-muted-foreground" />
                 ) : effectiveProjection ? (
                   <span className="inline-flex items-center gap-1 font-mono text-[10.5px] tabular-nums">
-                    <span className="text-muted-foreground">S:{effectiveProjection.stats.static_fact_nodes}</span>
-                    <span className="text-emerald-600 dark:text-emerald-400">
-                      D:{effectiveProjection.stats.dynamic_verified_nodes}
+                    <span data-testid="graph-evidence-static" className="text-muted-foreground">
+                      S:{effectiveProjection.stats.static_fact_nodes}
+                    </span>
+                    <span
+                      data-testid="graph-evidence-dynamic"
+                      className="text-emerald-600 dark:text-emerald-400"
+                    >
+                      D:{unifiedDynamicVerifiedCount}
                     </span>
                     {effectiveProjection.stats.conflict_nodes > 0 && (
                       <span className="rounded bg-destructive px-1 text-[9.5px] text-destructive-foreground">
@@ -7714,8 +7767,14 @@ export function CallGraph({
                     )}
                   </span>
                 ) : stats ? (
-                  <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums">
-                    {stats.total_nodes}
+                  <span className="inline-flex items-center gap-1 font-mono text-[10.5px] text-muted-foreground tabular-nums">
+                    <span>{unifiedTotalNodeCount}</span>
+                    <span
+                      data-testid="graph-evidence-dynamic"
+                      className="text-emerald-600 dark:text-emerald-400"
+                    >
+                      D:{unifiedDynamicVerifiedCount}
+                    </span>
                   </span>
                 ) : null}
                 <ChevronDownIcon className="size-3 text-muted-foreground" />
@@ -7751,7 +7810,7 @@ export function CallGraph({
                   </div>
                   <div className="flex items-center justify-between rounded border px-2 py-1 text-emerald-700 dark:text-emerald-400">
                     <span>D · {t("Dynamic hit")}</span>
-                    <strong className="font-mono tabular-nums">{effectiveProjection.stats.dynamic_verified_nodes}</strong>
+                    <strong className="font-mono tabular-nums">{unifiedDynamicVerifiedCount}</strong>
                   </div>
                   <div className="flex items-center justify-between rounded border px-2 py-1">
                     <span className="text-muted-foreground">? · {t("Inferred by AI")}</span>
@@ -7789,7 +7848,7 @@ export function CallGraph({
                   <div className="flex items-center justify-between">
                     <span>
                       <CpuIcon className="mr-1 inline size-3" />
-                      {t("{n} methods", { n: stats.total_nodes })} · {t("{n} edges", { n: stats.total_edges })}
+                      {t("{n} methods", { n: unifiedTotalNodeCount })} · {t("{n} edges", { n: stats.total_edges })}
                     </span>
                     {view && (
                       <span className="font-mono tabular-nums">
@@ -7801,7 +7860,7 @@ export function CallGraph({
                   <div className="flex flex-wrap gap-x-3 gap-y-0.5">
                     <span className="text-emerald-700 dark:text-emerald-400">
                       <ZapIcon className="mr-0.5 inline size-3" />
-                      {t("{n} hit methods", { n: stats.dynamic_nodes })} · {t("{n} hit edges", { n: stats.dynamic_edges })}
+                      {t("{n} hit methods", { n: unifiedDynamicVerifiedCount })} · {t("{n} hit edges", { n: stats.dynamic_edges })}
                     </span>
                     <span className="text-fuchsia-700 dark:text-fuchsia-400">
                       {t("{n} JNI bridges", { n: stats.jni_bridges })}
@@ -7824,13 +7883,22 @@ export function CallGraph({
                 </div>
               )}
 
-              {/* Data-Driven Detected Protection Mechanisms inside Evidence Popover (all lenses) */}
-              {resolveProtectionPills(effectiveProjection?.protection_summary).length > 0 && (
+              {/* Data-Driven Protection Mechanisms inside Evidence Popover (P2-05 honest detected vs suspected) */}
+              {evidenceProtectionPills.length > 0 && (
                 <div className="space-y-1.5 border-t pt-2">
                   <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-muted-foreground">
                     <span className="inline-flex items-center gap-1">
-                      <ShieldAlertIcon className="size-3.5 text-rose-500" />
-                      {isZh ? "已检出防护机制" : "Detected Protections"}
+                      <ShieldAlertIcon
+                        className={cn(
+                          "size-3.5",
+                          hasConfirmedEvidenceProtection ? "text-rose-500" : "text-amber-500",
+                        )}
+                      />
+                      {hasConfirmedEvidenceProtection && hasSuspectedEvidenceProtection
+                        ? t("Protection signals (detected & suspected)")
+                        : hasConfirmedEvidenceProtection
+                          ? t("Detected protections")
+                          : t("Suspected protections")}
                     </span>
                     {activeProtectionCategory && (
                       <button

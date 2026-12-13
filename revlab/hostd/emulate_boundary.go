@@ -22,17 +22,18 @@ const (
 
 // EmulateBoundaryRequest is the body of POST /v1/emulate/boundary.
 type EmulateBoundaryRequest struct {
-	Arch       string           `json:"arch,omitempty"`
-	ABI        string           `json:"abi,omitempty"`
-	CodeHex    string           `json:"code_hex,omitempty"`
-	TaskID     string           `json:"task_id,omitempty"`
-	RelPath    string           `json:"rel_path,omitempty"`
-	EntryAddr  string           `json:"entry_addr,omitempty"`
-	StopOffset string           `json:"stop_offset,omitempty"`
-	Inputs     []map[string]any `json:"inputs,omitempty"`
-	LibcStubs  map[string]any   `json:"libc_stubs,omitempty"`
-	MaxSteps   int              `json:"max_steps,omitempty"`
-	TimeoutMs  int              `json:"timeout_ms,omitempty"`
+	Arch        string           `json:"arch,omitempty"`
+	ABI         string           `json:"abi,omitempty"`
+	AddressMode string           `json:"address_mode,omitempty"`
+	CodeHex     string           `json:"code_hex,omitempty"`
+	TaskID      string           `json:"task_id,omitempty"`
+	RelPath     string           `json:"rel_path,omitempty"`
+	EntryAddr   string           `json:"entry_addr,omitempty"`
+	StopOffset  string           `json:"stop_offset,omitempty"`
+	Inputs      []map[string]any `json:"inputs,omitempty"`
+	LibcStubs   map[string]any   `json:"libc_stubs,omitempty"`
+	MaxSteps    int              `json:"max_steps,omitempty"`
+	TimeoutMs   int              `json:"timeout_ms,omitempty"`
 }
 
 // EmulateBoundaryCase captures one input vector execution outcome.
@@ -51,14 +52,17 @@ type EmulateBoundaryCase struct {
 
 // EmulateBoundaryResponse is returned by POST /v1/emulate/boundary.
 type EmulateBoundaryResponse struct {
-	OK            bool                  `json:"ok"`
-	Arch          string                `json:"arch"`
-	CodeSize      int                   `json:"code_size"`
-	EntryOffset   string                `json:"entry_offset,omitempty"`
-	CrashDetected bool                  `json:"crash_detected"`
-	Cases         []EmulateBoundaryCase `json:"cases"`
-	DurationMs    int64                 `json:"duration_ms"`
-	Error         string                `json:"error,omitempty"`
+	OK                  bool                  `json:"ok"`
+	Arch                string                `json:"arch"`
+	CodeSize            int                   `json:"code_size"`
+	EntryOffset         string                `json:"entry_offset,omitempty"`
+	ResolvedAddressMode string                `json:"resolved_address_mode,omitempty"`
+	CrashDetected       bool                  `json:"crash_detected"`
+	Cases               []EmulateBoundaryCase `json:"cases"`
+	DurationMs          int64                 `json:"duration_ms"`
+	ErrorCode           string                `json:"error_code,omitempty"`
+	Error               string                `json:"error,omitempty"`
+	Details             map[string]any        `json:"details,omitempty"`
 }
 
 func normalizeUnicornArch(raw string) (string, error) {
@@ -95,6 +99,17 @@ func normalizeUnicornABI(raw string) (string, error) {
 	}
 }
 
+func normalizeUnicornAddressMode(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "auto":
+		return "auto", nil
+	case "va", "rva", "file_offset":
+		return strings.ToLower(strings.TrimSpace(raw)), nil
+	default:
+		return "", fmt.Errorf("unsupported address_mode %q (want auto, va, rva, or file_offset)", raw)
+	}
+}
+
 func (s *Server) resolveUnicornPython() string {
 	snap := s.Snapshot()
 	if snap.PythonPath != "" && snap.PythonModules["unicorn"] {
@@ -121,6 +136,11 @@ func (s *Server) handleEmulateBoundary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	abi, err := normalizeUnicornABI(req.ABI)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	addressMode, err := normalizeUnicornAddressMode(req.AddressMode)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -228,14 +248,15 @@ func (s *Server) handleEmulateBoundary(w http.ResponseWriter, r *http.Request) {
 		inputs = []map[string]any{{}}
 	}
 	payloadMap := map[string]any{
-		"arch":        arch,
-		"abi":         abi,
-		"code_hex":    codeHex,
-		"entry_addr":  entryAddr,
-		"stop_offset": stopOffset,
-		"inputs":      inputs,
-		"max_steps":   maxSteps,
-		"timeout_ms":  timeoutMs,
+		"arch":         arch,
+		"abi":          abi,
+		"address_mode": addressMode,
+		"code_hex":     codeHex,
+		"entry_addr":   entryAddr,
+		"stop_offset":  stopOffset,
+		"inputs":       inputs,
+		"max_steps":    maxSteps,
+		"timeout_ms":   timeoutMs,
 	}
 	if len(req.LibcStubs) > 0 {
 		payloadMap["libc_stubs"] = req.LibcStubs
@@ -278,6 +299,30 @@ func (s *Server) handleEmulateBoundary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if res.ExitCode != 0 {
+		var structured struct {
+			OK        bool           `json:"ok"`
+			ErrorCode string         `json:"error_code"`
+			Error     string         `json:"error"`
+			Details   map[string]any `json:"details"`
+		}
+		if err := json.Unmarshal([]byte(strings.TrimSpace(res.Stdout)), &structured); err == nil && structured.Error != "" {
+			status := http.StatusBadGateway
+			switch structured.ErrorCode {
+			case "ARCH_MISMATCH", "ENDIAN_MISMATCH", "ABI_MISMATCH", "INVALID_ADDRESS_MODE", "ADDRESS_RESOLUTION_ERROR", "VALIDATION_ERROR":
+				status = http.StatusBadRequest
+			}
+			writeJSON(w, status, EmulateBoundaryResponse{
+				OK:         false,
+				Arch:       arch,
+				CodeSize:   len(codeHex) / 2,
+				Cases:      []EmulateBoundaryCase{},
+				DurationMs: durMs,
+				ErrorCode:  structured.ErrorCode,
+				Error:      structured.Error,
+				Details:    structured.Details,
+			})
+			return
+		}
 		writeJSON(w, http.StatusBadGateway, EmulateBoundaryResponse{
 			OK:         false,
 			Arch:       arch,

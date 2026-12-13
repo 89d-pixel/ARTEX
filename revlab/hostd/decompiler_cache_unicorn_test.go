@@ -127,8 +127,9 @@ func TestIDAPersistentCacheReuseDecompileAddrsAndLargeExportSummary(t *testing.T
 		t.Fatalf("expected export_truncated=true for >32KB export, got %v", out2["export_truncated"])
 	}
 	artifactRel, _ := out2["export_artifact_path"].(string)
-	if !strings.HasPrefix(artifactRel, "decompiler-cache/ida-") || !strings.HasSuffix(artifactRel, "export.json") {
-		t.Fatalf("unexpected export_artifact_path: %q", artifactRel)
+	runID2, _ := out2["run_id"].(string)
+	if runID2 == "" || !strings.HasPrefix(artifactRel, "decompiler-cache/ida-") || !strings.HasSuffix(artifactRel, "export-"+runID2+".json") {
+		t.Fatalf("unexpected export_artifact_path=%q run_id=%q", artifactRel, runID2)
 	}
 	// Verify full artifact file exists on disk and parses cleanly as JSON with all 200 nodes.
 	fullRaw, err := os.ReadFile(filepath.Join(ws, filepath.FromSlash(artifactRel)))

@@ -2,6 +2,11 @@
 **/node_modules
 web/.next
 web/out
+/dist
+revlab/desktop/dist
+revlab/desktop/src-tauri/target
+revlab/desktop/src-tauri/binaries
+**/__pycache__
 server/webui/dist
 /artex
 /data

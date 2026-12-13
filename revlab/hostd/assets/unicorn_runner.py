@@ -21,6 +21,93 @@ from typing import Any
 
 PAGE_SIZE = 0x1000
 LIBC_NAMES = ("memcpy", "memset", "strlen", "strcmp", "malloc", "free")
+VALID_ADDRESS_MODES = ("auto", "va", "rva", "file_offset")
+
+# Portable permission bitmasks matching Unicorn's UC_PROT_* constants.
+PROT_NONE = 0
+PROT_READ = 1
+PROT_WRITE = 2
+PROT_EXEC = 4
+PROT_ALL = PROT_READ | PROT_WRITE | PROT_EXEC
+
+# ELF e_machine values
+EM_386 = 3
+EM_MIPS = 8
+EM_ARM = 40
+EM_X86_64 = 62
+EM_AARCH64 = 183
+
+# PE COFF Machine values
+PE_MACHINE_I386 = 0x014C
+PE_MACHINE_ARM = 0x01C0
+PE_MACHINE_THUMB = 0x01C2
+PE_MACHINE_ARMNT = 0x01C4
+PE_MACHINE_AMD64 = 0x8664
+PE_MACHINE_ARM64 = 0xAA64
+
+# PE Section Characteristics memory flags
+IMAGE_SCN_MEM_EXECUTE = 0x20000000
+IMAGE_SCN_MEM_READ = 0x40000000
+IMAGE_SCN_MEM_WRITE = 0x80000000
+
+
+class UnicornValidationError(ValueError):
+    """Structured validation/consistency error raised before emulation starts."""
+
+    def __init__(self, code: str, message: str, details: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.details = details or {}
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "error_code": self.code,
+            "error": self.message,
+            "details": self.details,
+        }
+
+
+def _format_perms(perms: int) -> str:
+    return (
+        ("r" if (perms & PROT_READ) else "-")
+        + ("w" if (perms & PROT_WRITE) else "-")
+        + ("x" if (perms & PROT_EXEC) else "-")
+    )
+
+
+def _elf_flags_to_perms(p_flags: int) -> int:
+    perms = PROT_NONE
+    if p_flags & 0x4:  # PF_R
+        perms |= PROT_READ
+    if p_flags & 0x2:  # PF_W
+        perms |= PROT_WRITE
+    if p_flags & 0x1:  # PF_X
+        perms |= PROT_EXEC
+    return perms
+
+
+def _pe_chars_to_perms(sec_chars: int) -> int:
+    perms = PROT_NONE
+    if sec_chars & IMAGE_SCN_MEM_READ:
+        perms |= PROT_READ
+    if sec_chars & IMAGE_SCN_MEM_WRITE:
+        perms |= PROT_WRITE
+    if sec_chars & IMAGE_SCN_MEM_EXECUTE:
+        perms |= PROT_EXEC
+    return perms
+
+
+def _normalize_address_mode(raw: str | None) -> str:
+    val = (raw or "auto").strip().lower()
+    if val not in VALID_ADDRESS_MODES:
+        raise UnicornValidationError(
+            "INVALID_ADDRESS_MODE",
+            f"unsupported address_mode {raw!r} (want auto, va, rva, or file_offset)",
+            {"requested_address_mode": raw, "allowed": list(VALID_ADDRESS_MODES)},
+        )
+    return val
 
 
 def align_up(value: int, alignment: int) -> int:
@@ -298,21 +385,178 @@ def _arch_spec(arch: str, abi: str = "sysv") -> dict[str, Any]:
     )
 
 
-def _merge_page_ranges(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
+def _merge_page_ranges_with_perms(
+    ranges: list[tuple[int, int, int]],
+) -> list[tuple[int, int, int]]:
+    """Align segment ranges to PAGE_SIZE, compute bitwise-OR union of permissions
+    on overlapping pages, and coalesce contiguous intervals only when permissions match."""
     if not ranges:
         return []
-    aligned = sorted(
-        (align_down(start, PAGE_SIZE), align_up(max(end, start + 1), PAGE_SIZE))
-        for start, end in ranges
-    )
-    merged: list[tuple[int, int]] = [aligned[0]]
-    for start, end in aligned[1:]:
-        prev_s, prev_e = merged[-1]
-        if start <= prev_e:
-            merged[-1] = (prev_s, max(prev_e, end))
+    aligned = [
+        (align_down(start, PAGE_SIZE), align_up(max(end, start + 1), PAGE_SIZE), perms)
+        for start, end, perms in ranges
+    ]
+    boundaries = sorted({pt for s, e, _ in aligned for pt in (s, e)})
+    elementary: list[tuple[int, int, int]] = []
+    for i in range(len(boundaries) - 1):
+        seg_s, seg_e = boundaries[i], boundaries[i + 1]
+        if seg_s >= seg_e:
+            continue
+        union_perms = PROT_NONE
+        covered = False
+        for a_s, a_e, a_perms in aligned:
+            if a_s <= seg_s and seg_e <= a_e:
+                covered = True
+                union_perms |= a_perms
+        if covered:
+            elementary.append((seg_s, seg_e, union_perms))
+    if not elementary:
+        return []
+    merged: list[tuple[int, int, int]] = [elementary[0]]
+    for start, end, perms in elementary[1:]:
+        prev_s, prev_e, prev_perms = merged[-1]
+        if start == prev_e and perms == prev_perms:
+            merged[-1] = (prev_s, end, prev_perms)
         else:
-            merged.append((start, end))
+            merged.append((start, end, perms))
     return merged
+
+
+def _merge_page_ranges(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    return [(s, e) for s, e, _ in _merge_page_ranges_with_perms([(s, e, PROT_ALL) for s, e in ranges])]
+
+
+def _validate_loaded_image_consistency(
+    loaded: dict[str, Any] | None,
+    norm_arch: str,
+    raw_abi: str | None,
+    effective_abi: str,
+) -> None:
+    """Cross-check ELF/PE machine, bitness, endianness, and explicit ABI against requested arch/abi."""
+    explicit_abi = (raw_abi or "").strip().lower()
+    explicit_is_win64 = explicit_abi in ("win64", "windows", "ms", "msvc")
+    explicit_is_sysv = explicit_abi in ("sysv", "unix", "linux", "darwin", "posix")
+
+    if explicit_is_win64 and norm_arch != "x86_64":
+        raise UnicornValidationError(
+            "ABI_MISMATCH",
+            f"ABI 'win64' is only valid for x86_64, got arch={norm_arch!r}",
+            {"requested_arch": norm_arch, "requested_abi": effective_abi},
+        )
+
+    if loaded is None:
+        return
+
+    fmt = loaded["format"]
+    bits = int(loaded["bits"])
+    endian = loaded["endian"]
+    endian_name = "little" if endian == "<" else "big"
+
+    if fmt == "ELF":
+        e_machine = int(loaded["e_machine"])
+        expected_endian = "<" if norm_arch != "mips" else ">"
+        expected_bits = 64 if norm_arch in ("arm64", "x86_64") else 32
+        elf_machine_names = {
+            EM_386: "EM_386",
+            EM_MIPS: "EM_MIPS",
+            EM_ARM: "EM_ARM",
+            EM_X86_64: "EM_X86_64",
+            EM_AARCH64: "EM_AARCH64",
+        }
+        detected_machine = elf_machine_names.get(e_machine, f"0x{e_machine:x}")
+        compatible_arches: dict[int, tuple[str, ...]] = {
+            EM_386: ("x86",),
+            EM_MIPS: ("mips",) if endian == ">" else ("mipsel",),
+            EM_ARM: ("arm", "thumb"),
+            EM_X86_64: ("x86_64",),
+            EM_AARCH64: ("arm64",),
+        }
+        allowed = compatible_arches.get(e_machine, ())
+        details = {
+            "binary_format": "ELF",
+            "e_machine": e_machine,
+            "detected_machine": detected_machine,
+            "detected_bits": bits,
+            "detected_endian": endian_name,
+            "detected_arch_candidates": list(allowed),
+            "requested_arch": norm_arch,
+            "requested_abi": effective_abi,
+        }
+        if e_machine == EM_MIPS and norm_arch in ("mips", "mipsel") and endian != expected_endian:
+            raise UnicornValidationError(
+                "ENDIAN_MISMATCH",
+                f"ELF endianness conflict: binary is {endian_name}-endian (EI_DATA={loaded['ei_data']}), incompatible with requested arch={norm_arch!r}",
+                details,
+            )
+        if norm_arch not in allowed:
+            raise UnicornValidationError(
+                "ARCH_MISMATCH",
+                f"ELF architecture conflict: binary machine={detected_machine} ({bits}-bit, {endian_name}-endian) does not match requested arch={norm_arch!r}",
+                details,
+            )
+        if bits != expected_bits:
+            raise UnicornValidationError(
+                "ARCH_MISMATCH",
+                f"ELF bitness conflict: binary is {bits}-bit ({detected_machine}), incompatible with requested arch={norm_arch!r} ({expected_bits}-bit)",
+                details,
+            )
+        if endian != expected_endian:
+            raise UnicornValidationError(
+                "ENDIAN_MISMATCH",
+                f"ELF endianness conflict: binary is {endian_name}-endian (EI_DATA={loaded['ei_data']}), incompatible with requested arch={norm_arch!r}",
+                details,
+            )
+        if explicit_is_win64:
+            raise UnicornValidationError(
+                "ABI_MISMATCH",
+                "ABI conflict: explicit 'win64' ABI is incompatible with ELF binary (expected sysv)",
+                details,
+            )
+        return
+
+    if fmt == "PE":
+        pe_machine = int(loaded["pe_machine"])
+        expected_bits = 64 if norm_arch in ("arm64", "x86_64") else 32
+        pe_machine_names = {
+            PE_MACHINE_I386: "IMAGE_FILE_MACHINE_I386",
+            PE_MACHINE_ARM: "IMAGE_FILE_MACHINE_ARM",
+            PE_MACHINE_THUMB: "IMAGE_FILE_MACHINE_THUMB",
+            PE_MACHINE_ARMNT: "IMAGE_FILE_MACHINE_ARMNT",
+            PE_MACHINE_AMD64: "IMAGE_FILE_MACHINE_AMD64",
+            PE_MACHINE_ARM64: "IMAGE_FILE_MACHINE_ARM64",
+        }
+        detected_machine = pe_machine_names.get(pe_machine, f"0x{pe_machine:04x}")
+        compatible_pe: dict[int, tuple[str, ...]] = {
+            PE_MACHINE_I386: ("x86",),
+            PE_MACHINE_ARM: ("arm", "thumb"),
+            PE_MACHINE_THUMB: ("arm", "thumb"),
+            PE_MACHINE_ARMNT: ("arm", "thumb"),
+            PE_MACHINE_AMD64: ("x86_64",),
+            PE_MACHINE_ARM64: ("arm64",),
+        }
+        allowed = compatible_pe.get(pe_machine, ())
+        details = {
+            "binary_format": "PE",
+            "pe_machine": pe_machine,
+            "detected_machine": detected_machine,
+            "detected_bits": bits,
+            "detected_endian": endian_name,
+            "detected_arch_candidates": list(allowed),
+            "requested_arch": norm_arch,
+            "requested_abi": effective_abi,
+        }
+        if norm_arch not in allowed or bits != expected_bits:
+            raise UnicornValidationError(
+                "ARCH_MISMATCH",
+                f"PE architecture conflict: binary machine={detected_machine} ({bits}-bit) does not match requested arch={norm_arch!r}",
+                details,
+            )
+        if norm_arch == "x86_64" and explicit_is_sysv:
+            raise UnicornValidationError(
+                "ABI_MISMATCH",
+                "ABI conflict: explicit 'sysv' ABI is incompatible with PE64 binary (expected win64)",
+                details,
+            )
 
 
 def _load_elf_image(code_bytes: bytes) -> dict[str, Any] | None:
@@ -324,6 +568,7 @@ def _load_elf_image(code_bytes: bytes) -> dict[str, Any] | None:
         return None
     is_64 = ei_class == 2
     endian = "<" if ei_data == 1 else ">"
+    e_machine = struct.unpack_from(endian + "H", code_bytes, 18)[0]
 
     segments: list[dict[str, Any]] = []
     got_symbols: dict[str, int] = {}
@@ -357,6 +602,7 @@ def _load_elf_image(code_bytes: bytes) -> dict[str, Any] | None:
                     "filesz": len(seg_data),
                     "file_offset": p_offset,
                     "flags": p_flags,
+                    "perms": _elf_flags_to_perms(p_flags),
                     "data": seg_data,
                 }
             )
@@ -385,11 +631,11 @@ def _load_elf_image(code_bytes: bytes) -> dict[str, Any] | None:
     if not parsed_with_elftools:
         # Pure-Python ELF32 / ELF64 program header fallback
         if is_64 and len(code_bytes) >= 64:
-            e_type, _mach, _ver, e_entry, e_phoff, _shoff, _fl, _ehs, e_phentsize, e_phnum = struct.unpack_from(
+            e_type, e_machine, _ver, e_entry, e_phoff, _shoff, _fl, _ehs, e_phentsize, e_phnum = struct.unpack_from(
                 endian + "HHIQQQIHHH", code_bytes, 16
             )
         elif not is_64 and len(code_bytes) >= 52:
-            e_type, _mach, _ver, e_entry, e_phoff, _shoff, _fl, _ehs, e_phentsize, e_phnum = struct.unpack_from(
+            e_type, e_machine, _ver, e_entry, e_phoff, _shoff, _fl, _ehs, e_phentsize, e_phnum = struct.unpack_from(
                 endian + "HHIIIIIHHH", code_bytes, 16
             )
         else:
@@ -420,6 +666,7 @@ def _load_elf_image(code_bytes: bytes) -> dict[str, Any] | None:
                         "filesz": len(seg_data),
                         "file_offset": p_offset,
                         "flags": p_flags,
+                        "perms": _elf_flags_to_perms(p_flags),
                         "data": seg_data,
                     }
                 )
@@ -435,6 +682,9 @@ def _load_elf_image(code_bytes: bytes) -> dict[str, Any] | None:
     return {
         "format": "ELF",
         "bits": 64 if is_64 else 32,
+        "e_machine": e_machine,
+        "ei_data": ei_data,
+        "endian": endian,
         "load_bias": load_bias,
         "entry_va": (e_entry + load_bias) if e_entry else segments[0]["mapped_vaddr"],
         "segments": segments,
@@ -449,7 +699,7 @@ def _load_pe_image(code_bytes: bytes) -> dict[str, Any] | None:
     if pe_off + 24 > len(code_bytes) or code_bytes[pe_off : pe_off + 4] != b"PE\x00\x00":
         return None
 
-    _machine, num_sections, _ts, _sym, _nsym, opt_size, _chars = struct.unpack_from(
+    machine, num_sections, _ts, _sym, _nsym, opt_size, _chars = struct.unpack_from(
         "<HHIIIHH", code_bytes, pe_off + 4
     )
     opt_off = pe_off + 24
@@ -482,7 +732,8 @@ def _load_pe_image(code_bytes: bytes) -> dict[str, Any] | None:
             "memsz": max(hdr_sz, PAGE_SIZE),
             "filesz": hdr_sz,
             "file_offset": 0,
-            "flags": 4,
+            "flags": IMAGE_SCN_MEM_READ,
+            "perms": PROT_READ,
             "data": code_bytes[:hdr_sz],
         }
     )
@@ -509,6 +760,7 @@ def _load_pe_image(code_bytes: bytes) -> dict[str, Any] | None:
                 "filesz": len(sec_data),
                 "file_offset": raw_ptr,
                 "flags": sec_chars,
+                "perms": _pe_chars_to_perms(sec_chars),
                 "data": sec_data,
             }
         )
@@ -519,6 +771,8 @@ def _load_pe_image(code_bytes: bytes) -> dict[str, Any] | None:
     return {
         "format": "PE",
         "bits": 64 if is_64 else 32,
+        "pe_machine": machine,
+        "endian": "<",
         "load_bias": image_base,
         "entry_va": image_base + entry_rva if entry_rva else segments[1]["mapped_vaddr"],
         "segments": segments,
@@ -526,29 +780,92 @@ def _load_pe_image(code_bytes: bytes) -> dict[str, Any] | None:
     }
 
 
-def _resolve_loaded_addr(addr_spec: int, loaded: dict[str, Any], allow_zero_entry: bool) -> int:
+def _resolve_loaded_addr(
+    addr_spec: int,
+    loaded: dict[str, Any],
+    allow_zero_entry: bool,
+    address_mode: str = "auto",
+) -> tuple[int, str]:
+    mode = _normalize_address_mode(address_mode)
     if addr_spec == 0 and allow_zero_entry:
-        return int(loaded["entry_va"])
+        return int(loaded["entry_va"]), ("va" if mode == "auto" else mode)
+
     segments = loaded["segments"]
     bias = int(loaded["load_bias"])
-    # 1. Exact virtual address inside a mapped segment
-    for seg in segments:
-        s = seg["mapped_vaddr"]
-        if s <= addr_spec < s + seg["memsz"]:
-            return addr_spec
-    # 2. RVA / PIE relative offset + load_bias
-    cand = bias + addr_spec
-    for seg in segments:
-        s = seg["mapped_vaddr"]
-        if s <= cand < s + seg["memsz"]:
-            return cand
-    # 3. File offset translated into mapped virtual address
-    for seg in segments:
-        fo = seg["file_offset"]
-        fsz = seg["filesz"]
-        if fsz > 0 and fo <= addr_spec < fo + fsz:
-            return seg["mapped_vaddr"] + (addr_spec - fo)
-    raise ValueError(f"address/offset 0x{addr_spec:x} does not fall within any loaded {loaded['format']} segment")
+    rva_base = bias if bias else align_down(min(seg["mapped_vaddr"] for seg in segments), PAGE_SIZE)
+
+    def _try_va() -> int | None:
+        for seg in segments:
+            s = seg["mapped_vaddr"]
+            if s <= addr_spec < s + seg["memsz"]:
+                return addr_spec
+        return None
+
+    def _try_rva() -> int | None:
+        cand = rva_base + addr_spec
+        for seg in segments:
+            s = seg["mapped_vaddr"]
+            if s <= cand < s + seg["memsz"]:
+                return cand
+        return None
+
+    def _try_file_offset() -> int | None:
+        # Prefer real sections over synthetic PE_HEADERS when resolving file offsets.
+        ordered = [seg for seg in segments if seg.get("name") != "PE_HEADERS"] + [
+            seg for seg in segments if seg.get("name") == "PE_HEADERS"
+        ]
+        for seg in ordered:
+            fo = seg["file_offset"]
+            fsz = seg["filesz"]
+            if fsz > 0 and fo <= addr_spec < fo + fsz:
+                return seg["mapped_vaddr"] + (addr_spec - fo)
+        return None
+
+    if mode == "va":
+        va = _try_va()
+        if va is not None:
+            return va, "va"
+        raise UnicornValidationError(
+            "ADDRESS_RESOLUTION_ERROR",
+            f"VA 0x{addr_spec:x} does not fall within any loaded {loaded['format']} segment",
+            {"address": hex(addr_spec), "address_mode": mode, "loader_format": loaded["format"]},
+        )
+
+    if mode == "rva":
+        va = _try_rva()
+        if va is not None:
+            return va, "rva"
+        raise UnicornValidationError(
+            "ADDRESS_RESOLUTION_ERROR",
+            f"RVA 0x{addr_spec:x} (base 0x{rva_base:x}) does not fall within any loaded {loaded['format']} segment",
+            {"address": hex(addr_spec), "address_mode": mode, "rva_base": hex(rva_base), "loader_format": loaded["format"]},
+        )
+
+    if mode == "file_offset":
+        va = _try_file_offset()
+        if va is not None:
+            return va, "file_offset"
+        raise UnicornValidationError(
+            "ADDRESS_RESOLUTION_ERROR",
+            f"file_offset 0x{addr_spec:x} does not fall within any loaded {loaded['format']} segment",
+            {"address": hex(addr_spec), "address_mode": mode, "loader_format": loaded["format"]},
+        )
+
+    # mode == "auto": VA -> RVA -> file_offset
+    va = _try_va()
+    if va is not None:
+        return va, "va"
+    va = _try_rva()
+    if va is not None:
+        return va, "rva"
+    va = _try_file_offset()
+    if va is not None:
+        return va, "file_offset"
+    raise UnicornValidationError(
+        "ADDRESS_RESOLUTION_ERROR",
+        f"address/offset 0x{addr_spec:x} does not fall within any loaded {loaded['format']} segment",
+        {"address": hex(addr_spec), "address_mode": mode, "loader_format": loaded["format"]},
+    )
 
 
 def _disasm_at_pc(arch: str, code_bytes: bytes, pc: int) -> str | None:
@@ -606,13 +923,22 @@ def emulate_snippet(
     timeout_ms: int = 2000,
     abi: str | None = None,
     libc_stubs: dict[str, Any] | None = None,
+    address_mode: str = "auto",
 ) -> dict[str, Any]:
     from unicorn import (
         UC_HOOK_CODE,
+        UC_HOOK_MEM_PROT,
         UC_HOOK_MEM_UNMAPPED,
+        UC_MEM_FETCH_PROT,
         UC_MEM_FETCH_UNMAPPED,
+        UC_MEM_READ_PROT,
         UC_MEM_READ_UNMAPPED,
+        UC_MEM_WRITE_PROT,
         UC_MEM_WRITE_UNMAPPED,
+        UC_PROT_ALL,
+        UC_PROT_EXEC,
+        UC_PROT_READ,
+        UC_PROT_WRITE,
         Uc,
         UcError,
     )
@@ -622,58 +948,106 @@ def emulate_snippet(
 
     norm_arch = _normalize_arch(arch)
     effective_abi = _normalize_abi(abi, norm_arch, code_bytes)
+    norm_addr_mode = _normalize_address_mode(address_mode)
     spec = _arch_spec(norm_arch, effective_abi)
     ptr_size = spec["ptr_size"]
     ptr_fmt = spec["endian"] + ("Q" if ptr_size == 8 else "I")
 
-    # 1. Load image: real ELF/PE segments at VAs, or raw shellcode flat mapping
+    # 1. Load image: real ELF/PE segments at VAs, or raw shellcode flat mapping.
+    # Cross-validate ELF/PE machine, endianness, bitness, and ABI before running!
     loaded = _load_elf_image(code_bytes) or _load_pe_image(code_bytes)
+    _validate_loaded_image_consistency(loaded, norm_arch, abi, effective_abi)
+
     mu = Uc(spec["uc_arch"], spec["uc_mode"])
 
     mapped_segments_info: list[dict[str, Any]] = []
-    mapped_ranges: list[tuple[int, int]] = []
+    mapped_regions_info: list[dict[str, Any]] = []
+    mapped_ranges: list[tuple[int, int, int]] = []
     got_symbols: dict[str, int] = {}
+    resolved_address_mode = norm_addr_mode
 
     if loaded is not None:
         loader_format = loaded["format"]
         got_symbols = dict(loaded.get("got_symbols") or {})
         raw_ranges = [
-            (seg["mapped_vaddr"], seg["mapped_vaddr"] + seg["memsz"])
+            (seg["mapped_vaddr"], seg["mapped_vaddr"] + seg["memsz"], int(seg.get("perms", PROT_READ)))
             for seg in loaded["segments"]
         ]
-        mapped_ranges = _merge_page_ranges(raw_ranges)
-        for m_start, m_end in mapped_ranges:
-            mu.mem_map(m_start, m_end - m_start)
+        mapped_ranges = _merge_page_ranges_with_perms(raw_ranges)
+        for m_start, m_end, m_perms in mapped_ranges:
+            mu.mem_map(m_start, m_end - m_start, m_perms)
+            mapped_regions_info.append(
+                {
+                    "start": hex(m_start),
+                    "end": hex(m_end),
+                    "size": m_end - m_start,
+                    "perms": _format_perms(m_perms),
+                    "perms_mask": m_perms,
+                }
+            )
         for seg in loaded["segments"]:
             if seg["data"]:
                 mu.mem_write(seg["mapped_vaddr"], seg["data"])
+            seg_perms = int(seg.get("perms", PROT_READ))
             mapped_segments_info.append(
                 {
                     "name": seg.get("name", "PT_LOAD"),
                     "vaddr": hex(seg["mapped_vaddr"]),
                     "memsz": seg["memsz"],
                     "filesz": seg["filesz"],
+                    "perms": _format_perms(seg_perms),
+                    "perms_mask": seg_perms,
                 }
             )
         code_base = mapped_ranges[0][0]
-        highest_code_end = max(end for _, end in mapped_ranges)
-        code_size = sum(end - start for start, end in mapped_ranges)
-        start_addr = _resolve_loaded_addr(entry_offset, loaded, allow_zero_entry=True)
-        end_addr = _resolve_loaded_addr(stop_offset, loaded, allow_zero_entry=False) if stop_offset > 0 else 0
+        highest_code_end = max(end for _, end, _ in mapped_ranges)
+        code_size = sum(end - start for start, end, _ in mapped_ranges)
+        start_addr, resolved_address_mode = _resolve_loaded_addr(
+            entry_offset, loaded, allow_zero_entry=True, address_mode=norm_addr_mode
+        )
+        if stop_offset > 0:
+            end_addr, _ = _resolve_loaded_addr(
+                stop_offset, loaded, allow_zero_entry=False, address_mode=norm_addr_mode
+            )
+        else:
+            end_addr = 0
     else:
         loader_format = "RAW"
-        if entry_offset < 0 or entry_offset >= len(code_bytes):
-            raise ValueError(
-                f"entry_offset 0x{entry_offset:x} out of range (size=0x{len(code_bytes):x})"
-            )
         code_base = 0x00400000
         code_size = max(0x10000, align_up(len(code_bytes), PAGE_SIZE))
-        mu.mem_map(code_base, code_size)
+        if norm_addr_mode == "va":
+            if not (code_base <= entry_offset < code_base + len(code_bytes)):
+                raise UnicornValidationError(
+                    "ADDRESS_RESOLUTION_ERROR",
+                    f"VA 0x{entry_offset:x} out of range for RAW buffer at 0x{code_base:x}..0x{code_base + len(code_bytes):x}",
+                    {"address": hex(entry_offset), "address_mode": norm_addr_mode, "code_base": hex(code_base)},
+                )
+            start_addr = entry_offset
+            resolved_address_mode = "va"
+            end_addr = stop_offset if stop_offset > 0 else 0
+        else:
+            if entry_offset < 0 or entry_offset >= len(code_bytes):
+                raise UnicornValidationError(
+                    "ADDRESS_RESOLUTION_ERROR",
+                    f"entry_offset 0x{entry_offset:x} out of range (size=0x{len(code_bytes):x})",
+                    {"address": hex(entry_offset), "address_mode": norm_addr_mode, "code_size": len(code_bytes)},
+                )
+            start_addr = code_base + entry_offset
+            resolved_address_mode = "file_offset" if norm_addr_mode == "auto" else norm_addr_mode
+            end_addr = (code_base + stop_offset) if stop_offset > 0 else 0
+        mu.mem_map(code_base, code_size, UC_PROT_ALL)
         mu.mem_write(code_base, code_bytes)
         highest_code_end = code_base + code_size
-        mapped_ranges = [(code_base, highest_code_end)]
-        start_addr = code_base + entry_offset
-        end_addr = (code_base + stop_offset) if stop_offset > 0 else 0
+        mapped_ranges = [(code_base, highest_code_end, UC_PROT_ALL)]
+        mapped_regions_info.append(
+            {
+                "start": hex(code_base),
+                "end": hex(highest_code_end),
+                "size": code_size,
+                "perms": "rwx",
+                "perms_mask": int(UC_PROT_ALL),
+            }
+        )
 
     # 2. Allocate non-overlapping stack, virtual heap, mini-libc stub page, and return sentinel
     stack_base = align_up(highest_code_end + 0x10000, 0x10000)
@@ -686,10 +1060,10 @@ def emulate_snippet(
     sentinel_size = PAGE_SIZE
     ret_sentinel = sentinel_base
 
-    mu.mem_map(stack_base, stack_size)
-    mu.mem_map(heap_base, heap_size)
-    mu.mem_map(stub_base, stub_size)
-    mu.mem_map(sentinel_base, sentinel_size)
+    mu.mem_map(stack_base, stack_size, UC_PROT_READ | UC_PROT_WRITE)
+    mu.mem_map(heap_base, heap_size, UC_PROT_READ | UC_PROT_WRITE)
+    mu.mem_map(stub_base, stub_size, UC_PROT_READ | UC_PROT_EXEC)
+    mu.mem_map(sentinel_base, sentinel_size, UC_PROT_READ | UC_PROT_EXEC)
 
     if end_addr == 0:
         end_addr = ret_sentinel
@@ -889,18 +1263,21 @@ def emulate_snippet(
 
     mu.hook_add(UC_HOOK_CODE, _code_hook)
 
-    # 6. UC_HOOK_MEM_UNMAPPED diagnostic report (exact PC, faulting addr, access type, Capstone disasm)
+    # 6. UC_HOOK_MEM_UNMAPPED + UC_HOOK_MEM_PROT diagnostic report
     fault_diagnostic: dict[str, Any] | None = None
     access_names = {
         UC_MEM_READ_UNMAPPED: "READ_UNMAPPED",
         UC_MEM_WRITE_UNMAPPED: "WRITE_UNMAPPED",
         UC_MEM_FETCH_UNMAPPED: "FETCH_UNMAPPED",
+        UC_MEM_READ_PROT: "READ_PROT",
+        UC_MEM_WRITE_PROT: "WRITE_PROT",
+        UC_MEM_FETCH_PROT: "FETCH_PROT",
     }
 
-    def _unmapped_hook(uc: Any, access: int, address: int, size: int, value: int, _user_data: Any) -> bool:
+    def _mem_fault_hook(uc: Any, access: int, address: int, size: int, value: int, _user_data: Any) -> bool:
         nonlocal fault_diagnostic
         pc_now = int(uc.reg_read(spec["pc"]))
-        access_str = access_names.get(access, f"UNMAPPED_{access}")
+        access_str = access_names.get(access, f"MEM_FAULT_{access}")
         read_pc = (pc_now & ~1) if norm_arch == "thumb" else pc_now
         insn_bytes = b""
         try:
@@ -916,12 +1293,12 @@ def emulate_snippet(
             "insn_bytes": insn_bytes[:8].hex(),
             "disasm": disasm,
         }
-        if access == UC_MEM_WRITE_UNMAPPED:
+        if access in (UC_MEM_WRITE_UNMAPPED, UC_MEM_WRITE_PROT):
             diag["write_value"] = hex(value)
         fault_diagnostic = diag
         return False
 
-    mu.hook_add(UC_HOOK_MEM_UNMAPPED, _unmapped_hook)
+    mu.hook_add(UC_HOOK_MEM_UNMAPPED | UC_HOOK_MEM_PROT, _mem_fault_hook)
 
     # 7. Run bounded emulation (setting LSB bit 0 for Thumb mode!)
     emu_start_pc = start_addr | spec["pc_lsb"]
@@ -944,6 +1321,7 @@ def emulate_snippet(
         "arch": norm_arch,
         "abi": spec["abi"],
         "loader_format": loader_format,
+        "resolved_address_mode": resolved_address_mode,
         "registers": out_regs,
         "return_reg": ret_name,
         "return_value": ret_val,
@@ -963,6 +1341,7 @@ def emulate_snippet(
             "ret_sentinel": hex(ret_sentinel),
             "libc_stubs": {k: hex(v) for k, v in builtin_stub_addrs.items()},
             "segments": mapped_segments_info,
+            "mapped_regions": mapped_regions_info,
         },
     }
     if fault_diagnostic is not None:
@@ -971,78 +1350,90 @@ def emulate_snippet(
 
 
 def _run_boundary_stdin() -> int:
-    raw = sys.stdin.read()
-    req = json.loads(raw)
-    arch = _normalize_arch(str(req.get("arch") or "arm64"))
-    abi = req.get("abi")
-    libc_stubs = req.get("libc_stubs")
-    code_hex = str(req.get("code_hex") or "").strip().replace(" ", "").replace("\n", "").replace("\r", "")
-    if code_hex.startswith(("0x", "0X")):
-        code_hex = code_hex[2:]
-    code_bytes = bytes.fromhex(code_hex)
-    entry_raw = req.get("entry_addr") or 0
-    entry_offset = _parse_int(entry_raw) if entry_raw not in ("", None) else 0
-    is_structured = code_bytes[:4] == b"\x7fELF" or code_bytes[:2] == b"MZ"
-    if not is_structured and entry_offset >= len(code_bytes):
-        # If caller supplied a virtual address (e.g. 0x400000) for an extracted
-        # raw function byte buffer, start at offset 0 of the provided slice.
-        entry_offset = 0
-    stop_raw = req.get("stop_offset") or 0
-    stop_offset = _parse_int(stop_raw) if stop_raw not in ("", None) else 0
-    max_steps = max(1, min(int(req.get("max_steps") or 10000), 200000))
-    timeout_ms = max(100, min(int(req.get("timeout_ms") or 5000), 20000))
+    try:
+        raw = sys.stdin.read()
+        req = json.loads(raw)
+        arch = _normalize_arch(str(req.get("arch") or "arm64"))
+        abi = req.get("abi")
+        address_mode = _normalize_address_mode(req.get("address_mode"))
+        libc_stubs = req.get("libc_stubs")
+        code_hex = str(req.get("code_hex") or "").strip().replace(" ", "").replace("\n", "").replace("\r", "")
+        if code_hex.startswith(("0x", "0X")):
+            code_hex = code_hex[2:]
+        code_bytes = bytes.fromhex(code_hex)
+        entry_raw = req.get("entry_addr") or 0
+        entry_offset = _parse_int(entry_raw) if entry_raw not in ("", None) else 0
+        is_structured = code_bytes[:4] == b"\x7fELF" or code_bytes[:2] == b"MZ"
+        if not is_structured and address_mode == "auto" and entry_offset >= len(code_bytes):
+            # If caller supplied a virtual address (e.g. 0x400000) for an extracted
+            # raw function byte buffer in auto mode, start at offset 0 of the provided slice.
+            entry_offset = 0
+        stop_raw = req.get("stop_offset") or 0
+        stop_offset = _parse_int(stop_raw) if stop_raw not in ("", None) else 0
+        max_steps = max(1, min(int(req.get("max_steps") or 10000), 200000))
+        timeout_ms = max(100, min(int(req.get("timeout_ms") or 5000), 20000))
 
-    inputs = req.get("inputs")
-    if not isinstance(inputs, list) or not inputs:
-        inputs = [{}]
+        inputs = req.get("inputs")
+        if not isinstance(inputs, list) or not inputs:
+            inputs = [{}]
 
-    cases = []
-    crash_detected = False
-    for vec in inputs[:32]:
-        vec_dict = vec if isinstance(vec, dict) else {}
-        res = emulate_snippet(
-            code_bytes,
-            arch=arch,
-            entry_offset=entry_offset,
-            stop_offset=stop_offset,
-            regs_in=vec_dict,
-            max_instructions=max_steps,
-            timeout_ms=timeout_ms,
-            abi=abi,
-            libc_stubs=libc_stubs,
+        cases = []
+        crash_detected = False
+        resolved_mode = address_mode
+        for vec in inputs[:32]:
+            vec_dict = vec if isinstance(vec, dict) else {}
+            res = emulate_snippet(
+                code_bytes,
+                arch=arch,
+                entry_offset=entry_offset,
+                stop_offset=stop_offset,
+                regs_in=vec_dict,
+                max_instructions=max_steps,
+                timeout_ms=timeout_ms,
+                abi=abi,
+                libc_stubs=libc_stubs,
+                address_mode=address_mode,
+            )
+            resolved_mode = res.get("resolved_address_mode", resolved_mode)
+            if res["fault"]:
+                crash_detected = True
+            case_out: dict[str, Any] = {
+                "input": vec_dict,
+                "registers": res["registers"],
+                "return_reg": res["return_reg"],
+                "return_value": res["return_value"],
+                "pc": res["pc"],
+                "steps": res["steps"],
+                "fault": res["fault"],
+                "error": res["error"],
+            }
+            if res.get("fault_diagnostic"):
+                case_out["fault_diagnostic"] = res["fault_diagnostic"]
+            if res.get("libc_calls"):
+                case_out["libc_calls"] = res["libc_calls"]
+            cases.append(case_out)
+
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "arch": arch,
+                    "code_size": len(code_bytes),
+                    "entry_offset": hex(entry_offset),
+                    "resolved_address_mode": resolved_mode,
+                    "crash_detected": crash_detected,
+                    "cases": cases,
+                },
+                ensure_ascii=False,
+            )
         )
-        if res["fault"]:
-            crash_detected = True
-        case_out: dict[str, Any] = {
-            "input": vec_dict,
-            "registers": res["registers"],
-            "return_reg": res["return_reg"],
-            "return_value": res["return_value"],
-            "pc": res["pc"],
-            "steps": res["steps"],
-            "fault": res["fault"],
-            "error": res["error"],
-        }
-        if res.get("fault_diagnostic"):
-            case_out["fault_diagnostic"] = res["fault_diagnostic"]
-        if res.get("libc_calls"):
-            case_out["libc_calls"] = res["libc_calls"]
-        cases.append(case_out)
-
-    print(
-        json.dumps(
-            {
-                "ok": True,
-                "arch": arch,
-                "code_size": len(code_bytes),
-                "entry_offset": hex(entry_offset),
-                "crash_detected": crash_detected,
-                "cases": cases,
-            },
-            ensure_ascii=False,
-        )
-    )
-    return 0
+        return 0
+    except UnicornValidationError as exc:
+        print(json.dumps(exc.to_dict(), ensure_ascii=False))
+        return 2
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "error_code": "VALIDATION_ERROR", "error": str(exc)}, ensure_ascii=False))
+        return 2
 
 
 def main() -> int:
@@ -1055,6 +1446,11 @@ def main() -> int:
         help="Architecture: arm64, arm, thumb, x86_64, x86, mips, mipsel",
     )
     parser.add_argument("--abi", default="auto", help="Calling convention ABI: auto, sysv, win64")
+    parser.add_argument(
+        "--address-mode",
+        default="auto",
+        help="Address interpretation mode: auto, va, rva, file_offset",
+    )
     parser.add_argument("--offset", type=lambda x: int(x, 0), default=0, help="Entry offset or VA")
     parser.add_argument("--stop", type=lambda x: int(x, 0), default=0, help="Stop offset/VA (0 = return sentinel)")
     parser.add_argument("--vectors", default="[]", help="JSON array of register input dicts")
@@ -1069,55 +1465,68 @@ def main() -> int:
     if not args.binary:
         parser.error("--binary is required unless --boundary-stdin is set")
 
-    data = Path(args.binary).read_bytes()
-    vectors = json.loads(args.vectors)
-    if not isinstance(vectors, list) or not vectors:
-        vectors = [{}]
-    libc_stubs = json.loads(args.libc_stubs) if args.libc_stubs else {}
+    try:
+        data = Path(args.binary).read_bytes()
+        vectors = json.loads(args.vectors)
+        if not isinstance(vectors, list) or not vectors:
+            vectors = [{}]
+        libc_stubs = json.loads(args.libc_stubs) if args.libc_stubs else {}
 
-    results = []
-    crash_detected = False
-    for vec in vectors[:32]:
-        res = emulate_snippet(
-            data,
-            arch=args.arch,
-            entry_offset=args.offset,
-            stop_offset=args.stop,
-            regs_in=vec if isinstance(vec, dict) else {},
-            max_instructions=args.max_steps,
-            timeout_ms=args.timeout_ms,
-            abi=args.abi,
-            libc_stubs=libc_stubs,
-        )
-        if res["fault"]:
-            crash_detected = True
-        entry_out: dict[str, Any] = {
-            "input": vec,
-            "output": res["registers"],
-            "return_value": res["return_value"],
-            "abi": res["abi"],
-            "loader_format": res["loader_format"],
-            "steps": res["steps"],
-            "fault": res["fault"],
-            "error": res["error"],
-        }
-        if res.get("fault_diagnostic"):
-            entry_out["fault_diagnostic"] = res["fault_diagnostic"]
-        if res.get("libc_calls"):
-            entry_out["libc_calls"] = res["libc_calls"]
-        results.append(entry_out)
+        results = []
+        crash_detected = False
+        resolved_mode = _normalize_address_mode(args.address_mode)
+        for vec in vectors[:32]:
+            res = emulate_snippet(
+                data,
+                arch=args.arch,
+                entry_offset=args.offset,
+                stop_offset=args.stop,
+                regs_in=vec if isinstance(vec, dict) else {},
+                max_instructions=args.max_steps,
+                timeout_ms=args.timeout_ms,
+                abi=args.abi,
+                libc_stubs=libc_stubs,
+                address_mode=args.address_mode,
+            )
+            resolved_mode = res.get("resolved_address_mode", resolved_mode)
+            if res["fault"]:
+                crash_detected = True
+            entry_out: dict[str, Any] = {
+                "input": vec,
+                "output": res["registers"],
+                "return_value": res["return_value"],
+                "abi": res["abi"],
+                "loader_format": res["loader_format"],
+                "resolved_address_mode": res["resolved_address_mode"],
+                "steps": res["steps"],
+                "fault": res["fault"],
+                "error": res["error"],
+            }
+            if res.get("fault_diagnostic"):
+                entry_out["fault_diagnostic"] = res["fault_diagnostic"]
+            if res.get("libc_calls"):
+                entry_out["libc_calls"] = res["libc_calls"]
+            results.append(entry_out)
 
-    print(
-        json.dumps(
-            {
-                "arch": _normalize_arch(args.arch),
-                "crash_detected": crash_detected,
-                "results": results,
-            },
-            indent=2,
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "arch": _normalize_arch(args.arch),
+                    "resolved_address_mode": resolved_mode,
+                    "crash_detected": crash_detected,
+                    "results": results,
+                },
+                indent=2,
+            )
         )
-    )
-    return 0
+        return 0
+    except UnicornValidationError as exc:
+        print(json.dumps(exc.to_dict(), indent=2))
+        return 2
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "error_code": "VALIDATION_ERROR", "error": str(exc)}, indent=2))
+        return 2
 
 
 if __name__ == "__main__":

@@ -1,8 +1,15 @@
 package main
 
 import (
+	"context"
+	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/Autumn-27/artex/revlab"
+	"github.com/Autumn-27/artex/revlab/hostd"
 )
 
 func TestCheckListenSecurity(t *testing.T) {
@@ -48,3 +55,68 @@ func TestSplitList(t *testing.T) {
 		t.Fatalf("splitList = %q", got)
 	}
 }
+
+type testClosingRunner struct {
+	closed *atomic.Int32
+}
+
+func (r *testClosingRunner) InitialOutput() string { return "ready" }
+func (r *testClosingRunner) Exec(context.Context, string) (string, bool, error) {
+	return "ok", false, nil
+}
+func (r *testClosingRunner) Close() error {
+	r.closed.Add(1)
+	return nil
+}
+
+func TestShutdownHostdServerClosesDebugSessions(t *testing.T) {
+	var closedCount atomic.Int32
+	srv, err := hostd.NewServer(hostd.Config{
+		HostID:        "shutdown-test",
+		Token:         "tok",
+		WorkspaceRoot: t.TempDir(),
+		Prober: func(context.Context, hostd.Config) hostd.ProbeResult {
+			return hostd.ProbeResult{
+				Host:      revlab.HostNode{ID: "shutdown-test", OS: revlab.HostDarwin, Arch: "arm64", Tools: []string{"lldb"}},
+				ToolPaths: map[string]string{"lldb": "/usr/bin/lldb"},
+			}
+		},
+		DebugSessionFactory: func(context.Context, hostd.DebugSessionSpec) (hostd.DebugSessionRunner, error) {
+			return &testClosingRunner{closed: &closedCount}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	// Open two debug sessions through HTTP API.
+	httpSrv := &http.Server{Handler: srv.Handler()}
+	for _, body := range []string{`{"pid":101}`, `{"pid":102}`} {
+		req, _ := http.NewRequest(http.MethodPost, "http://127.0.0.1/v1/debug/sessions", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer tok")
+		rw := newNoopResponseWriter()
+		srv.Handler().ServeHTTP(rw, req)
+		if rw.status != http.StatusOK {
+			t.Fatalf("create debug session status=%d body=%s", rw.status, rw.body.String())
+		}
+	}
+
+	shutdownHostdServer(httpSrv, srv, 2*time.Second)
+
+	if got := closedCount.Load(); got != 2 {
+		t.Fatalf("shutdownHostdServer closed %d debug sessions, want 2", got)
+	}
+}
+
+type noopResponseWriter struct {
+	header http.Header
+	status int
+	body   strings.Builder
+}
+
+func newNoopResponseWriter() *noopResponseWriter {
+	return &noopResponseWriter{header: make(http.Header), status: http.StatusOK}
+}
+func (w *noopResponseWriter) Header() http.Header         { return w.header }
+func (w *noopResponseWriter) WriteHeader(code int)        { w.status = code }
+func (w *noopResponseWriter) Write(p []byte) (int, error) { return w.body.Write(p) }

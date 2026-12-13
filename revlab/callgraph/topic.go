@@ -226,6 +226,7 @@ type TopicStats struct {
 	MethodEdgeCount      int `json:"method_edge_count"`
 	StaticFactNodes      int `json:"static_fact_nodes"`
 	DynamicVerifiedNodes int `json:"dynamic_verified_nodes"`
+	DynamicVerifiedCount int `json:"dynamic_verified_count"`
 	InferredNodes        int `json:"inferred_nodes"`
 	HumanReviewedNodes   int `json:"human_reviewed_nodes"`
 	ConflictNodes        int `json:"conflict_nodes"`
@@ -437,6 +438,7 @@ func ProjectTopicGraphWithOptions(g *Graph, lens TopicLens, opts TopicProjection
 		}
 		if ev.DynamicVerified {
 			stats.DynamicVerifiedNodes++
+			stats.DynamicVerifiedCount++
 		}
 		if ev.Inferred {
 			stats.InferredNodes++
@@ -562,24 +564,35 @@ func hasInferredEvidenceFlag(m map[string]any) bool {
 	return false
 }
 
+// IsNodeDynamicVerified reports whether n carries runtime dynamic execution
+// verification evidence (HitCount > 0, dynamic_verified metadata, dynamic
+// trace source, or trace_samples). Shared across /callgraph, /topic, and
+// overview stats so every UI page reports the exact same dynamic_verified_count.
+func IsNodeDynamicVerified(n Node) bool {
+	if n.HitCount > 0 || metaBool(n.Meta, "dynamic_verified") {
+		return true
+	}
+	source := strings.ToLower(strings.TrimSpace(metaString(n.Meta, "source")))
+	switch source {
+	case "dynamic", "frida", "watchpoint", "packet_backtrace":
+		return true
+	}
+	return len(metaStrings(n.Meta, "trace_samples")) > 0
+}
+
 func buildNodeEvidence(n Node, reviewed map[string]bool) EvidenceFlags {
 	source := strings.ToLower(strings.TrimSpace(metaString(n.Meta, "source")))
 	provKind := strings.ToLower(strings.TrimSpace(metaString(n.Meta, "provenance_kind")))
+	hasServerToolProvenance := strings.TrimSpace(metaString(n.Meta, "tool_provenance")) != ""
 
-	isDeterministicToolSource := source == "static_extract" ||
+	isDeterministicToolSource := hasServerToolProvenance ||
+		source == "static_extract" ||
 		source == "decompiler" ||
 		source == "ida" ||
 		source == "ghidra" ||
 		source == "jadx" ||
 		source == "neverd" ||
-		source == "adapter" ||
-		provKind == "tool_observed"
-
-	hasToolEvidence := isDeterministicToolSource ||
-		metaBool(n.Meta, "static_fact") ||
-		metaString(n.Meta, "runtime_dump_source") != "" ||
-		metaString(n.Meta, "evidence_ref") != "" ||
-		len(metaStrings(n.Meta, "static_evidence")) > 0
+		source == "adapter"
 
 	isAIAuthored := source == "ai" ||
 		source == "llm" ||
@@ -589,27 +602,28 @@ func buildNodeEvidence(n Node, reviewed map[string]bool) EvidenceFlags {
 		metaBool(n.Meta, "inferred") ||
 		hasInferredEvidenceFlag(n.Meta)
 
-	isDyn := n.HitCount > 0 ||
-		metaBool(n.Meta, "dynamic_verified") ||
-		source == "dynamic" ||
-		source == "frida" ||
-		source == "watchpoint" ||
-		source == "packet_backtrace" ||
-		len(metaStrings(n.Meta, "trace_samples")) > 0
+	// P1-10: An AI-authored node NEVER earns StaticFact merely from an arbitrary
+	// LLM-supplied string evidence_ref, static_evidence, or provenance_kind="tool_observed".
+	// Only server-issued tool_provenance (or runtime_dump_source / deterministic
+	// non-AI tool ingestion) establishes StaticFact.
+	hasToolEvidence := isDeterministicToolSource ||
+		metaString(n.Meta, "runtime_dump_source") != "" ||
+		(!isAIAuthored && (provKind == "tool_observed" ||
+			metaBool(n.Meta, "static_fact") ||
+			metaString(n.Meta, "evidence_ref") != "" ||
+			len(metaStrings(n.Meta, "static_evidence")) > 0))
 
-	isInferred := isAIAuthored && !isDeterministicToolSource && provKind != "human_reviewed"
+	isDyn := IsNodeDynamicVerified(n)
 
 	var isStatic bool
+	var isInferred bool
 	if isAIAuthored {
-		// AI-authored nodes only earn StaticFact when backed by deterministic
-		// tool provenance (e.g. tool_observed / evidence_ref / static_evidence
-		// / runtime_dump_source / explicit static_fact). Never silently promote
-		// an AI-only node to StaticFact just because it carries an Addr or prefix.
-		isStatic = hasToolEvidence
-		if !isStatic && !isDyn {
-			isInferred = true
-		}
+		isStatic = hasServerToolProvenance || metaString(n.Meta, "runtime_dump_source") != ""
+		// AI inference stays independently observable as Inferred even when
+		// later human-reviewed, unless backed by deterministic server tool_provenance.
+		isInferred = !isStatic
 	} else {
+		isInferred = false
 		isStatic = hasToolEvidence ||
 			n.Addr != "" ||
 			n.FilePath != "" ||
@@ -656,12 +670,17 @@ func buildNodeEvidence(n Node, reviewed map[string]bool) EvidenceFlags {
 func buildEdgeEvidence(e Edge, nodeByID map[string]Node, reviewed map[string]bool) EvidenceFlags {
 	source := strings.ToLower(strings.TrimSpace(metaString(e.Meta, "source")))
 	provKind := strings.ToLower(strings.TrimSpace(metaString(e.Meta, "provenance_kind")))
-	hasToolEvidence := provKind == "tool_observed" ||
-		metaBool(e.Meta, "static_fact") ||
-		metaString(e.Meta, "evidence_ref") != ""
-	isAIInferred := (source == "ai" || source == "llm" || source == "inferred" ||
-		provKind == "ai_inferred" || metaBool(e.Meta, "inferred") || hasInferredEvidenceFlag(e.Meta)) &&
-		!hasToolEvidence
+	hasServerToolProvenance := strings.TrimSpace(metaString(e.Meta, "tool_provenance")) != ""
+	isAIAuthored := source == "ai" || source == "llm" || source == "inferred" ||
+		provKind == "ai_inferred" || metaBool(e.Meta, "inferred") || hasInferredEvidenceFlag(e.Meta)
+
+	// P1-10: AI edges cannot forge StaticFact with a plain string evidence_ref;
+	// only server-issued tool_provenance upgrades an AI edge to StaticFact.
+	hasToolEvidence := hasServerToolProvenance ||
+		(!isAIAuthored && (provKind == "tool_observed" ||
+			metaBool(e.Meta, "static_fact") ||
+			metaString(e.Meta, "evidence_ref") != ""))
+	isAIInferred := isAIAuthored && !hasToolEvidence
 
 	isStatic := e.Kind != EdgeDynamic && !isAIInferred
 	isDyn := e.HitCount > 0 || e.Kind == EdgeDynamic || e.FirstHitAt != nil

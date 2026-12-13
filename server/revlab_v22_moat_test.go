@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -437,11 +436,24 @@ func TestRevlabV22EvidenceLedgerReviewAndReplay(t *testing.T) {
 	if replay.TargetIdentity.SHA256 != tgt.SHA256 || replay.TargetIdentity.Arch != "arm64-v8a" {
 		t.Fatalf("unexpected target_identity: %+v", replay.TargetIdentity)
 	}
-	if !slices.Contains(replay.TargetIdentity.DetectedTechniques, "ollvm") || !slices.Contains(replay.TargetIdentity.DetectedTechniques, "ssl_pinning") {
-		t.Fatalf("expected detected_techniques to contain ollvm and ssl_pinning, got %v", replay.TargetIdentity.DetectedTechniques)
+	hasTech := func(sub string) bool {
+		for _, dt := range replay.TargetIdentity.DetectedTechniques {
+			if strings.Contains(strings.ToLower(dt.ID), sub) || strings.Contains(strings.ToLower(dt.Label), sub) {
+				return true
+			}
+			for _, sig := range dt.MatchedSignals {
+				if strings.Contains(strings.ToLower(sig), sub) {
+					return true
+				}
+			}
+		}
+		return false
 	}
-	if len(replay.LinkedNodes) != 1 || replay.LinkedNodes[0].ID != "native:libsec.so!sub_4010" {
-		t.Fatalf("expected 1 linked node sub_4010, got %+v", replay.LinkedNodes)
+	if !hasTech("ollvm") || !hasTech("ssl") {
+		t.Fatalf("expected structured detected_techniques to contain ollvm and ssl pinning, got %+v", replay.TargetIdentity.DetectedTechniques)
+	}
+	if len(replay.LinkedNodes) != 1 || replay.LinkedNodes[0].ID != "native:libsec.so!sub_4010" || replay.LinkedNodes[0].Layer == "" {
+		t.Fatalf("expected 1 canonical linked node sub_4010, got %+v", replay.LinkedNodes)
 	}
 	if len(replay.Revisions) < 3 {
 		t.Fatalf("expected >=3 chronological revisions (created, reviewed, conflicted), got %+v", replay.Revisions)

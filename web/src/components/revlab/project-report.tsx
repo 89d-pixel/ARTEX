@@ -40,6 +40,14 @@ import {
   runRegressionAgainstBaseline,
   sampleRelPath,
 } from "./api";
+import {
+  createInheritancePreviewGuard,
+  type InheritanceApplySummary,
+  normalizeDetectedTechniques,
+  resolveGraphCoverage,
+  summarizeInheritanceApplyResult,
+  summarizeLedgerEvidence,
+} from "./contract-utils";
 import { present, targetLabel } from "./device-meta";
 import { projectKindLabel } from "./project-list";
 import {
@@ -289,6 +297,16 @@ function researchKindLabel(kind: RevlabResearchEntry["kind"]): string {
   }
 }
 
+function reportCoverage(quality?: RevlabReportQualityAssessment | null) {
+  if (quality?.integrity?.failed_sources?.some((source) => /^(call_?graph|graph)[: ]/i.test(source))) return undefined;
+  return resolveGraphCoverage(quality?.graph_summary?.stats);
+}
+
+function coverageText(coverage: ReturnType<typeof reportCoverage>) {
+  if (!coverage) return t("Unavailable");
+  return [t("{nodes} nodes", { nodes: coverage.total }), t("{count} dynamically verified", { count: coverage.verified })].join(" · ");
+}
+
 function buildComprehensiveMarkdown(opts: {
   project: RevlabTarget;
   boundDevice?: RevlabDevice;
@@ -296,8 +314,17 @@ function buildComprehensiveMarkdown(opts: {
   tasks: RevlabProjectTask[];
   graphReport: CallGraphReport | null;
   detectedTechniques?: RevlabProtectionTechniqueSummary[];
+  qualityAssessment?: RevlabReportQualityAssessment | null;
 }): string {
-  const { project, boundDevice, research, tasks, graphReport, detectedTechniques = [] } = opts;
+  const {
+    project,
+    boundDevice,
+    research,
+    tasks,
+    graphReport,
+    detectedTechniques = [],
+    qualityAssessment,
+  } = opts;
   const lines: string[] = [];
 
   lines.push(`# ${t("ARTEX RevLab Comprehensive Research Report")} · ${targetLabel(project)}`);
@@ -313,12 +340,25 @@ function buildComprehensiveMarkdown(opts: {
   if (project.sha256) lines.push(`- **SHA-256**: \`${project.sha256}\``);
   const rel = sampleRelPath(project);
   if (rel) lines.push(`- **${t("Workspace path")}**: \`${rel}\``);
-  if (detectedTechniques.length > 0) {
-    lines.push(
-      `- **${t("Detected protections")}**: ${detectedTechniques
-        .map((tech) => `${tech.label} (${tech.status}, ${tech.evidence_node_count})`)
-        .join(", ")}`,
-    );
+  lines.push(`- **${t("Call graph coverage")}**: ${coverageText(reportCoverage(qualityAssessment))}`);
+  const normalizedTech = normalizeDetectedTechniques(detectedTechniques);
+  const confirmedTech = normalizedTech.filter((tech) => tech.status === "detected");
+  const suspectedTech = normalizedTech.filter((tech) => tech.status === "suspected");
+  if (confirmedTech.length > 0 || suspectedTech.length > 0) {
+    if (confirmedTech.length > 0) {
+      lines.push(
+        `- **${t("Detected protections")}**: ${confirmedTech
+          .map((tech) => `${tech.label} (${t("Detected")}, ${tech.evidence_node_count})`)
+          .join(", ")}`,
+      );
+    }
+    if (suspectedTech.length > 0) {
+      lines.push(
+        `- **${t("Suspected protections")}**: ${suspectedTech
+          .map((tech) => `${tech.label} (${t("Suspected")}, ${tech.evidence_node_count})`)
+          .join(", ")}`,
+      );
+    }
   } else {
     if (project.is_packed) lines.push(`- **${t("Packer")}**: ${project.packer || t("Packed binary detected")}`);
     if (project.obfuscation_level && project.obfuscation_level !== "none") {
@@ -499,35 +539,54 @@ export function ProjectReport({
     [targetOptions, project.id],
   );
 
-  // V2.2 Version Research Inheritance state
+  // V2.2 Version Research Inheritance state (P0-01 & P2-03)
   const [inheritOpen, setInheritOpen] = React.useState(false);
   const [inheritFromId, setInheritFromId] = React.useState<string>(() => siblingTargets[0]?.id ?? "");
   const [inheritPreview, setInheritPreview] = React.useState<RevlabVersionInheritancePreview | null>(null);
   const [inheritLoading, setInheritLoading] = React.useState(false);
   const [inheritApplying, setInheritApplying] = React.useState(false);
   const [inheritError, setInheritError] = React.useState<string | null>(null);
+  const [inheritApplyOutcome, setInheritApplyOutcome] = React.useState<{
+    summary: InheritanceApplySummary;
+    labelsById: Record<string, string>;
+  } | null>(null);
   const [activeInheritBucket, setActiveInheritBucket] = React.useState<RevlabInheritanceBucket>("reusable");
   const [selectedInheritIds, setSelectedInheritIds] = React.useState<Record<string, boolean>>({});
-  const inheritReqSeqRef = React.useRef(0);
+  const effectiveInheritProjectId = businessProjectId || "compare";
+  const inheritGuardRef = React.useRef(
+    createInheritancePreviewGuard(effectiveInheritProjectId, siblingTargets[0]?.id ?? "", project.id),
+  );
 
   React.useEffect(() => {
-    setInheritFromId((prev) =>
-      prev && siblingTargets.some((item) => item.id === prev) ? prev : (siblingTargets[0]?.id ?? ""),
-    );
+    const nextFrom = siblingTargets.some((item) => item.id === inheritFromId)
+      ? inheritFromId
+      : (siblingTargets[0]?.id ?? "");
+    inheritGuardRef.current.invalidate(effectiveInheritProjectId, nextFrom, project.id);
+    if (nextFrom !== inheritFromId) {
+      setInheritFromId(nextFrom);
+    }
+    setInheritLoading(false);
     setInheritPreview(null);
     setInheritError(null);
+    setInheritApplyOutcome(null);
     setSelectedInheritIds({});
-  }, [project.id, siblingTargets]);
+  }, [effectiveInheritProjectId, project.id, siblingTargets]);
 
   const loadInheritancePreview = React.useCallback(
     async (fromId: string) => {
       if (!fromId || fromId === project.id) return;
-      const reqSeq = ++inheritReqSeqRef.current;
+      const token = inheritGuardRef.current.next(effectiveInheritProjectId, fromId, project.id);
       setInheritLoading(true);
       setInheritError(null);
       try {
-        const preview = await getRevlabVersionInheritance(businessProjectId || "compare", fromId, project.id);
-        if (inheritReqSeqRef.current !== reqSeq || activeTargetIdRef.current !== project.id) return;
+        const preview = await getRevlabVersionInheritance(token.projectId, token.fromTargetId, token.toTargetId);
+        if (
+          !inheritGuardRef.current.isCurrent(token) ||
+          activeTargetIdRef.current !== token.toTargetId ||
+          (activeBusinessProjectIdRef.current || "compare") !== token.projectId
+        ) {
+          return;
+        }
         setInheritPreview(preview);
         const initialSelection: Record<string, boolean> = {};
         for (const item of preview.reusable) {
@@ -539,15 +598,25 @@ export function ProjectReport({
         else if (preview.invalidated.length > 0) setActiveInheritBucket("invalidated");
         else setActiveInheritBucket("new_findings");
       } catch (e) {
-        if (inheritReqSeqRef.current !== reqSeq || activeTargetIdRef.current !== project.id) return;
+        if (
+          !inheritGuardRef.current.isCurrent(token) ||
+          activeTargetIdRef.current !== token.toTargetId ||
+          (activeBusinessProjectIdRef.current || "compare") !== token.projectId
+        ) {
+          return;
+        }
         setInheritError(e instanceof Error ? e.message : t("Failed to analyze version inheritance"));
       } finally {
-        if (inheritReqSeqRef.current === reqSeq && activeTargetIdRef.current === project.id) {
+        if (
+          inheritGuardRef.current.isCurrent(token) &&
+          activeTargetIdRef.current === token.toTargetId &&
+          (activeBusinessProjectIdRef.current || "compare") === token.projectId
+        ) {
           setInheritLoading(false);
         }
       }
     },
-    [businessProjectId, project.id],
+    [effectiveInheritProjectId, project.id],
   );
 
   const handleApplyInheritance = async () => {
@@ -561,29 +630,55 @@ export function ProjectReport({
       toast.info(t("Select at least one item to inherit"));
       return;
     }
+    const labelsById: Record<string, string> = {};
+    for (const item of chosen) {
+      labelsById[item.id] =
+        item.title || item.semantic_name || item.name || item.target_node_id || item.source_node_id || item.id;
+    }
+    const reqProjectId = effectiveInheritProjectId;
+    const reqFromId = inheritFromId;
+    const reqToId = project.id;
     setInheritApplying(true);
     try {
-      const res = await applyRevlabVersionInheritance(businessProjectId || "compare", {
-        from_target_id: inheritFromId,
-        to_target_id: project.id,
+      const res = await applyRevlabVersionInheritance(reqProjectId, {
+        from_target_id: reqFromId,
+        to_target_id: reqToId,
         item_ids: chosen.map((it) => it.id),
-        symbol_ids: chosen
-          .filter((it) => it.item_type === "semantic_name" || it.item_kind === "symbol" || it.symbol_id)
-          .map((it) => it.symbol_id || it.source_node_id || it.id),
-        entry_ids: chosen
-          .filter((it) => it.item_type === "research_entry" || it.item_kind === "research_entry" || it.source_entry_id || it.entry_id)
-          .map((it) => it.source_entry_id || it.entry_id || it.id),
-        include_needs_confirm: chosen.some((it) => it.resolvedBucket === "needs_confirm"),
-        items: chosen.map((it) => ({
-          id: it.id,
-          item_kind: it.item_type || it.item_kind,
-          bucket: it.resolvedBucket,
-        })),
       });
-      const count = res.applied_count ?? chosen.length;
-      toast.success(t("Inherited {count} item(s) into current version", { count }));
+      if (
+        activeTargetIdRef.current !== reqToId ||
+        (activeBusinessProjectIdRef.current || "compare") !== reqProjectId
+      ) {
+        return;
+      }
+      const summary = summarizeInheritanceApplyResult(res);
+      setInheritApplyOutcome({ summary, labelsById });
+      if (summary.countsUnknown) {
+        toast.warning(
+          t("Inheritance request completed, but the server omitted item counts; check per-item results before assuming success."),
+        );
+      } else if ((summary.failedCount ?? 0) > 0) {
+        toast.warning(
+          t("Inheritance finished: {applied} applied · {skipped} skipped · {failed} failed", {
+            applied: summary.appliedCount ?? 0,
+            skipped: summary.skippedCount ?? 0,
+            failed: summary.failedCount ?? 0,
+          }),
+        );
+      } else if ((summary.appliedCount ?? 0) === 0 && (summary.skippedCount ?? 0) > 0) {
+        toast.info(t("No items were applied ({skipped} skipped)", { skipped: summary.skippedCount ?? 0 }));
+      } else if ((summary.skippedCount ?? 0) > 0) {
+        toast.success(
+          t("Inherited {applied} item(s) ({skipped} skipped)", {
+            applied: summary.appliedCount ?? 0,
+            skipped: summary.skippedCount ?? 0,
+          }),
+        );
+      } else {
+        toast.success(t("Inherited {count} item(s) into current version", { count: summary.appliedCount ?? 0 }));
+      }
       onResearchMutated?.();
-      void loadInheritancePreview(inheritFromId);
+      void loadInheritancePreview(reqFromId);
     } catch (e) {
       toast.error(e instanceof Error ? e.message : t("Failed to apply version inheritance"));
     } finally {
@@ -651,9 +746,12 @@ export function ProjectReport({
     const reqSeq = ++qualityReqSeqRef.current;
     const reqTargetId = project.id;
     setQualityLoading(true);
+    setQualityAssessment(null);
+    setQualityError(null);
     try {
       const qa = await getReportQualityAssessment(reqTargetId, businessProjectId);
       if (qualityReqSeqRef.current !== reqSeq || activeTargetIdRef.current !== reqTargetId) return;
+      if (qa.target_id && qa.target_id !== reqTargetId) throw new Error(t("Failed to load pre-delivery quality gates"));
       setQualityAssessment(qa);
       setQualityError(null);
     } catch (e) {
@@ -963,17 +1061,26 @@ export function ProjectReport({
 
   const detectedTechniques = React.useMemo<RevlabProtectionTechniqueSummary[]>(() => {
     if (project.protection_summary?.detected_techniques?.length) {
-      return project.protection_summary.detected_techniques;
+      return normalizeDetectedTechniques(project.protection_summary.detected_techniques);
     }
     if (qualityAssessment?.protection_summary?.detected_techniques?.length) {
-      return qualityAssessment.protection_summary.detected_techniques;
+      return normalizeDetectedTechniques(qualityAssessment.protection_summary.detected_techniques);
     }
     return [];
   }, [project.protection_summary, qualityAssessment?.protection_summary]);
 
   const consolidatedMarkdown = React.useMemo(
-    () => buildComprehensiveMarkdown({ project, boundDevice, research, tasks, graphReport, detectedTechniques }),
-    [project, boundDevice, research, tasks, graphReport, detectedTechniques],
+    () =>
+      buildComprehensiveMarkdown({
+        project,
+        boundDevice,
+        research,
+        tasks,
+        graphReport,
+        detectedTechniques,
+        qualityAssessment,
+      }),
+    [project, boundDevice, research, tasks, graphReport, detectedTechniques, qualityAssessment],
   );
 
   const audienceMeta = audienceFormatMeta(selectedAudience);
@@ -1048,9 +1155,10 @@ export function ProjectReport({
     }
   };
 
+  const coverage = reportCoverage(qualityAssessment);
   const preDeliveryGates = React.useMemo(() => {
     const allEntries = (research?.lines ?? []).flatMap((l) => l.entries);
-    const openConflicts = allEntries.filter((e) => e.kind === "conflict").length;
+    const { conflictCount: openConflicts } = summarizeLedgerEvidence(allEntries);
     const openHypotheses = allEntries.filter((e) => e.kind === "hypothesis").length;
     const staleCount = regression?.stale_entries?.length ?? 0;
     const failedSources = qualityAssessment?.integrity?.failed_sources ?? [];
@@ -1063,6 +1171,7 @@ export function ProjectReport({
     const totalConflicts = openConflicts + graphConflicts;
 
     const issues: string[] = [];
+    if (qualityAssessment && !coverage) issues.push(`${t("Call graph coverage")}: ${t("Unavailable")}`);
     if (failedSources.length > 0 || (completeness && completeness !== "complete")) {
       issues.push(
         failedSources.length > 0
@@ -1087,7 +1196,7 @@ export function ProjectReport({
     }
 
     return {
-      cleanVerified: Boolean(cleanVerified) && issues.length === 0,
+      cleanVerified: cleanVerified === true && coverage != null && completeness === "complete" && issues.length === 0,
       hasWarnings: issues.length > 0 || cleanVerified === false,
       issues,
       failedSourcesCount: failedSources.length,
@@ -1096,7 +1205,7 @@ export function ProjectReport({
       totalConflicts,
       openHypotheses,
     };
-  }, [qualityAssessment, research, regression]);
+  }, [qualityAssessment, research, regression, coverage]);
 
   const resolvedRegressionLabel = resolveRegressionBaselineLabel(regression, baselines);
 
@@ -1194,6 +1303,15 @@ export function ProjectReport({
               <ShieldAlertIcon className="size-4 shrink-0 text-amber-600 dark:text-amber-400" />
             )}
             <span className="font-semibold text-foreground">{t("Pre-Delivery Quality Checklist")}</span>
+            <span
+              data-testid="report-coverage"
+              data-total-nodes={coverage?.total}
+              data-dynamic-verified={coverage?.verified}
+              data-coverage-state={qualityLoading ? "loading" : coverage ? "ready" : "unavailable"}
+              className="text-muted-foreground tabular-nums"
+            >
+              {t("Call graph coverage")}: {qualityLoading ? "…" : coverageText(coverage)}
+            </span>
             {qualityLoading ? (
               <Badge variant="outline" className="h-5 gap-1 text-[10px]">
                 <Loader2Icon className="size-2.5 animate-spin" />
@@ -1347,8 +1465,11 @@ export function ProjectReport({
                   value={inheritFromId}
                   onChange={(e) => {
                     const nextId = e.target.value;
+                    inheritGuardRef.current.invalidate(effectiveInheritProjectId, nextId, project.id);
                     setInheritFromId(nextId);
                     setInheritPreview(null);
+                    setInheritError(null);
+                    setInheritApplyOutcome(null);
                     setSelectedInheritIds({});
                     if (nextId) void loadInheritancePreview(nextId);
                   }}
@@ -1392,6 +1513,102 @@ export function ProjectReport({
                   >
                     {t("Retry")}
                   </Button>
+                </div>
+              )}
+
+              {inheritApplyOutcome && (
+                <div
+                  data-testid="inheritance-apply-results"
+                  className="min-w-0 space-y-2 rounded-lg border border-border/70 bg-muted/20 p-2.5 text-[11px]"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5 font-medium">
+                      <span>{t("Last inheritance apply result")}</span>
+                      {inheritApplyOutcome.summary.countsUnknown ? (
+                        <Badge
+                          variant="outline"
+                          className="h-4 border-amber-500/50 bg-amber-500/10 px-1.5 text-[10px] text-amber-800 dark:text-amber-300"
+                        >
+                          {t("Counts unavailable")}
+                        </Badge>
+                      ) : (
+                        <>
+                          <Badge className="h-4 bg-emerald-500/15 px-1.5 text-[10px] text-emerald-700 dark:text-emerald-300">
+                            {t("Applied")} {inheritApplyOutcome.summary.appliedCount ?? 0}
+                          </Badge>
+                          <Badge className="h-4 bg-amber-500/15 px-1.5 text-[10px] text-amber-800 dark:text-amber-300">
+                            {t("Skipped")} {inheritApplyOutcome.summary.skippedCount ?? 0}
+                          </Badge>
+                          {(inheritApplyOutcome.summary.failedCount ?? 0) > 0 && (
+                            <Badge className="h-4 bg-rose-500/15 px-1.5 text-[10px] text-rose-700 dark:text-rose-300">
+                              {t("Failed")} {inheritApplyOutcome.summary.failedCount ?? 0}
+                            </Badge>
+                          )}
+                        </>
+                      )}
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="h-5 px-1.5 text-[10px]"
+                      onClick={() => setInheritApplyOutcome(null)}
+                    >
+                      {t("Dismiss")}
+                    </Button>
+                  </div>
+                  {inheritApplyOutcome.summary.results.length > 0 && (
+                    <div className="max-h-40 space-y-1 overflow-y-auto pr-1">
+                      {inheritApplyOutcome.summary.results.map((item, idx) => {
+                        const statusKey = String(item.status ?? "").toLowerCase();
+                        const isApplied = statusKey === "applied";
+                        const isSkipped = statusKey === "skipped";
+                        const itemLabel =
+                          inheritApplyOutcome.labelsById[item.item_id] || item.target_node_id || item.item_id;
+                        return (
+                          <div
+                            key={`${item.item_id}-${idx}`}
+                            data-inheritance-result-status={statusKey}
+                            className="flex min-w-0 flex-wrap items-start justify-between gap-1.5 rounded border border-border/50 bg-background/70 px-2 py-1"
+                          >
+                            <div className="min-w-0 flex-1 space-y-0.5">
+                              <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                                <span className="min-w-0 truncate font-medium text-foreground">{itemLabel}</span>
+                                {item.item_type && (
+                                  <Badge variant="outline" className="h-4 px-1 text-[9.5px]">
+                                    {item.item_type}
+                                  </Badge>
+                                )}
+                                {item.needs_review && (
+                                  <Badge
+                                    variant="outline"
+                                    className="h-4 border-amber-500/50 bg-amber-500/10 px-1 text-[9.5px] text-amber-800 dark:text-amber-300"
+                                  >
+                                    {t("Needs review")}
+                                  </Badge>
+                                )}
+                              </div>
+                              {item.reason && (
+                                <div className="break-words text-[10.5px] text-muted-foreground">{item.reason}</div>
+                              )}
+                            </div>
+                            <Badge
+                              variant="outline"
+                              className={cn(
+                                "h-4 shrink-0 px-1.5 text-[9.5px]",
+                                isApplied
+                                  ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                                  : isSkipped
+                                    ? "border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300"
+                                    : "border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300",
+                              )}
+                            >
+                              {isApplied ? t("Applied") : isSkipped ? t("Skipped") : t("Failed")}
+                            </Badge>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               )}
 

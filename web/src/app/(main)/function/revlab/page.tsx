@@ -51,6 +51,7 @@ import {
   getDoctorReport,
   getProjectResearch,
   getStatus,
+  getTopicCallGraph,
   isMissingRouteError,
   listBusinessProjects,
   listCatalog,
@@ -63,6 +64,10 @@ import {
 } from "@/components/revlab/api";
 import { BusinessProjectsPanel } from "@/components/revlab/business-projects-panel";
 import { CallGraph } from "@/components/revlab/call-graph";
+import {
+  isNodeDynamicallyVerified,
+  resolveGraphCoverage,
+} from "@/components/revlab/contract-utils";
 import type { DeviceAppLaunch } from "@/components/revlab/device-app-picker";
 import { DeviceCenter } from "@/components/revlab/device-center";
 import { deviceKey, isAppPickableDevice, kindMeta, present, targetLabel } from "@/components/revlab/device-meta";
@@ -114,7 +119,7 @@ import type {
   RevlabTopicLens,
 } from "@/components/revlab/types";
 import { visibleProjects } from "@/components/revlab/visible-projects";
-import type { WorkflowGraphSignals } from "@/components/revlab/workflow-pipeline";
+import type { WorkflowGraphSignals, WorkflowOpenOptions, WorkflowSub } from "@/components/revlab/workflow-pipeline";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -1374,25 +1379,43 @@ function useProjectGraphSignals(
   React.useEffect(() => {
     if (!enabled) return;
     let cancelled = false;
-    setSignals((prev) =>
-      prev.forId === project.id ? { ...prev, loading: true, error: null } : { forId: project.id, loading: true, error: null },
-    );
-    getCallGraph(project.id, { dynamicOnly: true })
-      .then((data) => {
+    setSignals({ forId: project.id, loading: true, error: null });
+    Promise.all([
+      getCallGraph(project.id, { dynamicOnly: true }),
+      getTopicCallGraph(project.id, "feature-trace").catch(() => null),
+    ])
+      .then(([data, topic]) => {
         if (cancelled) return;
-        const hitNodes = data.nodes.filter((n) => n.hit_count > 0);
-        const hitIds = new Set(hitNodes.map((n) => n.id));
+        const verifiedIds = new Set<string>();
+        const mappedVerifiedIds = new Set<string>();
+        for (const n of data.nodes) {
+          if (isNodeDynamicallyVerified(n)) {
+            verifiedIds.add(n.id);
+            if (n.semantic_name?.trim()) mappedVerifiedIds.add(n.id);
+          }
+        }
+        if (topic) {
+          for (const tn of topic.nodes) {
+            if (isNodeDynamicallyVerified(tn)) {
+              verifiedIds.add(tn.id);
+              if (tn.semantic_name?.trim()) mappedVerifiedIds.add(tn.id);
+            }
+          }
+        }
         const crossFlowCount = (data.flows ?? []).filter((flow) =>
           [...(flow.node_ids ?? []), flow.entry_node_id ?? "", ...(flow.sink_node_ids ?? [])].some((id) =>
-            hitIds.has(id),
+            verifiedIds.has(id),
           ),
         ).length;
+        const coverage = resolveGraphCoverage(data.stats, topic?.stats);
+        if (!coverage) throw new Error(t("Failed to read graph signals (retryable)"));
         setSignals({
           forId: project.id,
-          dynamicHitCount: data.stats?.dynamic_nodes ?? hitNodes.length,
-          dynamicHitTruncated: Boolean(data.truncated),
+          totalNodeCount: coverage.total,
+          dynamicHitCount: coverage.verified,
           crossFlowCount,
-          mappedSymbolCount: hitNodes.filter((n) => Boolean(n.semantic_name?.trim())).length,
+          mappedSymbolCount: mappedVerifiedIds.size,
+          protectionSummary: topic?.protection_summary ?? project.protection_summary ?? null,
           loading: false,
           error: null,
         });
@@ -1400,12 +1423,7 @@ function useProjectGraphSignals(
       .catch((e: unknown) => {
         // NEVER zero out counts on fetch failure — surface an explicit retryable error state.
         if (!cancelled) {
-          setSignals((prev) => ({
-            ...(prev.forId === project.id ? prev : {}),
-            forId: project.id,
-            loading: false,
-            error: errText(e),
-          }));
+          setSignals({ forId: project.id, loading: false, error: errText(e) });
         }
       });
     return () => {
@@ -1492,6 +1510,7 @@ function ProjectWorkspace({
     seq: number;
     clear?: boolean;
   } | null>(null);
+  const [crossFocusReq, setCrossFocusReq] = React.useState<{ seq: number } | null>(null);
   const [structFocusReq, setStructFocusReq] = React.useState<{
     structId?: string;
     fieldOffset?: number;
@@ -1562,6 +1581,7 @@ function ProjectWorkspace({
     setDiffOverlay(null);
     setActiveScopeTaskId(null);
     setFocusGraphNodeReq(null);
+    setCrossFocusReq(null);
     setStructFocusReq(null);
     setResearchFocusReq(null);
     setTimelineFocusReq(null);
@@ -2114,6 +2134,7 @@ function ProjectWorkspace({
       onLaunchTask={onLaunchTask}
       hasActiveTask={running}
       focusNodeRequest={focusGraphNodeReq}
+      crossFocusRequest={crossFocusReq}
       selectionLocked={lockSelection}
       scopeTaskId={activeScopeTaskId}
       onClearScopeTask={() => setActiveScopeTaskId(null)}
@@ -2535,7 +2556,7 @@ function ProjectWorkspace({
               )}
 
               {sub === "code" && (
-                <div className="min-h-0 min-w-0 flex-1 overflow-y-auto p-3">
+                <div data-testid="code-reader-view" className="min-h-0 min-w-0 flex-1 overflow-y-auto p-3">
                   <ProjectCodeReader
                     key={project.id}
                     project={project}
@@ -2567,7 +2588,23 @@ function ProjectWorkspace({
                     graphSignals={graphSignals}
                     onResearchGoalSaved={handleResearchGoalSaved}
                     onLaunchTask={onLaunchTask}
-                    onOpenSub={(nextSub) => onSubChange(nextSub)}
+                    onOpenSub={(nextSub: WorkflowSub, opts?: WorkflowOpenOptions) => {
+                      if (nextSub === "overview" && opts?.focusIdentity) {
+                        const card = document.querySelector('[data-testid="artifact-identity-card"]');
+                        if (card instanceof HTMLElement) {
+                          card.focus({ preventScroll: true });
+                          card.scrollIntoView({ block: "center" });
+                        }
+                        return;
+                      }
+                      if (nextSub === "graph" && opts?.focusCross) {
+                        setActiveLens("feature-trace");
+                        setCrossFocusReq({ seq: ++focusSeqRef.current });
+                        navigateToVisiblePanel("graph");
+                        return;
+                      }
+                      navigateToVisiblePanel(nextSub);
+                    }}
                     onAddSample={onAddSample}
                     onOpenDeviceCenter={onOpenDeviceCenter}
                     onOpenDoctor={() => onNavigateView("setup")}
@@ -2614,7 +2651,7 @@ function ProjectWorkspace({
               )}
 
               {sub === "screen" && (
-                <div className="min-h-0 min-w-0 flex-1 overflow-y-auto p-4">
+                <div data-testid="screen-view" className="min-h-0 min-w-0 flex-1 overflow-y-auto p-4">
                   <ProjectScreen
                     project={project}
                     devices={devices}

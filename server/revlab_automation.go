@@ -387,24 +387,26 @@ type revlabHostdJNIRegistration struct {
 }
 
 type revlabHostdTraceHit struct {
-	NodeID       string                  `json:"node_id"`
-	Name         string                  `json:"name,omitempty"`
-	Lang         string                  `json:"lang,omitempty"`
-	Pkg          string                  `json:"pkg,omitempty"`
-	Addr         string                  `json:"addr,omitempty"`
-	CallerID     string                  `json:"caller_id,omitempty"`
-	CallerName   string                  `json:"caller_name,omitempty"`
-	CallerAddr   string                  `json:"caller_addr,omitempty"`
-	StackFrames  []revlabHostdStackFrame `json:"stack_frames,omitempty"`
-	HitCount     int64                   `json:"hit_count"`
-	Count        int64                   `json:"count,omitempty"`
-	Samples      []string                `json:"samples,omitempty"`
-	SampleArgs   string                  `json:"sample_args,omitempty"`
-	SampleRet    string                  `json:"sample_ret,omitempty"`
-	TraceSamples []any                   `json:"trace_samples,omitempty"`
-	Args         []string                `json:"args,omitempty"`
-	Ret          string                  `json:"ret,omitempty"`
-	Thread       string                  `json:"thread,omitempty"`
+	NodeID              string                  `json:"node_id"`
+	Name                string                  `json:"name,omitempty"`
+	Lang                string                  `json:"lang,omitempty"`
+	Pkg                 string                  `json:"pkg,omitempty"`
+	Addr                string                  `json:"addr,omitempty"`
+	CallerID            string                  `json:"caller_id,omitempty"`
+	CallerName          string                  `json:"caller_name,omitempty"`
+	CallerAddr          string                  `json:"caller_addr,omitempty"`
+	CallerCounts        map[string]int64        `json:"caller_counts,omitempty"`
+	BacktraceConfidence any                     `json:"backtrace_confidence,omitempty"`
+	StackFrames         []revlabHostdStackFrame `json:"stack_frames,omitempty"`
+	HitCount            int64                   `json:"hit_count"`
+	Count               int64                   `json:"count,omitempty"`
+	Samples             []string                `json:"samples,omitempty"`
+	SampleArgs          string                  `json:"sample_args,omitempty"`
+	SampleRet           string                  `json:"sample_ret,omitempty"`
+	TraceSamples        []any                   `json:"trace_samples,omitempty"`
+	Args                []string                `json:"args,omitempty"`
+	Ret                 string                  `json:"ret,omitempty"`
+	Thread              string                  `json:"thread,omitempty"`
 }
 
 type revlabHostdTraceResponse struct {
@@ -1243,26 +1245,135 @@ func (s *Server) revlabApplyDynamicTraceHits(ctx context.Context, targetID, devi
 		if len(newSamples) > 0 {
 			node.Meta["trace_samples"] = revlabAppendTraceSamples(node.Meta["trace_samples"], newSamples, revlabMaxNodeTraceSamples)
 		}
+
+		// P1-09: Normalize backtrace_confidence and prefer Hostd's exact
+		// caller_counts per caller edge instead of inflating a single sampled
+		// backtrace with the full accumulated hit delta.
+		var btConf any
+		if h.BacktraceConfidence != nil {
+			switch v := h.BacktraceConfidence.(type) {
+			case string:
+				if clean := revlabCleanText(strings.TrimSpace(v), 64); clean != "" {
+					btConf = clean
+				}
+			case float64, int, int64:
+				btConf = v
+			}
+		}
+		hasBacktrace := len(h.CallerCounts) > 0 || strings.TrimSpace(h.CallerID) != "" || len(h.StackFrames) > 0
+		if btConf == nil && hasBacktrace {
+			if len(h.CallerCounts) > 0 {
+				btConf = "exact"
+			} else {
+				btConf = "sampled"
+			}
+		}
+		if btConf != nil {
+			node.Meta["backtrace_confidence"] = btConf
+		}
 		working[nodeID] = node
 
-		// Automatically ingest dynamic caller -> callee edges from caller_id and stack_frames.
-		if callerID := revlabCleanText(strings.TrimSpace(h.CallerID), revlabMaxNodeIDLen); callerID != "" && callerID != nodeID {
-			resolvedCaller := ensureDynamicNode(callerID, revlabCleanText(strings.TrimSpace(h.CallerName), revlabMaxShortText), "", "", "", "frida_backtrace")
-			addEdge(resolvedCaller, nodeID, callgraph.EdgeDynamic, delta, map[string]any{
-				"source": "frida_caller_id",
-			})
+		resolveCallerKey := func(rawCaller, fallbackName string) string {
+			rawCaller = revlabCleanText(strings.TrimSpace(rawCaller), revlabMaxNodeIDLen)
+			if rawCaller == "" || rawCaller == nodeID {
+				return ""
+			}
+			// Handle "module+0x1234" or "module!sym" strings returned by hostd.
+			if !strings.Contains(rawCaller, ":") {
+				if idx := strings.IndexByte(rawCaller, '+'); idx > 0 {
+					mod := strings.TrimSpace(rawCaller[:idx])
+					off := strings.TrimSpace(rawCaller[idx+1:])
+					if synth := revlabSynthDynamicNodeID(mod, "", off); synth != "" {
+						return ensureDynamicNode(synth, firstNonEmpty(fallbackName, rawCaller), mod, off, callgraph.LangNative, "frida_backtrace")
+					}
+				}
+				if idx := strings.IndexByte(rawCaller, '!'); idx > 0 {
+					mod := strings.TrimSpace(rawCaller[:idx])
+					rest := strings.TrimSpace(rawCaller[idx+1:])
+					if strings.HasPrefix(strings.ToLower(rest), "0x") {
+						if synth := revlabSynthDynamicNodeID(mod, "", rest); synth != "" {
+							return ensureDynamicNode(synth, firstNonEmpty(fallbackName, rawCaller), mod, rest, callgraph.LangNative, "frida_backtrace")
+						}
+					} else if synth := revlabSynthDynamicNodeID(mod, rest, ""); synth != "" {
+						return ensureDynamicNode(synth, firstNonEmpty(fallbackName, rest, rawCaller), mod, "", callgraph.LangNative, "frida_backtrace")
+					}
+				}
+			}
+			return ensureDynamicNode(rawCaller, revlabCleanText(strings.TrimSpace(fallbackName), revlabMaxShortText), "", "", "", "frida_backtrace")
 		}
+
+		// 1. Authoritative per-caller counts from Hostd when available.
+		countedCallers := make(map[string]int64, len(h.CallerCounts))
+		if len(h.CallerCounts) > 0 {
+			callerKeys := make([]string, 0, len(h.CallerCounts))
+			for k := range h.CallerCounts {
+				callerKeys = append(callerKeys, k)
+			}
+			sort.Strings(callerKeys)
+			for _, rawCaller := range callerKeys {
+				cnt := h.CallerCounts[rawCaller]
+				if cnt <= 0 {
+					continue
+				}
+				if cnt > callgraph.MaxHitCountPerEvent {
+					cnt = callgraph.MaxHitCountPerEvent
+				}
+				resolvedCaller := resolveCallerKey(rawCaller, "")
+				if resolvedCaller == "" || resolvedCaller == nodeID {
+					continue
+				}
+				countedCallers[resolvedCaller] += cnt
+				edgeMeta := map[string]any{
+					"source":               "frida_caller_counts",
+					"backtrace_confidence": btConf,
+				}
+				addEdge(resolvedCaller, nodeID, callgraph.EdgeDynamic, cnt, edgeMeta)
+			}
+		}
+
+		// 2. Fallback sampled caller_id (only when not already covered by caller_counts).
+		sampledWeight := int64(1)
+		if delta == 1 || btConf == "exact" {
+			sampledWeight = delta
+		}
+		if callerID := revlabCleanText(strings.TrimSpace(h.CallerID), revlabMaxNodeIDLen); callerID != "" && callerID != nodeID {
+			resolvedCaller := resolveCallerKey(callerID, h.CallerName)
+			if resolvedCaller != "" && resolvedCaller != nodeID {
+				if _, alreadyCounted := countedCallers[resolvedCaller]; !alreadyCounted {
+					edgeMeta := map[string]any{
+						"source":               "frida_caller_id",
+						"backtrace_confidence": btConf,
+						"observed_node_hits":   delta,
+					}
+					addEdge(resolvedCaller, nodeID, callgraph.EdgeDynamic, sampledWeight, edgeMeta)
+					countedCallers[resolvedCaller] = sampledWeight
+				}
+			}
+		}
+
+		// 3. Backtrace stack_frames: ordered innermost (top of stack) -> outermost caller.
 		if len(h.StackFrames) > 0 {
-			// stack_frames are ordered innermost (top of stack) -> outermost caller.
 			prevCallee := nodeID
-			for _, frame := range h.StackFrames {
+			chainWeight := sampledWeight
+			for idx, frame := range h.StackFrames {
 				frameID := resolveFrameNodeID(frame)
 				if frameID == "" || frameID == prevCallee {
 					continue
 				}
-				addEdge(frameID, prevCallee, callgraph.EdgeDynamic, delta, map[string]any{
-					"source": "frida_backtrace",
-				})
+				if idx == 0 {
+					if exactCnt, alreadyCounted := countedCallers[frameID]; alreadyCounted {
+						// Do not duplicate or inflate the immediate caller edge already written via caller_counts/caller_id.
+						chainWeight = exactCnt
+						prevCallee = frameID
+						continue
+					}
+				}
+				edgeMeta := map[string]any{
+					"source":               "frida_backtrace",
+					"backtrace_confidence": btConf,
+					"observed_node_hits":   delta,
+				}
+				addEdge(frameID, prevCallee, callgraph.EdgeDynamic, chainWeight, edgeMeta)
 				prevCallee = frameID
 			}
 		}

@@ -46,6 +46,8 @@ var noTargetTools = strSet(
 	"ghidra_decompile", "ghidra_strings", "ghidra_attack_surface",
 	// revlab callgraph, research & symbol tools operate on local target IDs and stored records, never a remote connection
 	"revlab_callgraph_analyze_static", "revlab_callgraph_upsert", "revlab_callgraph_paths",
+	"revlab_callgraph_summary", "revlab_callgraph_search", "revlab_node_get",
+	"revlab_struct_upsert", "revlab_structs_query",
 	"revlab_research_append", "revlab_symbols_query",
 	// the operator runs the command, not the platform
 	"ask_operator",

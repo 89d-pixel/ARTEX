@@ -27,6 +27,7 @@ import {
 import { t } from "@/i18n";
 import { cn } from "@/lib/utils";
 
+import { summarizeLedgerEvidence } from "./contract-utils";
 import { isAndroidTarget, isMobileTarget } from "./device-meta";
 import type { LaunchTaskRequest } from "./launch-task-dialog";
 import { isRunningTaskStatus } from "./project-list";
@@ -39,7 +40,14 @@ import type {
   RevlabTarget,
 } from "./types";
 
-export type WorkflowSub = "overview" | "code" | "graph" | "screen" | "research" | "tasks" | "report";
+export type WorkflowSub = "overview" | "code" | "graph" | "structs" | "screen" | "research" | "tasks" | "report";
+
+export interface WorkflowOpenOptions {
+  /** Stage 1: scroll/focus Artifact Identity & environment readiness card on Overview. */
+  focusIdentity?: boolean;
+  /** Stage 4: open CallGraph focused on static + dynamic cross-validation perspective. */
+  focusCross?: boolean;
+}
 
 /**
  * Signals that only the call graph knows. The page fetches them once per relevant
@@ -47,10 +55,10 @@ export type WorkflowSub = "overview" | "code" | "graph" | "screen" | "research" 
  * so undefined means "not loaded yet", and error means "fetch failed (retryable)", NEVER "zero".
  */
 export interface WorkflowGraphSignals {
-  /** Call-graph methods with hit_count > 0 (Frida / trace write-back). */
+  /** Authoritative total node count aligned with CallGraph & Report. */
+  totalNodeCount?: number;
+  /** Call-graph methods dynamically verified (stats.dynamic_verified_count / D: badge parity). */
   dynamicHitCount?: number;
-  /** Server capped the dynamic-only node list, so dynamicHitCount is a lower bound. */
-  dynamicHitTruncated?: boolean;
   /** Feature flows that contain at least one dynamically hit node, i.e. static chains confirmed at runtime. */
   crossFlowCount?: number;
   /** Dynamically hit nodes that also carry a semantic (human / AI) name. */
@@ -83,6 +91,7 @@ interface Stage {
   /** Amber text for "something needs attention" (e.g. mobile sample in, no device). */
   warn?: boolean;
   sub: WorkflowSub;
+  openOpts?: WorkflowOpenOptions;
   action?: StageAction;
 }
 
@@ -93,7 +102,7 @@ interface WorkflowPipelineProps {
   tasks: RevlabProjectTask[];
   research: RevlabResearchWorkspace | null;
   graph?: WorkflowGraphSignals;
-  onOpenSub: (sub: WorkflowSub) => void;
+  onOpenSub: (sub: WorkflowSub, opts?: WorkflowOpenOptions) => void;
   onLaunchTask?: (req: LaunchTaskRequest) => void;
 }
 
@@ -165,15 +174,14 @@ function deriveWorkflow(props: WorkflowPipelineProps): Derived {
   const firstRunningId = runningTasks[0]?.id ?? (serverOnlyRunning ? project.active_task_id : undefined);
 
   // ---- static / dynamic facts (NEVER treat fetch failure as 0) ----
-  const nodeCount = project.node_count ?? 0;
+  const nodeCount = graph?.totalNodeCount;
   const edgeCount = project.edge_count ?? 0;
   const flowCount = project.flow_count ?? 0;
-  const hasStatic = nodeCount > 0;
+  const hasStatic = nodeCount != null && nodeCount > 0;
   const graphError = graph?.error ?? null;
   const dynamicHits = graph?.dynamicHitCount;
   const hasDynamic = typeof dynamicHits === "number" && dynamicHits > 0;
-  const dynamicHitsText =
-    typeof dynamicHits === "number" ? `${dynamicHits}${graph?.dynamicHitTruncated ? "+" : ""}` : "—";
+  const verifiedText = t("{count} dynamically verified", { count: dynamicHits ?? "—" });
   const crossFlows = graph?.crossFlowCount ?? 0;
   const mapped = graph?.mappedSymbolCount ?? 0;
 
@@ -186,11 +194,8 @@ function deriveWorkflow(props: WorkflowPipelineProps): Derived {
   const lineCount = research ? research.lines.length : (project.research_line_count ?? 0);
   const allEntries = research ? research.lines.flatMap((l) => l.entries) : [];
   const entryCount = research ? allEntries.length : (project.research_entry_count ?? 0);
-  const checkpointCount = research
-    ? allEntries.filter((e) => e.kind === "checkpoint").length
-    : (project.research_checkpoint_count ?? 0);
+  const { checkpointCount, conflictCount, verified: ledgerVerified } = summarizeLedgerEvidence(allEntries);
   const factCount = research ? allEntries.filter((e) => e.kind === "fact").length : 0;
-  const conflictCount = research ? allEntries.filter((e) => e.kind === "conflict").length : 0;
   const goal = firstNonEmpty(research?.research_goal, project.research_goal);
 
   const launch = (template: LaunchTaskRequest["template"], researchGoal?: string) =>
@@ -211,20 +216,25 @@ function deriveWorkflow(props: WorkflowPipelineProps): Derived {
       ? t("Sample imported · {environment}", { environment: environmentText(boundDevice, onlineHosts, mobile) })
       : t("Waiting for sample upload"),
     warn: hasSample && mobile && !boundDevice?.online,
-    sub: mobile && boundDevice ? "screen" : "overview",
+    sub: "overview",
+    openOpts: { focusIdentity: true },
   };
 
   // ---- stage 2: static analysis (indexed != verified!) ----
   const staticVerified = hasStatic && (flowCount > 0 || crossFlows > 0 || mapped > 0);
-  const staticState: StageState = staticRunning
-    ? "in_progress"
-    : staticVerified
-      ? "verified"
-      : hasStatic
-        ? "partial"
-        : "not_started";
+  const staticState: StageState = graphError
+    ? "error"
+    : staticRunning
+      ? "in_progress"
+      : staticVerified
+        ? "verified"
+        : hasStatic
+          ? "partial"
+          : "not_started";
   let staticDetail = t("Not started · No static model yet");
-  if (staticRunning) {
+  if (graphError) {
+    staticDetail = t("Failed to read graph signals (retryable)");
+  } else if (staticRunning) {
     staticDetail = hasStatic
       ? t("Running static analysis… Nodes so far: {count}", { count: nodeCount })
       : t("Running static analysis…");
@@ -244,9 +254,9 @@ function deriveWorkflow(props: WorkflowPipelineProps): Derived {
     icon: BinaryIcon,
     state: staticState,
     detail: staticDetail,
-    sub: hasStatic ? "graph" : "code",
+    sub: "code",
     action:
-      !staticRunning && !hasStatic && onLaunchTask
+      !graphError && !graph?.loading && !staticRunning && !hasStatic && onLaunchTask
         ? { label: t("Start static analysis"), run: () => launch("full_mapping") }
         : undefined,
   };
@@ -276,14 +286,12 @@ function deriveWorkflow(props: WorkflowPipelineProps): Derived {
     dynamicDetail = t("Failed to read graph signals (retryable)");
   } else if (dynamicRunning) {
     dynamicDetail = hasDynamic
-      ? t("Running dynamic analysis… Hits: {count}", { count: dynamicHitsText })
+      ? `${t("Running dynamic analysis")} · ${verifiedText}`
       : t("Running dynamic analysis…");
   } else if (dynamicLoading) {
     dynamicDetail = t("Counting runtime hits…");
-  } else if (dynamicVerified) {
-    dynamicDetail = t("Verified · {count} runtime hits correlated", { count: dynamicHitsText });
   } else if (hasDynamic) {
-    dynamicDetail = t("Captured {count} runtime hits · awaiting correlation", { count: dynamicHitsText });
+    dynamicDetail = verifiedText;
   }
   const dynamicStage: Stage = {
     id: "dynamic",
@@ -293,7 +301,7 @@ function deriveWorkflow(props: WorkflowPipelineProps): Derived {
     state: dynamicState,
     detail: dynamicDetail,
     warn: !graphError && !dynamicRunning && !hasDynamic && !dynamicEnvReady,
-    sub: mobile ? (deviceOnline ? "graph" : "screen") : "graph",
+    sub: mobile ? "screen" : "structs",
     action:
       graphError && graph?.onRetry
         ? { label: t("Retry"), run: graph.onRetry, variant: "retry" }
@@ -344,6 +352,7 @@ function deriveWorkflow(props: WorkflowPipelineProps): Derived {
     state: crossState,
     detail: crossDetail,
     sub: "graph",
+    openOpts: { focusCross: true },
     action:
       graphError && graph?.onRetry
         ? { label: t("Retry"), run: graph.onRetry, variant: "retry" }
@@ -354,7 +363,7 @@ function deriveWorkflow(props: WorkflowPipelineProps): Derived {
 
   // ---- stage 5: evidence & report (entryCount > 0 is partial, NOT done!) ----
   const hasEvidence = entryCount > 0;
-  const reportVerified = checkpointCount > 0 && conflictCount === 0;
+  const reportVerified = !graphError && !graph?.loading && dynamicHits != null && ledgerVerified;
   const reportState: StageState = reportVerified ? "verified" : hasEvidence ? "partial" : "not_started";
   const checkpointSuffix = checkpointCount > 0 ? ` · ${t("Checkpoints: {count}", { count: checkpointCount })}` : "";
   const conflictSuffix = conflictCount > 0 ? ` · ${t("Open conflicts: {count}", { count: conflictCount })}` : "";
@@ -371,7 +380,7 @@ function deriveWorkflow(props: WorkflowPipelineProps): Derived {
     state: reportState,
     detail: reportDetail,
     warn: conflictCount > 0,
-    sub: reportVerified ? "report" : "research",
+    sub: "report",
   };
 
   // ---- headline: honest current posture ----
@@ -478,7 +487,13 @@ function StageMarker({ state, index }: { state: StageState; index: number }) {
   );
 }
 
-function StageCard({ stage, onOpenSub }: { stage: Stage; onOpenSub: (sub: WorkflowSub) => void }) {
+function StageCard({
+  stage,
+  onOpenSub,
+}: {
+  stage: Stage;
+  onOpenSub: (sub: WorkflowSub, opts?: WorkflowOpenOptions) => void;
+}) {
   const Icon = stage.icon;
   const label = stateLabel(stage.state);
   return (
@@ -495,7 +510,10 @@ function StageCard({ stage, onOpenSub }: { stage: Stage; onOpenSub: (sub: Workfl
     >
       <button
         type="button"
-        onClick={() => onOpenSub(stage.sub)}
+        data-testid={`workflow-stage-${stage.index}`}
+        data-stage-target={stage.sub}
+        data-stage-state={stage.state}
+        onClick={() => onOpenSub(stage.sub, stage.openOpts)}
         className="flex flex-1 items-start gap-2.5 rounded-lg p-3 text-left outline-none focus-visible:ring-2 focus-visible:ring-sky-500/50"
         aria-label={`${stage.title}: ${label}, ${stage.detail}`}
       >

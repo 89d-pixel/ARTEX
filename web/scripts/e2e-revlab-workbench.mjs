@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * ARTEX RevLab 2.0 — Commercial GA E2E + Visual Acceptance Suite (G6 Traceability, V01–V11)
+ * ARTEX RevLab 2.0 — Commercial GA E2E + Visual Acceptance Suite (G6 Traceability, V01–V12)
  *
  * Verifies:
  *   1. Backend API Contracts:
@@ -11,7 +11,7 @@
  *      - GET /api/revlab/targets/:id/export-report?audience=ci
  *        (SARIF 2.1.0, runs[0].properties.integrity, concrete results w/ locations)
  *      - GET /api/revlab/targets/:id/timeline?limit=5 (latest_seq matches tail)
- *   2. Real Headless Chrome Visual & Interactive Acceptance Gates (V01–V11)
+ *   2. Real Headless Chrome Visual & Interactive Acceptance Gates (V01–V12)
  *      at 1440×900, 1280×800, AND 1024×768 (<1200px) (zh-CN + en + Light/Dark):
  *      - V01: Viewport budget (context-bar + graph-toolbar <= 88px;
  *             .react-flow visible height >= 675px/75% @1440×900, >= 560px/70% @1280×800;
@@ -34,6 +34,8 @@
  *             clean empty state with <= 1px toolbar delta and 0 overflow)
  *      - V11: Full 28-Combination Dual-Theme × Dual-Viewport × 7 Sub-Views Matrix
  *             (2 viewports [1440×900, 1280×800] × 2 themes [dark, light] × 7 sub-views = 28/28 V03 + V01 on graph)
+ *      - V12: Five stage clicks, workspace and rail agreement, overview/graph/report
+ *             coverage parity, failed statistics and recovery via Retry.
  *
  * Usage:
  *   ARTEX_E2E_PASS='...' node web/scripts/e2e-revlab-workbench.mjs
@@ -51,6 +53,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fsSync from "node:fs";
 import fs from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
 
 const BASE = (process.env.ARTEX_E2E_BASE || "http://127.0.0.1:8787").replace(/\/+$/, "");
@@ -91,20 +94,19 @@ async function loginAndDiscoverTarget() {
   assert.ok(loginJson.token, "Login response missing token");
   const token = loginJson.token;
 
-  let targetId = process.env.ARTEX_E2E_TARGET || "";
-  if (!targetId) {
-    const res = await fetch(`${BASE}/api/revlab/targets`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    assert.equal(res.status, 200, `GET /api/revlab/targets failed: HTTP ${res.status}`);
-    const body = await res.json();
-    const list = Array.isArray(body) ? body : body.targets || [];
-    assert.ok(list.length > 0, "No RevLab targets found; set ARTEX_E2E_TARGET or seed a target");
-    // Prefer a target that already has graph nodes so visual & flow checks exercise real data
-    const richest = [...list].sort((a, b) => (b.node_count || 0) - (a.node_count || 0))[0];
-    targetId = richest.id;
-  }
-  return { token, targetId };
+  const requested = process.env.ARTEX_E2E_TARGET;
+  const res = await fetch(`${BASE}/api/revlab/targets`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  assert.equal(res.status, 200, `GET /api/revlab/targets failed: HTTP ${res.status}`);
+  const body = await res.json();
+  const list = Array.isArray(body) ? body : body.targets || [];
+  const target = requested
+    ? list.find((item) => String(item.id) === requested)
+    : list.filter((item) => !item.device_id).sort((a, b) => (b.node_count || 0) - (a.node_count || 0))[0];
+  assert.ok(target?.id, `No matching RevLab target: ${requested || "auto"}`);
+  assert.ok(!target.device_id, "Use an unbound E2E target; device screens must stay offline");
+  return { token, targetId: target.id, target };
 }
 
 async function verifyBackendContracts(token, targetId) {
@@ -1658,31 +1660,212 @@ async function verifyV11LightAndDarkTheme(cdp, targetId) {
   return { ...results, matrix: v11Matrix };
 }
 
+// Serialized into the page by CDP. Re-query after every navigation and scroll.
+function v12Workspace(sub, viewId, options) {
+  const byId = (id, root = document) => root.querySelector(`[data-testid="${id}"]`);
+  const visible = (el) => {
+    if (!el?.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth;
+  };
+  const text = (el) => el.innerText.trim().replace(/\s+/g, " ");
+  const params = new URLSearchParams(location.search);
+  const active = document.querySelectorAll('[data-testid="activity-rail"] [aria-current="page"][data-activity-sub]');
+  if ((params.get("sub") ?? "overview") !== sub || params.get("project") !== options.project ||
+      active.length !== 1 || active[0].dataset.activitySub !== sub || !visible(active[0])) return false;
+
+  const view = byId(viewId);
+  if (!view) return false;
+  if (options.click) {
+    const button = document.querySelector(options.click);
+    if (!button || button.disabled) return false;
+    button.scrollIntoView({ block: "center", behavior: "instant" });
+    const { left, top, width, height } = button.getBoundingClientRect();
+    if (!visible(button) || !button.contains(document.elementFromPoint(left + width / 2, top + height / 2))) return false;
+    return { left, top, width, height, target: button.dataset.stageTarget, label: text(button) };
+  }
+  if (options.focus) return document.activeElement === view && visible(view);
+  if (sub === "overview") byId("workflow-stage-1")?.scrollIntoView({ block: "start", behavior: "instant" });
+  if (sub === "overview" || sub === "report") view.scrollIntoView({ block: "nearest", behavior: "instant" });
+  if (!visible(view)) return false;
+  if (sub === "overview") {
+    const verified = byId("overview-verified", view);
+    const stages = [1, 2, 3, 4, 5].map((i) => byId(`workflow-stage-${i}`));
+    if (view.dataset.coverageState !== options.state || !visible(verified) || !stages.every(visible)) return false;
+    return {
+      nodes: view.getAttribute("data-overview-nodes"), hits: view.getAttribute("data-overview-dynamic-hits"),
+      label: text(view), verified: text(verified),
+      stages: stages.map((el) => ({ state: el.dataset.stageState, label: text(el) })),
+      failures: window.__v12Stats?.failures,
+    };
+  }
+  if (sub === "graph" || sub === "report") {
+    const graph = sub === "graph";
+    const source = graph ? byId("graph-evidence-trigger") : view;
+    if (!visible(source)) return false;
+    const label = graph ? byId("graph-evidence-dynamic", source) : source;
+    if (!visible(label)) return false;
+    if (graph && (source.dataset.lens !== "feature-trace" || !/^D:\d+$/.test(text(label)))) return false;
+    if (!graph && source.dataset.coverageState !== "ready") return false;
+    return {
+      nodes: source.getAttribute("data-total-nodes"), hits: source.getAttribute("data-dynamic-verified"),
+      label: text(label),
+    };
+  }
+  return Boolean(text(view) || view.querySelector("canvas, svg"));
+}
+
+function v12Counts(source, { nodes, hits }) {
+  for (const [key, raw] of Object.entries({ nodes, hits })) {
+    assert.ok(typeof raw === "string" && /^\d+$/.test(raw) && Number.isSafeInteger(Number(raw)),
+      `[V12] ${source}: invalid ${key}=${JSON.stringify(raw)}`);
+  }
+  assert.ok(Number(hits) <= Number(nodes), `[V12] ${source}: ${hits} verified exceeds ${nodes} nodes`);
+  return { nodes: Number(nodes), hits: Number(hits) };
+}
+
+async function verifyV12UserJourneyAndCrossPageParity(cdp, target) {
+  console.log("\n=== V12 Five-stage journey, coverage parity and recovery ===");
+  const project = String(target.id);
+  const kind = String(target.kind ?? "").toLowerCase();
+  const platform = String(target.platform ?? "").toLowerCase();
+  assert.ok(kind || platform, "[V12] Missing API target kind and platform");
+  const mobile = ["apk", "aab", "dex", "ipa"].includes(kind) || ["android", "ios"].includes(platform);
+  const stages = [
+    ["overview", "artifact-identity-card"],
+    ["code", "code-reader-view"],
+    mobile ? ["screen", "screen-view"] : ["structs", "structs-view"],
+    ["graph", "graph-viewport"],
+    ["report", "report-coverage"],
+  ];
+  const wait = (sub, view, opts = {}) => waitForCondition(
+    cdp, `(${v12Workspace})(...${JSON.stringify([sub, view, { project, ...opts }])})`,
+    10000, `V12 ${sub}: ${opts.click || view} ${opts.state || ""} and current rail`,
+  );
+  const home = (state = "ready") => wait("overview", "overview-kpi-graph", { state });
+  const returnHome = async ([sub, view]) => {
+    const click = '[data-testid="activity-rail"] [data-activity-sub="overview"]';
+    await cdp.clickRect(await wait(sub, view, { click }));
+  };
+  const checkHome = (snapshot) => {
+    const counts = v12Counts("overview", snapshot);
+    assert.match(snapshot.label, new RegExp(`(?:^| )${counts.nodes} 节点 · `), "[V12] Overview node text");
+    assert.equal(snapshot.verified, `已动态验证 ${counts.hits} 个节点`, "[V12] Overview verified text");
+    return counts;
+  };
+
+  await cdp.setViewport(1440, 900);
+  await cdp.send("Page.navigate", {
+    url: `${BASE}/function/revlab/?view=workspace&project=${encodeURIComponent(project)}&sub=overview`,
+  });
+  const baseline = checkHome(await home());
+  let graph, report, badge;
+  for (const [i, [sub, view]] of stages.entries()) {
+    if (i > 0) {
+      await returnHome(stages[i - 1]);
+      assert.deepEqual(checkHome(await home()), baseline, `[V12] Overview drift before stage ${i + 1}`);
+    }
+    const click = `button[data-testid="workflow-stage-${i + 1}"]`;
+    const rect = await wait("overview", "overview-kpi-graph", { click });
+    assert.equal(rect.target, sub, `[V12] Stage ${i + 1} declared target`);
+    await cdp.clickRect(rect);
+    const landed = await wait(sub, view, { focus: i === 0 });
+    if (sub === "graph") {
+      graph = v12Counts(sub, landed);
+      badge = landed.label;
+      assert.deepEqual(graph, baseline, "[V12] Call graph coverage drift");
+      assert.equal(badge, `D:${baseline.hits}`, "[V12] Dynamic evidence badge drift");
+    } else if (sub === "report") {
+      report = v12Counts(sub, landed);
+      assert.deepEqual(report, baseline, "[V12] Report coverage drift");
+      assert.equal(landed.label, `调用图覆盖率: ${baseline.nodes} 个节点 · 已动态验证 ${baseline.hits} 个节点`,
+        "[V12] Report visible coverage drift");
+    }
+  }
+
+  // Reject only this target's overview statistics GET, before network dispatch.
+  try {
+    await cdp.evalJS(`(() => {
+      const id = ${JSON.stringify(encodeURIComponent(project))};
+      const paths = ['/api/revlab/callgraph/' + id, '/api/revlab/targets/' + id + '/callgraph'];
+      const mock = window.__v12Stats = { original: window.fetch, failures: 0 };
+      window.fetch = function(input, init) {
+        const url = new URL(input instanceof Request ? input.url : input, location.href);
+        const method = init?.method ?? input?.method ?? 'GET';
+        if (method === 'GET' && url.origin === location.origin && paths.includes(url.pathname) &&
+            url.search === '?dynamic_only=true') {
+          mock.failures++;
+          return Promise.reject(new Error('V12 simulated statistics failure'));
+        }
+        return mock.original.apply(this, arguments);
+      };
+    })()`);
+    await returnHome(stages[4]);
+    const failed = await home("error");
+    assert.ok(failed.failures > 0, "[V12] Statistics failure was not exercised");
+    assert.ok([null, ""].includes(failed.nodes) && [null, ""].includes(failed.hits), "[V12] Failed KPI supplied counts");
+    assert.match(failed.label, /— 节点 · /);
+    assert.match(failed.verified, /动态信号读取失败/);
+    assert.doesNotMatch(failed.verified, /\d|已核验|已验证|已动态验证/);
+    for (const i of [2, 3, 4]) {
+      const stage = failed.stages[i - 1];
+      assert.equal(stage.state, "error", `[V12] Stage ${i} must show an error`);
+      assert.match(stage.label, /读取失败/);
+      assert.doesNotMatch(stage.label, /\b0\b|已核验|已验证|已动态验证/);
+    }
+    assert.ok(["partial", "not_started"].includes(failed.stages[4].state), "[V12] Report stage falsely verified");
+    assert.doesNotMatch(failed.stages[4].label, /已核验|已验证|已动态验证/);
+  } finally {
+    await cdp.evalJS(`if (window.__v12Stats) {
+      window.fetch = window.__v12Stats.original;
+      delete window.__v12Stats;
+    }`);
+  }
+  const retry = await wait("overview", "overview-kpi-graph", {
+    click: '[data-testid="workflow-stage-3"][data-stage-state="error"] + div button',
+  });
+  assert.equal(retry.label, "重试", "[V12] Expected statistics retry control");
+  await cdp.clickRect(retry);
+  const restored = await home();
+  assert.deepEqual(checkHome(restored), baseline, "[V12] Retry did not restore coverage");
+  assert.ok(restored.stages.slice(1, 4).every((s) => s.state && s.state !== "error"), "[V12] Stale stage error");
+  console.log(`✔ [V12] 5 stages, nodes=${baseline.nodes}, ${badge}, report parity and retry passed`);
+  return {
+    stageTargets: stages.map(([sub], i) => `${i + 1}:${sub}`),
+    overviewNodes: baseline.nodes, overviewDynamicHits: baseline.hits,
+    graphTotalNodes: graph.nodes, graphDynamicVerified: graph.hits, graphDynamicBadgeText: badge,
+    reportTotalNodes: report.nodes, reportDynamicVerified: report.hits, statisticsRecovered: true,
+  };
+}
+
 async function main() {
   const chromePath = findChromeBinary();
-  const { token, targetId } = await loginAndDiscoverTarget();
+  const { token, targetId, target } = await loginAndDiscoverTarget();
   console.log(`Target: ${targetId} @ ${BASE}`);
 
   const apiReport = await verifyBackendContracts(token, targetId);
 
-  const port = 19500 + Math.floor(Math.random() * 400);
-  const chrome = spawn(
-    chromePath,
-    [
+  const profile = await fs.mkdtemp(path.join(tmpdir(), "revlab-e2e-"));
+  let chrome;
+  try {
+    chrome = spawn(chromePath, [
       "--headless=new",
       "--no-sandbox",
       "--disable-gpu",
-      `--remote-debugging-port=${port}`,
+      `--user-data-dir=${profile}`,
+      "--remote-debugging-port=0",
       "--window-size=1440,900",
       "about:blank",
-    ],
-    { stdio: "ignore" },
-  );
-
-  try {
+    ], { stdio: "ignore" });
+    await new Promise((resolve, reject) => {
+      chrome.once("error", reject);
+      chrome.once("spawn", resolve);
+    });
     let wsUrl = "";
     for (let i = 0; i < 40; i++) {
       try {
+        const [port] = (await fs.readFile(path.join(profile, "DevToolsActivePort"), "utf8")).split("\n");
+        if (!/^\d+$/.test(port)) throw new Error("Waiting for Chrome debugging port");
         const pages = await fetch(`http://127.0.0.1:${port}/json/list`).then((r) => r.json());
         const p = pages.find((x) => x.type === "page" && x.webSocketDebuggerUrl);
         if (p) {
@@ -1747,6 +1930,8 @@ async function main() {
 
     // V11 Light & Dark theme verification
     const themeReport = await verifyV11LightAndDarkTheme(cdp, targetId);
+
+    const v12Report = await verifyV12UserJourneyAndCrossPageParity(cdp, target);
 
     // English locale verification on 1440x900
     console.log("\n=== English Locale Check (1440x900) ===");
@@ -1819,14 +2004,20 @@ async function main() {
               darkRfHeight: themeReport["1280x800"].darkBudget.visibleRfHeight,
             },
           },
+          v12: v12Report,
         },
         null,
         2,
       ),
     );
-    console.log("\nALL REVLAB 2.0 API CONTRACTS & VISUAL ACCEPTANCE GATES (V01-V11) PASSED!");
+    console.log("\nALL REVLAB 2.0 API CONTRACTS & VISUAL ACCEPTANCE GATES (V01-V12) PASSED!");
   } finally {
-    chrome.kill("SIGKILL");
+    if (chrome?.pid && chrome.exitCode === null && chrome.signalCode === null) {
+      const exited = new Promise((resolve) => chrome.once("exit", resolve));
+      chrome.kill("SIGKILL");
+      await exited;
+    }
+    await fs.rm(profile, { recursive: true, force: true, maxRetries: 5 });
   }
 }
 

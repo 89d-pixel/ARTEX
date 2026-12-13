@@ -2319,8 +2319,11 @@ func (s *Server) revlabTargetMemoryRead(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	procName := strings.TrimSpace(req.ProcessName)
 	pkg := reqPkg
-	if pkg == "" {
+	// P1-11: Never overwrite an explicit process_name or pid with the target's
+	// default package_name; only fall back when caller gave neither.
+	if pkg == "" && procName == "" && req.PID == 0 {
 		if meta, mErr := s.revlabProjectMeta(ctx, t.ID); mErr == nil {
 			pkg = strings.TrimSpace(firstNonEmpty(revlabMetaString(meta, "package_name"), revlabMetaString(t.Meta, "package")))
 		}
@@ -2337,8 +2340,8 @@ func (s *Server) revlabTargetMemoryRead(w http.ResponseWriter, r *http.Request) 
 	if pkg != "" {
 		hostdPayload["package_name"] = pkg
 	}
-	if proc := strings.TrimSpace(req.ProcessName); proc != "" {
-		hostdPayload["process_name"] = proc
+	if procName != "" {
+		hostdPayload["process_name"] = procName
 	}
 	if req.PID > 0 {
 		hostdPayload["pid"] = req.PID
@@ -2382,6 +2385,17 @@ func (s *Server) revlabTargetMemoryRead(w http.ResponseWriter, r *http.Request) 
 	if hostID != "" {
 		memResp["host_id"] = hostID
 	}
+	// Preserve hostd's resolved_pid / resolved_process explicitly if returned.
+	if _, hasResolvedPID := memResp["resolved_pid"]; !hasResolvedPID {
+		if pidVal, ok := memResp["pid"]; ok && pidVal != nil {
+			memResp["resolved_pid"] = pidVal
+		}
+	}
+	if _, hasResolvedProc := memResp["resolved_process"]; !hasResolvedProc {
+		if procVal := strings.TrimSpace(firstNonEmpty(revlabMetaString(memResp, "process_name"), revlabMetaString(memResp, "process"))); procVal != "" {
+			memResp["resolved_process"] = procVal
+		}
+	}
 
 	hexStr := firstNonEmpty(
 		revlabMetaString(memResp, "hex"),
@@ -2407,12 +2421,141 @@ func (s *Server) revlabTargetMemoryRead(w http.ResponseWriter, r *http.Request) 
 
 // ---------- V2.2 Stateful Debug Session Proxy (LLDB/GDB/Frida via Hostd) ----------
 
+// revlabDebugSessionOwner tracks immutable target/project/actor/permission
+// ownership for every stateful debug session created via Server.
+type revlabDebugSessionOwner struct {
+	SessionID      string    `json:"session_id"`
+	TargetID       string    `json:"target_id"`
+	ProjectID      string    `json:"project_id,omitempty"`
+	Actor          string    `json:"actor"`
+	HostID         string    `json:"host_id"`
+	PermissionMode string    `json:"permission_mode"` // "observe" | "control"
+	CreatedAt      time.Time `json:"created_at"`
+}
+
+func (svc *revlabService) setDebugSessionOwner(owner revlabDebugSessionOwner) {
+	if owner.SessionID == "" {
+		return
+	}
+	svc.debugSessionMu.Lock()
+	if svc.revlabDebugSessionOwners == nil {
+		svc.revlabDebugSessionOwners = make(map[string]revlabDebugSessionOwner)
+	}
+	svc.revlabDebugSessionOwners[owner.SessionID] = owner
+	svc.debugSessionMu.Unlock()
+}
+
+func (svc *revlabService) getDebugSessionOwner(sessionID string) (revlabDebugSessionOwner, bool) {
+	svc.debugSessionMu.RLock()
+	owner, ok := svc.revlabDebugSessionOwners[sessionID]
+	svc.debugSessionMu.RUnlock()
+	return owner, ok
+}
+
+func (svc *revlabService) deleteDebugSessionOwner(sessionID string) {
+	svc.debugSessionMu.Lock()
+	delete(svc.revlabDebugSessionOwners, sessionID)
+	svc.debugSessionMu.Unlock()
+}
+
+func (s *Server) revlabDebugActor(r *http.Request) string {
+	actor := strings.TrimSpace(s.approver(r))
+	if actor == "" {
+		actor = "operator"
+	}
+	return actor
+}
+
+func (s *Server) revlabCheckDebugControlAuth(ctx context.Context, targetID, projectID string) error {
+	svc := s.revlabSvc()
+	policy, err := svc.store.GetTargetPolicy(ctx, targetID)
+	if err != nil {
+		return fmt.Errorf("load target policy: %w", err)
+	}
+	if policy.AuthMode != "authorized_test" {
+		return revlabErrf(http.StatusForbidden,
+			"debug control mode denied: target %q policy auth_mode is %q (requires authorized_test)", targetID, policy.AuthMode)
+	}
+	if projectID != "" {
+		proj, ok, err := svc.store.GetBusinessProject(ctx, projectID)
+		if err != nil {
+			return fmt.Errorf("load business project: %w", err)
+		}
+		if !ok {
+			return revlabErrf(http.StatusNotFound, "business project %q not found", projectID)
+		}
+		st := strings.ToLower(strings.TrimSpace(proj.Status))
+		if st == "archived" || st == "read_only" || st == "readonly" {
+			return revlabErrf(http.StatusForbidden, "debug control mode denied: project %q is %s (read-only)", projectID, st)
+		}
+	}
+	return nil
+}
+
+// revlabIsObserveOnlyDebugCommand returns true only for read-only inspection
+// commands safe in observe permission_mode (breakpoints, memory/register writes,
+// execution control, scripting/shell, etc. require permission_mode=control).
+func revlabIsObserveOnlyDebugCommand(raw string) bool {
+	cmd := strings.ToLower(strings.TrimSpace(raw))
+	if cmd == "" {
+		return false
+	}
+	// Reject chained commands or shell escapes outright in observe mode.
+	if strings.ContainsAny(cmd, ";|\n\r`$") || strings.HasPrefix(cmd, "!") {
+		return false
+	}
+	// Explicitly reject mutating prefixes even if they share a root word.
+	for _, denied := range []string{
+		"memory write", "mem write", "register write", "reg write",
+		"breakpoint set", "breakpoint delete", "breakpoint modify", "br set", "br del",
+		"watchpoint set", "watchpoint delete",
+		"expression", "expr ", "call ", "set ", "patch", "write ",
+		"process kill", "process launch", "process continue", "process detach", "process attach",
+		"thread step", "thread continue", "thread return",
+		"continue", "step", "next", "finish", "kill", "detach", "attach", "run",
+		"platform shell", "shell", "script", "python", "command ",
+	} {
+		if cmd == strings.TrimSpace(denied) || strings.HasPrefix(cmd, denied) {
+			return false
+		}
+	}
+	for _, allowed := range []string{
+		"register read", "reg read",
+		"memory read", "mem read",
+		"x/", "x ",
+		"bt", "backtrace",
+		"thread backtrace", "thread list", "thread info",
+		"frame ", "frame",
+		"disassemble", "disas",
+		"image list", "image lookup", "image dump",
+		"info ", "info",
+		"breakpoint list", "br list", "watchpoint list",
+		"list", "show ", "status", "help", "version",
+		"print ", "p ", "p/",
+		"up", "down",
+	} {
+		if cmd == strings.TrimSpace(allowed) || strings.HasPrefix(cmd, allowed) {
+			return true
+		}
+	}
+	return false
+}
+
+func revlabExtractDebugSessionID(m map[string]any) string {
+	return strings.TrimSpace(firstNonEmpty(revlabMetaString(m, "session_id"), revlabMetaString(m, "id")))
+}
+
 // GET /api/revlab/targets/{id}/debug/sessions
 func (s *Server) revlabTargetDebugListSessions(w http.ResponseWriter, r *http.Request) {
 	t, ok := s.revlabLoadTargetOr404(w, r)
 	if !ok {
 		return
 	}
+	projectID := revlabResearchProjectID(r)
+	if !s.revlabRequireProjectTargetBinding(w, r, projectID, t.ID) {
+		return
+	}
+	actor := s.revlabDebugActor(r)
 	reqHost := strings.TrimSpace(r.URL.Query().Get("host_id"))
 	ctx := r.Context()
 	hostID, endpoint, err := s.revlabResolveTargetHostOnly(ctx, t, reqHost)
@@ -2423,19 +2566,91 @@ func (s *Server) revlabTargetDebugListSessions(w http.ResponseWriter, r *http.Re
 	proxyCtx, cancel := context.WithTimeout(ctx, revlabDebugProxyTimeout)
 	defer cancel()
 	svc := s.revlabSvc()
+	q := url.Values{}
+	q.Set("owner_target_id", t.ID)
+	if projectID != "" {
+		q.Set("owner_project_id", projectID)
+	}
 	status, body, err := svc.callHostd(
 		proxyCtx, svc.httpClient, http.MethodGet, endpoint,
-		"/v1/debug/sessions", nil, "", 0,
+		"/v1/debug/sessions?"+q.Encode(), nil, "", 0,
 	)
 	hostLabel := firstNonEmpty(hostID, endpoint)
 	if err == nil && status == http.StatusNotFound && !revlabIsStructuredJSONError(body) {
 		writeErr(w, http.StatusNotImplemented, fmt.Sprintf("host %s does not support GET /v1/debug/sessions (HTTP 404): upgrade revlab-hostd", hostLabel))
 		return
 	}
-	if err == nil && status >= http.StatusOK && status < http.StatusMultipleChoices {
-		body = revlabAnnotate(body, map[string]any{"target_id": t.ID, "host_id": hostID})
+	if err != nil || status < http.StatusOK || status >= http.StatusMultipleChoices {
+		revlabRelay(w, hostLabel, status, body, err)
+		return
 	}
-	revlabRelay(w, hostLabel, status, body, err)
+
+	// Strictly filter returned sessions against server-side ownership table so
+	// sessions belonging to another target, project, or actor NEVER leak.
+	filterSessions := func(rawList []any) []any {
+		out := make([]any, 0, len(rawList))
+		for _, item := range rawList {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			sid := revlabExtractDebugSessionID(m)
+			if sid == "" {
+				continue
+			}
+			owner, exists := svc.getDebugSessionOwner(sid)
+			if !exists {
+				continue
+			}
+			if owner.TargetID != t.ID || owner.ProjectID != projectID {
+				continue
+			}
+			if owner.Actor != "" && owner.Actor != actor {
+				continue
+			}
+			m["target_id"] = owner.TargetID
+			if owner.ProjectID != "" {
+				m["project_id"] = owner.ProjectID
+			}
+			m["permission_mode"] = owner.PermissionMode
+			m["owner_actor"] = owner.Actor
+			m["host_id"] = firstNonEmpty(owner.HostID, hostID)
+			out = append(out, m)
+		}
+		return out
+	}
+
+	var parsed any
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		writeErr(w, http.StatusBadGateway, fmt.Sprintf("decode hostd debug sessions from %s: %v", hostLabel, err))
+		return
+	}
+	switch v := parsed.(type) {
+	case map[string]any:
+		if rawList, ok := v["sessions"].([]any); ok {
+			v["sessions"] = filterSessions(rawList)
+		} else {
+			v["sessions"] = []any{}
+		}
+		v["target_id"] = t.ID
+		v["host_id"] = hostID
+		if projectID != "" {
+			v["project_id"] = projectID
+		}
+		writeJSON(w, http.StatusOK, v)
+	case []any:
+		writeJSON(w, http.StatusOK, map[string]any{
+			"target_id": t.ID,
+			"host_id":   hostID,
+			"sessions":  filterSessions(v),
+		})
+	default:
+		writeJSON(w, http.StatusOK, map[string]any{
+			"target_id": t.ID,
+			"host_id":   hostID,
+			"sessions":  []any{},
+		})
+	}
 }
 
 // POST /api/revlab/targets/{id}/debug/sessions
@@ -2457,14 +2672,49 @@ func (s *Server) revlabTargetDebugCreateSession(w http.ResponseWriter, r *http.R
 		}
 	}
 
+	projectID := revlabResearchProjectID(r)
+	if bodyProj := strings.TrimSpace(revlabMetaString(payload, "project_id")); bodyProj != "" {
+		if projectID != "" && projectID != bodyProj {
+			writeErr(w, http.StatusBadRequest, "conflicting project_id")
+			return
+		}
+		projectID = bodyProj
+	}
+	if !s.revlabRequireProjectTargetBinding(w, r, projectID, t.ID) {
+		return
+	}
+	actor := s.revlabDebugActor(r)
+
+	permMode := strings.ToLower(strings.TrimSpace(revlabMetaString(payload, "permission_mode")))
+	if permMode == "" {
+		permMode = "observe"
+	}
+	if permMode != "observe" && permMode != "control" {
+		writeErr(w, http.StatusBadRequest, "invalid permission_mode (allowed: observe, control)")
+		return
+	}
+
+	ctx := r.Context()
+	if permMode == "control" {
+		if err := s.revlabCheckDebugControlAuth(ctx, t.ID, projectID); err != nil {
+			writeRevlabAPIErr(w, err)
+			return
+		}
+	}
+
 	reqHost := strings.TrimSpace(revlabMetaString(payload, "host_id"))
 	if reqHost == "" {
 		reqHost = strings.TrimSpace(r.URL.Query().Get("host_id"))
 	}
 	delete(payload, "host_id")
 	delete(payload, "target_id")
+	delete(payload, "project_id")
+	// Overwrite any client-supplied owner fields with server-authoritative identity.
+	payload["owner_target_id"] = t.ID
+	payload["owner_project_id"] = projectID
+	payload["owner_actor"] = actor
+	payload["permission_mode"] = permMode
 
-	ctx := r.Context()
 	hostID, endpoint, err := s.revlabResolveTargetHostOnly(ctx, t, reqHost)
 	if err != nil {
 		writeRevlabAPIErr(w, err)
@@ -2489,7 +2739,30 @@ func (s *Server) revlabTargetDebugCreateSession(w http.ResponseWriter, r *http.R
 		return
 	}
 	if err == nil && status >= http.StatusOK && status < http.StatusMultipleChoices {
-		body = revlabAnnotate(body, map[string]any{"target_id": t.ID, "host_id": hostID})
+		var respObj map[string]any
+		if uErr := json.Unmarshal(body, &respObj); uErr == nil {
+			if sid := revlabExtractDebugSessionID(respObj); sid != "" {
+				svc.setDebugSessionOwner(revlabDebugSessionOwner{
+					SessionID:      sid,
+					TargetID:       t.ID,
+					ProjectID:      projectID,
+					Actor:          actor,
+					HostID:         hostID,
+					PermissionMode: permMode,
+					CreatedAt:      time.Now().UTC(),
+				})
+			}
+		}
+		extra := map[string]any{
+			"target_id":       t.ID,
+			"host_id":         hostID,
+			"permission_mode": permMode,
+			"owner_actor":     actor,
+		}
+		if projectID != "" {
+			extra["project_id"] = projectID
+		}
+		body = revlabAnnotate(body, extra)
 	}
 	revlabRelay(w, hostLabel, status, body, err)
 }
@@ -2518,14 +2791,81 @@ func (s *Server) revlabTargetDebugExecSession(w http.ResponseWriter, r *http.Req
 		}
 	}
 
+	projectID := revlabResearchProjectID(r)
+	if bodyProj := strings.TrimSpace(revlabMetaString(payload, "project_id")); bodyProj != "" {
+		if projectID != "" && projectID != bodyProj {
+			writeErr(w, http.StatusBadRequest, "conflicting project_id")
+			return
+		}
+		projectID = bodyProj
+	}
+	if !s.revlabRequireProjectTargetBinding(w, r, projectID, t.ID) {
+		return
+	}
+	actor := s.revlabDebugActor(r)
+
+	svc := s.revlabSvc()
+	owner, exists := svc.getDebugSessionOwner(sessionID)
+	if !exists {
+		writeErr(w, http.StatusNotFound, "debug session not found")
+		return
+	}
+	if owner.TargetID != t.ID {
+		writeErr(w, http.StatusForbidden, "debug session belongs to another target")
+		return
+	}
+	if owner.ProjectID != projectID {
+		writeErr(w, http.StatusForbidden, "debug session belongs to another project scope")
+		return
+	}
+	if owner.Actor != "" && owner.Actor != actor {
+		writeErr(w, http.StatusForbidden, "debug session belongs to another actor")
+		return
+	}
+
 	reqHost := strings.TrimSpace(revlabMetaString(payload, "host_id"))
 	if reqHost == "" {
 		reqHost = strings.TrimSpace(r.URL.Query().Get("host_id"))
 	}
+	if reqHost != "" && owner.HostID != "" && reqHost != owner.HostID {
+		writeErr(w, http.StatusForbidden, "debug session belongs to another host")
+		return
+	}
 	delete(payload, "host_id")
+	delete(payload, "project_id")
 
+	reqPerm := strings.ToLower(strings.TrimSpace(revlabMetaString(payload, "permission_mode")))
+	if reqPerm != "" && reqPerm != "observe" && reqPerm != "control" {
+		writeErr(w, http.StatusBadRequest, "invalid permission_mode (allowed: observe, control)")
+		return
+	}
+	if reqPerm == "control" && owner.PermissionMode != "control" {
+		writeErr(w, http.StatusForbidden, "cannot escalate an observe-mode debug session to control mode")
+		return
+	}
+
+	cmd := strings.TrimSpace(firstNonEmpty(revlabMetaString(payload, "command"), revlabMetaString(payload, "cmd")))
 	ctx := r.Context()
-	hostID, endpoint, err := s.revlabResolveTargetHostOnly(ctx, t, reqHost)
+	if owner.PermissionMode == "control" {
+		// Re-verify control authorization on every exec in case policy was downgraded to read_only.
+		if err := s.revlabCheckDebugControlAuth(ctx, t.ID, projectID); err != nil {
+			writeRevlabAPIErr(w, err)
+			return
+		}
+	} else {
+		// Default observe mode: strictly reject non-observe/mutating commands.
+		if cmd != "" && !revlabIsObserveOnlyDebugCommand(cmd) {
+			writeErr(w, http.StatusForbidden, "debug session is in observe mode; mutating/control command requires permission_mode=control and authorized_test policy")
+			return
+		}
+	}
+
+	payload["owner_target_id"] = owner.TargetID
+	payload["owner_project_id"] = owner.ProjectID
+	payload["owner_actor"] = owner.Actor
+	payload["permission_mode"] = owner.PermissionMode
+
+	hostID, endpoint, err := s.revlabResolveTargetHostOnly(ctx, t, firstNonEmpty(owner.HostID, reqHost))
 	if err != nil {
 		writeRevlabAPIErr(w, err)
 		return
@@ -2538,7 +2878,6 @@ func (s *Server) revlabTargetDebugExecSession(w http.ResponseWriter, r *http.Req
 	}
 	proxyCtx, cancel := context.WithTimeout(ctx, revlabDebugProxyTimeout)
 	defer cancel()
-	svc := s.revlabSvc()
 	status, body, err := svc.callHostd(
 		proxyCtx, svc.httpClient, http.MethodPost, endpoint,
 		"/v1/debug/sessions/"+url.PathEscape(sessionID)+"/exec",
@@ -2550,7 +2889,11 @@ func (s *Server) revlabTargetDebugExecSession(w http.ResponseWriter, r *http.Req
 		return
 	}
 	if err == nil && status >= http.StatusOK && status < http.StatusMultipleChoices {
-		body = revlabAnnotate(body, map[string]any{"target_id": t.ID, "host_id": hostID})
+		body = revlabAnnotate(body, map[string]any{
+			"target_id":       t.ID,
+			"host_id":         hostID,
+			"permission_mode": owner.PermissionMode,
+		})
 	}
 	revlabRelay(w, hostLabel, status, body, err)
 }
@@ -2566,10 +2909,38 @@ func (s *Server) revlabTargetDebugDeleteSession(w http.ResponseWriter, r *http.R
 		writeErr(w, http.StatusBadRequest, "invalid sessionId")
 		return
 	}
+	projectID := revlabResearchProjectID(r)
+	if !s.revlabRequireProjectTargetBinding(w, r, projectID, t.ID) {
+		return
+	}
+	actor := s.revlabDebugActor(r)
 	reqHost := strings.TrimSpace(r.URL.Query().Get("host_id"))
 
+	svc := s.revlabSvc()
+	owner, exists := svc.getDebugSessionOwner(sessionID)
+	if !exists {
+		writeErr(w, http.StatusNotFound, "debug session not found")
+		return
+	}
+	if owner.TargetID != t.ID {
+		writeErr(w, http.StatusForbidden, "debug session belongs to another target")
+		return
+	}
+	if owner.ProjectID != projectID {
+		writeErr(w, http.StatusForbidden, "debug session belongs to another project scope")
+		return
+	}
+	if owner.Actor != "" && owner.Actor != actor {
+		writeErr(w, http.StatusForbidden, "debug session belongs to another actor")
+		return
+	}
+	if reqHost != "" && owner.HostID != "" && reqHost != owner.HostID {
+		writeErr(w, http.StatusForbidden, "debug session belongs to another host")
+		return
+	}
+
 	ctx := r.Context()
-	hostID, endpoint, err := s.revlabResolveTargetHostOnly(ctx, t, reqHost)
+	hostID, endpoint, err := s.revlabResolveTargetHostOnly(ctx, t, firstNonEmpty(owner.HostID, reqHost))
 	if err != nil {
 		writeRevlabAPIErr(w, err)
 		return
@@ -2577,15 +2948,22 @@ func (s *Server) revlabTargetDebugDeleteSession(w http.ResponseWriter, r *http.R
 
 	proxyCtx, cancel := context.WithTimeout(ctx, revlabDebugProxyTimeout)
 	defer cancel()
-	svc := s.revlabSvc()
+	q := url.Values{}
+	q.Set("owner_target_id", owner.TargetID)
+	if owner.ProjectID != "" {
+		q.Set("owner_project_id", owner.ProjectID)
+	}
 	status, body, err := svc.callHostd(
 		proxyCtx, svc.httpClient, http.MethodDelete, endpoint,
-		"/v1/debug/sessions/"+url.PathEscape(sessionID), nil, "", 0,
+		"/v1/debug/sessions/"+url.PathEscape(sessionID)+"?"+q.Encode(), nil, "", 0,
 	)
 	hostLabel := firstNonEmpty(hostID, endpoint)
 	if err == nil && status == http.StatusNotFound && !revlabIsStructuredJSONError(body) {
 		writeErr(w, http.StatusNotImplemented, fmt.Sprintf("host %s does not support DELETE /v1/debug/sessions/%s (HTTP 404): upgrade revlab-hostd", hostLabel, sessionID))
 		return
+	}
+	if err == nil && (status >= http.StatusOK && status < http.StatusMultipleChoices || status == http.StatusNotFound) {
+		svc.deleteDebugSessionOwner(sessionID)
 	}
 	if err == nil && status >= http.StatusOK && status < http.StatusMultipleChoices {
 		body = revlabAnnotate(body, map[string]any{"target_id": t.ID, "host_id": hostID})

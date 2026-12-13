@@ -293,6 +293,8 @@ export interface CallGraphNode {
   address?: string;
   language: CallGraphLang;
   hit_count: number;
+  dynamic_hits?: number;
+  dynamic_verified?: boolean;
   first_hit_at?: string | number;
   is_entry?: boolean;
   is_jni_bridge?: boolean;
@@ -330,6 +332,8 @@ export interface CallGraphStats {
   total_nodes: number;
   total_edges: number;
   dynamic_nodes: number;
+  dynamic_verified_count?: number;
+  dynamic_verified_nodes?: number;
   dynamic_edges: number;
   jni_bridges: number;
   sink_nodes?: number;
@@ -755,6 +759,8 @@ export interface RevlabResearchEntry {
   body: string;
   source: string;
   task_id?: number;
+  version?: number;
+  applicable_target_id?: string;
   created_at: string;
   updated_at: string;
   /** Commercial Evidence Ledger status (V2.2). */
@@ -780,10 +786,16 @@ export interface RevlabResearchEntry {
 export interface RevlabResearchEntryReviewPayload {
   status?: RevlabResearchLedgerStatus;
   ledger_status?: RevlabResearchLedgerStatus;
-  reviewed_by?: string;
   review_note?: string;
   note?: string;
+  reason?: string;
+  expected_version?: number;
+  supporting_refs?: string[];
+  contradicting_refs?: string[];
+  applicable_target_id?: string | null;
 }
+
+export type RevlabReplayDetectedTechnique = RevlabProtectionTechniqueSummary | string;
 
 export interface RevlabReplayTargetIdentity {
   id?: string;
@@ -797,7 +809,7 @@ export interface RevlabReplayTargetIdentity {
   platform?: string;
   arch?: string;
   package_name?: string;
-  detected_techniques?: RevlabProtectionTechniqueSummary[];
+  detected_techniques?: RevlabReplayDetectedTechnique[];
 }
 
 export interface RevlabReplayCitedNode {
@@ -806,9 +818,13 @@ export interface RevlabReplayCitedNode {
   name?: string;
   semantic_name?: string;
   language?: string;
+  lang?: string;
   layer?: string;
   address?: string;
+  addr?: string;
   hit_count?: number;
+  dynamic_hits?: number;
+  meta?: Record<string, unknown>;
 }
 
 export interface RevlabReplayRevision {
@@ -845,6 +861,7 @@ export interface RevlabResearchEntryReplay {
     match_reasons?: string[];
     inherited_at?: string;
   } | null;
+  linked_nodes?: RevlabReplayCitedNode[];
   cited_nodes?: RevlabReplayCitedNode[];
   nodes?: RevlabReplayCitedNode[];
   timeline_events?: RevlabTimelineEvent[];
@@ -1171,6 +1188,7 @@ export interface RevlabTopicProjection {
     method_edge_count?: number;
     static_fact_nodes: number;
     dynamic_verified_nodes: number;
+    dynamic_verified_count?: number;
     inferred_nodes: number;
     human_reviewed_nodes: number;
     conflict_nodes: number;
@@ -1187,6 +1205,7 @@ export interface RevlabTimelineEvent {
   target_id: string;
   line_id?: string;
   kind: string;
+  scope?: "project" | "target_shared" | (string & {});
   title?: string;
   node_id?: string;
   summary?: string;
@@ -1295,15 +1314,15 @@ export interface RevlabLiveMemoryReadRequest {
   pid?: number;
   package?: string;
   package_name?: string;
-  process?: string;
   process_name?: string;
+  module?: string;
   endian?: "little" | "big";
+  endianness?: "little" | "big";
   pointer_size?: 4 | 8;
   ptr_size?: 4 | 8;
   deref_offsets?: number[];
   struct_id?: string;
   struct_def?: Partial<RevlabStructRecord>;
-  follow_pointers?: boolean;
 }
 
 export interface RevlabLiveMemoryReadResult {
@@ -1312,7 +1331,9 @@ export interface RevlabLiveMemoryReadResult {
   host_id?: string;
   device_id?: string;
   pid?: number;
+  resolved_pid?: number;
   process?: string;
+  resolved_process?: string;
   address?: string;
   resolved_address?: string;
   module_offset?: string;
@@ -1327,6 +1348,10 @@ export interface RevlabLiveMemoryReadResult {
   timestamp?: string | number;
   read_at?: string | number;
   pointer_previews?: Record<string, RevlabPointerPreview> | RevlabPointerPreview[];
+  struct_id?: string;
+  struct_def?: RevlabStructRecord;
+  decoded_fields?: RevlabDecodedField[];
+  decode_error?: string;
   decoded?: RevlabStructDecodeResult;
   warnings?: string[];
   error?: string;
@@ -1594,17 +1619,31 @@ export interface RevlabInheritanceItem {
   target_status?: RevlabResearchLedgerStatus | string;
 }
 
-export interface RevlabVersionInheritancePreview {
+export interface RevlabInheritanceDiffSummary {
+  unchanged?: number;
+  changed?: number;
+  added?: number;
+  removed?: number;
+  migrated?: number;
+  needs_review?: number;
+  added_edges?: number;
+  removed_edges?: number;
+}
+
+export interface RevlabInheritanceReport {
   project_id?: string;
   from_target_id: string;
   to_target_id: string;
   from_label?: string;
   to_label?: string;
+  generated_at?: string;
+  diff_summary?: RevlabInheritanceDiffSummary;
   summary?: {
     reusable?: number;
     needs_confirm?: number;
     invalidated?: number;
     new_findings?: number;
+    total_evaluated?: number;
   };
   reusable: RevlabInheritanceItem[];
   needs_confirm: RevlabInheritanceItem[];
@@ -1612,14 +1651,26 @@ export interface RevlabVersionInheritancePreview {
   new_findings: RevlabInheritanceItem[];
 }
 
+export type RevlabVersionInheritancePreview = RevlabInheritanceReport;
+
 export interface RevlabVersionInheritanceApplyPayload {
   from_target_id: string;
   to_target_id: string;
-  item_ids?: string[];
-  symbol_ids?: string[];
-  entry_ids?: string[];
-  include_needs_confirm?: boolean;
-  items?: Array<{ id: string; item_kind?: string; bucket?: string }>;
+  item_ids: string[];
+  target_line_id?: string;
+  idempotency_key?: string;
+}
+
+export interface RevlabVersionInheritanceApplyItemResult {
+  item_id: string;
+  item_type?: string;
+  bucket?: string;
+  status: "applied" | "skipped" | "failed" | (string & {});
+  reason?: string;
+  target_node_id?: string;
+  created_id?: string;
+  needs_review?: boolean;
+  ledger_status?: string;
 }
 
 export interface RevlabVersionInheritanceApplyResult {
@@ -1628,10 +1679,10 @@ export interface RevlabVersionInheritanceApplyResult {
   from_target_id?: string;
   to_target_id?: string;
   applied_count?: number;
-  inherited_symbols?: number;
-  inherited_entries?: number;
-  needs_review_count?: number;
   skipped_count?: number;
+  failed_count?: number;
+  results?: RevlabVersionInheritanceApplyItemResult[];
+  idempotent_replay?: boolean;
   warnings?: string[];
 }
 

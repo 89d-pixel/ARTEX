@@ -453,7 +453,10 @@ export const api = {
     }),
   deleteTask: (id: string, options: DeleteTaskOptions) => del<DeleteTaskResult>(`/tasks/${id}`, options),
   controlTask: (id: string, action: "pause" | "resume" | "resume_planning") =>
-    post<{ id: string; paused: boolean; queued: boolean; status: string }>(`/tasks/${id}/control`, { action }),
+    post<{ id: string; paused: boolean; queued: boolean; status: string; cleanup_warning?: string }>(
+      `/tasks/${id}/control`,
+      { action },
+    ),
   extendTask: (id: string, seconds: number) =>
     post<{
       id: string;

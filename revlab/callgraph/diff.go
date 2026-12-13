@@ -330,6 +330,14 @@ func InvalidateEvidence(diff *GraphDiffResult, evidenceNodeLinks map[string][]st
 }
 
 func computeNodeHash(n Node) string {
+	return computeNodeStructuralHash(n, computeFuncFingerprintWithIndex(graphFPIndex{}, n))
+}
+
+// computeNodeStructuralHash hashes identity, metadata, pseudocode, AND full
+// structural fingerprint dimensions (CFG topology, normalized string xrefs,
+// callee signatures) so content or structural changes on the same node ID are
+// never missed as "unchanged".
+func computeNodeStructuralHash(n Node, fp FuncFingerprint) string {
 	h := sha256.New()
 	writePart := func(k, v string) {
 		_, _ = h.Write([]byte(k))
@@ -347,9 +355,16 @@ func computeNodeHash(n Node) string {
 	writePart("behavior", metaString(n.Meta, "behavior"))
 	writePart("semantic_name", metaString(n.Meta, "semantic_name"))
 	writePart("pseudocode", metaString(n.Meta, "pseudocode"))
+	writePart("decompiled", metaString(n.Meta, "decompiled"))
 	evs := metaStrings(n.Meta, "static_evidence")
 	sort.Strings(evs)
 	writePart("static_evidence", strings.Join(evs, "|"))
+	writePart("cfg", fmt.Sprintf("%d:%d:%d:%d:%d", fp.BBCount, fp.EdgeCount, fp.MaxInDegree, fp.InDegree, fp.OutDegree))
+	writePart("string_xrefs", strings.Join(fp.StringXrefs, "|"))
+	writePart("callees", strings.Join(fp.Callees, "|"))
+	if fp.HasSimHash {
+		writePart("simhash", fmt.Sprintf("%016x:%d", fp.SimHash, fp.TokenCount))
+	}
 	return hex.EncodeToString(h.Sum(nil))[:16]
 }
 
@@ -921,7 +936,7 @@ func layersCompatibleForDiff(a, b NodeLayer) bool {
 	return a == b
 }
 
-func describeNodeChanges(oldN, newN Node) []string {
+func describeNodeChanges(oldN, newN Node, oldFP, newFP FuncFingerprint) []string {
 	var changes []string
 	if normalizeHexAddr(oldN.Addr) != normalizeHexAddr(newN.Addr) {
 		changes = append(changes, fmt.Sprintf("addr:%s->%s", oldN.Addr, newN.Addr))
@@ -935,8 +950,19 @@ func describeNodeChanges(oldN, newN Node) []string {
 	if metaString(oldN.Meta, "behavior") != metaString(newN.Meta, "behavior") {
 		changes = append(changes, "behavior")
 	}
-	if metaString(oldN.Meta, "pseudocode") != metaString(newN.Meta, "pseudocode") {
+	if metaString(oldN.Meta, "pseudocode") != metaString(newN.Meta, "pseudocode") ||
+		metaString(oldN.Meta, "decompiled") != metaString(newN.Meta, "decompiled") {
 		changes = append(changes, "pseudocode")
+	}
+	if oldFP.BBCount != newFP.BBCount || oldFP.EdgeCount != newFP.EdgeCount ||
+		oldFP.MaxInDegree != newFP.MaxInDegree || oldFP.InDegree != newFP.InDegree || oldFP.OutDegree != newFP.OutDegree {
+		changes = append(changes, "cfg_topology")
+	}
+	if strings.Join(oldFP.StringXrefs, "|") != strings.Join(newFP.StringXrefs, "|") {
+		changes = append(changes, "string_xrefs")
+	}
+	if strings.Join(oldFP.Callees, "|") != strings.Join(newFP.Callees, "|") {
+		changes = append(changes, "callee_signature")
 	}
 	if len(changes) == 0 {
 		changes = append(changes, "metadata")
@@ -944,11 +970,46 @@ func describeNodeChanges(oldN, newN Node) []string {
 	return changes
 }
 
+func fpHasRichEvidence(fp FuncFingerprint) bool {
+	if fp.HasExplicitCFG && (fp.BBCount >= 3 || fp.EdgeCount >= 3) {
+		return true
+	}
+	if len(fp.StringXrefs) > 0 || len(fp.Callees) > 0 {
+		return true
+	}
+	return fp.HasSimHash && fp.TokenCount >= 4
+}
+
+func diffLangBucket(l MethodLang) string {
+	switch l {
+	case LangJava, LangKotlin:
+		return "jvm"
+	case LangObjC, LangSwift:
+		return "apple"
+	case "":
+		return ""
+	default:
+		return string(l)
+	}
+}
+
+const (
+	diffBucketDirectLimit     = 64
+	diffBucketTopKCandidates  = 32
+	diffInvertedMaxPostingLen = 64
+	diffTopoWindowRadius      = 16
+)
+
+type diffBucketKey struct {
+	lang  string
+	layer NodeLayer
+}
+
 // DiffGraphs compares two target call graphs with 3-stage matching:
-//  1. Exact Node.ID match (unchanged vs changed)
-//  2. Exact lang|pkg|name signature match
-//  3. Greedy best-first bipartite 4-dimension structural matching (CFG topology,
-//     string/constant xrefs, callee/API signature, normalized pseudocode SimHash)
+//  1. Exact Node.ID match using full structural hash (CFG, strings, callees, pseudocode)
+//  2. Exact lang|pkg|name signature match verified by 4-dimension fingerprints +
+//     multi-candidate ambiguity detection (lowering confidence & setting NeedsReview=true)
+//  3. Bucketed (lang, layer) + bounded Top-K bipartite 4-dimension structural matching
 //     for remaining compatible removed <-> added nodes (score >= 0.72).
 func DiffGraphs(fromGraph, toGraph *Graph) *GraphDiff {
 	diff := &GraphDiff{
@@ -992,11 +1053,13 @@ func DiffGraphs(fromGraph, toGraph *Graph) *GraphDiff {
 	unmatchedFrom := make(map[string]Node, len(fromSnap.Nodes))
 	unmatchedTo := make(map[string]Node, len(toSnap.Nodes))
 
-	// Stage 1: Exact ID match.
+	// Stage 1: Exact ID match with full structural fingerprint hash.
 	for _, oldN := range fromSnap.Nodes {
 		if newN, ok := toIdx.nodesByID[oldN.ID]; ok {
 			oldCopy := cloneNode(oldN)
 			newCopy := cloneNode(newN)
+			oldFP := computeFuncFingerprintWithIndex(fromIdx, oldN)
+			newFP := computeFuncFingerprintWithIndex(toIdx, newN)
 			dn := DiffNode{
 				OldNodeID:       oldN.ID,
 				NewNodeID:       newN.ID,
@@ -1007,12 +1070,12 @@ func DiffGraphs(fromGraph, toGraph *Graph) *GraphDiff {
 				OldSemanticName: metaString(oldN.Meta, "semantic_name"),
 				OldReviewed:     metaBool(oldN.Meta, "reviewed"),
 			}
-			if computeNodeHash(oldN) == computeNodeHash(newN) {
+			if computeNodeStructuralHash(oldN, oldFP) == computeNodeStructuralHash(newN, newFP) {
 				dn.Status = DiffUnchanged
 				diff.Summary.Unchanged++
 			} else {
 				dn.Status = DiffChanged
-				dn.Changes = describeNodeChanges(oldN, newN)
+				dn.Changes = describeNodeChanges(oldN, newN, oldFP, newFP)
 				diff.Summary.Changed++
 			}
 			diff.Nodes = append(diff.Nodes, dn)
@@ -1026,72 +1089,355 @@ func DiffGraphs(fromGraph, toGraph *Graph) *GraphDiff {
 		}
 	}
 
-	// Stage 2: Exact lang|pkg|name signature match on remaining removed <-> added nodes.
-	toBySig := make(map[string][]string)
-	toIDsSorted := make([]string, 0, len(unmatchedTo))
-	for id := range unmatchedTo {
-		toIDsSorted = append(toIDsSorted, id)
+	// Precompute 4-dimension fingerprints once for all unmatched nodes (reused across Stage 2 & 3).
+	fromFPs := make(map[string]FuncFingerprint, len(unmatchedFrom))
+	for id, n := range unmatchedFrom {
+		fromFPs[id] = computeFuncFingerprintWithIndex(fromIdx, n)
 	}
-	sort.Strings(toIDsSorted)
-	for _, id := range toIDsSorted {
-		n := unmatchedTo[id]
+	toFPs := make(map[string]FuncFingerprint, len(unmatchedTo))
+	for id, n := range unmatchedTo {
+		toFPs[id] = computeFuncFingerprintWithIndex(toIdx, n)
+	}
+
+	// Stage 2: Exact lang|pkg|name signature match WITH 4-dimension structural
+	// verification and multi-candidate ambiguity detection.
+	type sigGroupKey struct {
+		sig   string
+		layer NodeLayer
+	}
+	fromBySig := make(map[sigGroupKey][]string)
+	toBySig := make(map[sigGroupKey][]string)
+
+	for id, n := range unmatchedFrom {
 		if sig := computeNodeSignature(n, metaString(n.Meta, "semantic_name")); sig != "" {
-			toBySig[sig] = append(toBySig[sig], id)
+			k := sigGroupKey{sig: sig, layer: fromFPs[id].Layer}
+			fromBySig[k] = append(fromBySig[k], id)
+		}
+	}
+	for id, n := range unmatchedTo {
+		if sig := computeNodeSignature(n, metaString(n.Meta, "semantic_name")); sig != "" {
+			k := sigGroupKey{sig: sig, layer: toFPs[id].Layer}
+			toBySig[k] = append(toBySig[k], id)
 		}
 	}
 
-	fromIDsSorted := make([]string, 0, len(unmatchedFrom))
-	for id := range unmatchedFrom {
-		fromIDsSorted = append(fromIDsSorted, id)
-	}
-	sort.Strings(fromIDsSorted)
-
-	for _, oldID := range fromIDsSorted {
-		oldN := unmatchedFrom[oldID]
-		sig := computeNodeSignature(oldN, metaString(oldN.Meta, "semantic_name"))
-		if sig == "" {
-			continue
+	sigKeys := make([]sigGroupKey, 0, len(fromBySig))
+	for k := range fromBySig {
+		if len(toBySig[k]) > 0 {
+			sigKeys = append(sigKeys, k)
 		}
-		var matchedNewID string
-		for _, candID := range toBySig[sig] {
-			if cand, ok := unmatchedTo[candID]; ok && layersCompatibleForDiff(InferLayer(oldN), InferLayer(cand)) {
-				matchedNewID = candID
-				break
+	}
+	sort.Slice(sigKeys, func(i, j int) bool {
+		if sigKeys[i].sig != sigKeys[j].sig {
+			return sigKeys[i].sig < sigKeys[j].sig
+		}
+		return sigKeys[i].layer < sigKeys[j].layer
+	})
+
+	for _, gk := range sigKeys {
+		fGroup := fromBySig[gk]
+		tGroup := toBySig[gk]
+		sort.Strings(fGroup)
+		sort.Strings(tGroup)
+		isAmbiguous := len(fGroup) > 1 || len(tGroup) > 1
+
+		type sigPair struct {
+			oldID     string
+			newID     string
+			fpScore   float64
+			fpReasons []string
+			bothRich  bool
+		}
+		pairs := make([]sigPair, 0, len(fGroup)*len(tGroup))
+		for _, oid := range fGroup {
+			ofp := fromFPs[oid]
+			oRich := fpHasRichEvidence(ofp)
+			for _, nid := range tGroup {
+				nfp := toFPs[nid]
+				nRich := fpHasRichEvidence(nfp)
+				fpScore, fpReasons := CompareFuncFingerprints(ofp, nfp)
+				pairs = append(pairs, sigPair{
+					oldID:     oid,
+					newID:     nid,
+					fpScore:   fpScore,
+					fpReasons: fpReasons,
+					bothRich:  oRich && nRich,
+				})
 			}
 		}
-		if matchedNewID == "" {
-			continue
-		}
-		newN := unmatchedTo[matchedNewID]
-		oldCopy := cloneNode(oldN)
-		newCopy := cloneNode(newN)
-		diff.Nodes = append(diff.Nodes, DiffNode{
-			Status:          DiffMigrated,
-			OldNodeID:       oldN.ID,
-			NewNodeID:       newN.ID,
-			OldNode:         &oldCopy,
-			NewNode:         &newCopy,
-			MatchScore:      0.95,
-			MatchReasons:    []string{"symbol_signature"},
-			NeedsReview:     false,
-			OldSemanticName: metaString(oldN.Meta, "semantic_name"),
-			OldReviewed:     metaBool(oldN.Meta, "reviewed"),
+		sort.Slice(pairs, func(i, j int) bool {
+			if pairs[i].fpScore != pairs[j].fpScore {
+				return pairs[i].fpScore > pairs[j].fpScore
+			}
+			if pairs[i].oldID != pairs[j].oldID {
+				return pairs[i].oldID < pairs[j].oldID
+			}
+			return pairs[i].newID < pairs[j].newID
 		})
-		diff.Summary.Migrated++
-		delete(unmatchedFrom, oldID)
-		delete(unmatchedTo, matchedNewID)
+
+		for _, p := range pairs {
+			oldN, okOld := unmatchedFrom[p.oldID]
+			newN, okNew := unmatchedTo[p.newID]
+			if !okOld || !okNew {
+				continue
+			}
+			// In ambiguous overload groups with rich fingerprints, skip clearly unrelated pairs.
+			if isAmbiguous && p.bothRich && p.fpScore < 0.50 {
+				continue
+			}
+
+			reasons := make([]string, 0, len(p.fpReasons)+3)
+			reasons = append(reasons, "symbol_signature")
+			reasons = append(reasons, p.fpReasons...)
+
+			var score float64
+			var needsReview bool
+
+			if isAmbiguous {
+				reasons = append(reasons, "ambiguous_signature")
+				needsReview = true
+				if p.bothRich {
+					score = math.Round((0.20*0.85+0.80*p.fpScore)*1000) / 1000
+					if score > 0.85 {
+						score = 0.85
+					}
+					if p.fpScore < structuralMatchMinScore {
+						reasons = append(reasons, "structural_drift")
+					}
+				} else {
+					score = 0.65
+					reasons = append(reasons, "unverified_structure")
+				}
+			} else if p.bothRich {
+				switch {
+				case p.fpScore >= structuralMatchHighConfidence:
+					score = math.Round((0.30*0.95+0.70*p.fpScore)*1000) / 1000
+					needsReview = false
+				case p.fpScore >= structuralMatchMinScore:
+					score = math.Round((0.25*0.95+0.75*p.fpScore)*1000) / 1000
+					if score >= structuralMatchHighConfidence {
+						score = 0.88
+					}
+					needsReview = true
+					reasons = append(reasons, "structural_drift")
+				default:
+					score = math.Round((0.35*0.80+0.65*p.fpScore)*1000) / 1000
+					if score > 0.75 {
+						score = 0.75
+					}
+					needsReview = true
+					reasons = append(reasons, "structural_mismatch")
+				}
+			} else {
+				// Same name but lacking structural fingerprint evidence on one/both sides:
+				// cannot blindly trust as 0.95 verified.
+				score = 0.85
+				needsReview = true
+				reasons = append(reasons, "unverified_structure")
+			}
+
+			oldCopy := cloneNode(oldN)
+			newCopy := cloneNode(newN)
+			diff.Nodes = append(diff.Nodes, DiffNode{
+				Status:          DiffMigrated,
+				OldNodeID:       oldN.ID,
+				NewNodeID:       newN.ID,
+				OldNode:         &oldCopy,
+				NewNode:         &newCopy,
+				MatchScore:      score,
+				MatchReasons:    reasons,
+				NeedsReview:     needsReview,
+				OldSemanticName: metaString(oldN.Meta, "semantic_name"),
+				OldReviewed:     metaBool(oldN.Meta, "reviewed"),
+			})
+			diff.Summary.Migrated++
+			if needsReview {
+				diff.Summary.NeedsReview++
+			}
+			delete(unmatchedFrom, p.oldID)
+			delete(unmatchedTo, p.newID)
+		}
 	}
 
-	// Stage 3: Greedy best-first bipartite 4-dimension structural matching.
+	// Stage 3: Bucketed (lang, layer) + bounded Top-K bipartite 4-dimension structural matching.
 	if len(unmatchedFrom) > 0 && len(unmatchedTo) > 0 {
-		fromFPs := make(map[string]FuncFingerprint, len(unmatchedFrom))
-		for id, n := range unmatchedFrom {
-			fromFPs[id] = computeFuncFingerprintWithIndex(fromIdx, n)
+		fromBuckets := make(map[diffBucketKey][]string)
+		toBuckets := make(map[diffBucketKey][]string)
+		toByLayer := make(map[NodeLayer][]string)
+
+		for id := range unmatchedFrom {
+			fp := fromFPs[id]
+			if !fpHasRichEvidence(fp) {
+				continue
+			}
+			bk := diffBucketKey{lang: diffLangBucket(fp.Lang), layer: fp.Layer}
+			fromBuckets[bk] = append(fromBuckets[bk], id)
 		}
-		toFPs := make(map[string]FuncFingerprint, len(unmatchedTo))
-		for id, n := range unmatchedTo {
-			toFPs[id] = computeFuncFingerprintWithIndex(toIdx, n)
+		for id := range unmatchedTo {
+			fp := toFPs[id]
+			if !fpHasRichEvidence(fp) {
+				continue
+			}
+			bk := diffBucketKey{lang: diffLangBucket(fp.Lang), layer: fp.Layer}
+			toBuckets[bk] = append(toBuckets[bk], id)
+			toByLayer[fp.Layer] = append(toByLayer[fp.Layer], id)
 		}
+		for bk := range fromBuckets {
+			sort.Strings(fromBuckets[bk])
+		}
+		for bk := range toBuckets {
+			sort.Strings(toBuckets[bk])
+		}
+		for layer := range toByLayer {
+			sort.Strings(toByLayer[layer])
+		}
+
+		type bucketIndex struct {
+			ids         []string
+			byString    map[string][]string
+			byCallee    map[string][]string
+			sortedTopo  []string
+			sortedToken []string
+		}
+		buildBucketIndex := func(ids []string) *bucketIndex {
+			bi := &bucketIndex{ids: ids}
+			if len(ids) <= diffBucketDirectLimit {
+				return bi
+			}
+			bi.byString = make(map[string][]string, len(ids)*2)
+			bi.byCallee = make(map[string][]string, len(ids)*2)
+			for _, id := range ids {
+				fp := toFPs[id]
+				for _, s := range fp.StringXrefs {
+					if len(bi.byString[s]) <= diffInvertedMaxPostingLen {
+						bi.byString[s] = append(bi.byString[s], id)
+					}
+				}
+				for _, c := range fp.Callees {
+					if len(bi.byCallee[c]) <= diffInvertedMaxPostingLen {
+						bi.byCallee[c] = append(bi.byCallee[c], id)
+					}
+				}
+			}
+			bi.sortedTopo = append([]string(nil), ids...)
+			sort.Slice(bi.sortedTopo, func(i, j int) bool {
+				a, b := toFPs[bi.sortedTopo[i]], toFPs[bi.sortedTopo[j]]
+				if a.BBCount != b.BBCount {
+					return a.BBCount < b.BBCount
+				}
+				if a.EdgeCount != b.EdgeCount {
+					return a.EdgeCount < b.EdgeCount
+				}
+				degA, degB := a.InDegree+a.OutDegree, b.InDegree+b.OutDegree
+				if degA != degB {
+					return degA < degB
+				}
+				return bi.sortedTopo[i] < bi.sortedTopo[j]
+			})
+			bi.sortedToken = make([]string, 0, len(ids))
+			for _, id := range ids {
+				if toFPs[id].HasSimHash {
+					bi.sortedToken = append(bi.sortedToken, id)
+				}
+			}
+			sort.Slice(bi.sortedToken, func(i, j int) bool {
+				a, b := toFPs[bi.sortedToken[i]], toFPs[bi.sortedToken[j]]
+				if a.TokenCount != b.TokenCount {
+					return a.TokenCount < b.TokenCount
+				}
+				return bi.sortedToken[i] < bi.sortedToken[j]
+			})
+			return bi
+		}
+
+		selectTopKCandidates := func(oldFP FuncFingerprint, bi *bucketIndex) []string {
+			if bi == nil || len(bi.ids) == 0 {
+				return nil
+			}
+			if len(bi.ids) <= diffBucketDirectLimit {
+				return bi.ids
+			}
+			votes := make(map[string]int, diffBucketTopKCandidates*2)
+			for _, s := range oldFP.StringXrefs {
+				postings := bi.byString[s]
+				if len(postings) > 0 && len(postings) <= diffInvertedMaxPostingLen {
+					for _, nid := range postings {
+						votes[nid] += 3
+					}
+				}
+			}
+			for _, c := range oldFP.Callees {
+				postings := bi.byCallee[c]
+				if len(postings) > 0 && len(postings) <= diffInvertedMaxPostingLen {
+					for _, nid := range postings {
+						votes[nid] += 2
+					}
+				}
+			}
+			if len(bi.sortedTopo) > 0 && (oldFP.HasExplicitCFG || oldFP.InDegree+oldFP.OutDegree > 0) {
+				pos := sort.Search(len(bi.sortedTopo), func(i int) bool {
+					fp := toFPs[bi.sortedTopo[i]]
+					if fp.BBCount != oldFP.BBCount {
+						return fp.BBCount >= oldFP.BBCount
+					}
+					if fp.EdgeCount != oldFP.EdgeCount {
+						return fp.EdgeCount >= oldFP.EdgeCount
+					}
+					return (fp.InDegree + fp.OutDegree) >= (oldFP.InDegree + oldFP.OutDegree)
+				})
+				lo := max(0, pos-diffTopoWindowRadius)
+				hi := min(len(bi.sortedTopo), pos+diffTopoWindowRadius)
+				for _, nid := range bi.sortedTopo[lo:hi] {
+					votes[nid]++
+				}
+			}
+			if oldFP.HasSimHash && len(bi.sortedToken) > 0 {
+				pos := sort.Search(len(bi.sortedToken), func(i int) bool {
+					return toFPs[bi.sortedToken[i]].TokenCount >= oldFP.TokenCount
+				})
+				lo := max(0, pos-diffTopoWindowRadius)
+				hi := min(len(bi.sortedToken), pos+diffTopoWindowRadius)
+				for _, nid := range bi.sortedToken[lo:hi] {
+					votes[nid]++
+				}
+			}
+			if len(votes) == 0 {
+				return nil
+			}
+			type scoredID struct {
+				id   string
+				vote int
+				dist int
+			}
+			ranked := make([]scoredID, 0, len(votes))
+			for nid, v := range votes {
+				nfp := toFPs[nid]
+				d := absInt(oldFP.BBCount-nfp.BBCount) + absInt(oldFP.EdgeCount-nfp.EdgeCount) +
+					absInt((oldFP.InDegree+oldFP.OutDegree)-(nfp.InDegree+nfp.OutDegree))
+				ranked = append(ranked, scoredID{id: nid, vote: v, dist: d})
+			}
+			sort.Slice(ranked, func(i, j int) bool {
+				if ranked[i].vote != ranked[j].vote {
+					return ranked[i].vote > ranked[j].vote
+				}
+				if ranked[i].dist != ranked[j].dist {
+					return ranked[i].dist < ranked[j].dist
+				}
+				return ranked[i].id < ranked[j].id
+			})
+			limit := min(len(ranked), diffBucketTopKCandidates)
+			out := make([]string, limit)
+			for i := 0; i < limit; i++ {
+				out[i] = ranked[i].id
+			}
+			return out
+		}
+
+		bucketIndexes := make(map[diffBucketKey]*bucketIndex, len(toBuckets))
+		for bk, ids := range toBuckets {
+			bucketIndexes[bk] = buildBucketIndex(ids)
+		}
+		layerIndexes := make(map[NodeLayer]*bucketIndex)
 
 		type structuralCand struct {
 			oldID   string
@@ -1100,19 +1446,59 @@ func DiffGraphs(fromGraph, toGraph *Graph) *GraphDiff {
 			reasons []string
 		}
 		var candidates []structuralCand
-		for oldID, oldFP := range fromFPs {
-			for newID, newFP := range toFPs {
-				if !langsCompatibleForDiff(oldFP.Lang, newFP.Lang) || !layersCompatibleForDiff(oldFP.Layer, newFP.Layer) {
-					continue
+
+		bkList := make([]diffBucketKey, 0, len(fromBuckets))
+		for bk := range fromBuckets {
+			bkList = append(bkList, bk)
+		}
+		sort.Slice(bkList, func(i, j int) bool {
+			if bkList[i].lang != bkList[j].lang {
+				return bkList[i].lang < bkList[j].lang
+			}
+			return bkList[i].layer < bkList[j].layer
+		})
+
+		for _, bk := range bkList {
+			var targetIdxList []*bucketIndex
+			if bk.lang == "" {
+				li, ok := layerIndexes[bk.layer]
+				if !ok {
+					li = buildBucketIndex(toByLayer[bk.layer])
+					layerIndexes[bk.layer] = li
 				}
-				score, reasons := CompareFuncFingerprints(oldFP, newFP)
-				if score >= structuralMatchMinScore {
-					candidates = append(candidates, structuralCand{
-						oldID:   oldID,
-						newID:   newID,
-						score:   score,
-						reasons: reasons,
-					})
+				if li != nil && len(li.ids) > 0 {
+					targetIdxList = append(targetIdxList, li)
+				}
+			} else {
+				if bi := bucketIndexes[bk]; bi != nil && len(bi.ids) > 0 {
+					targetIdxList = append(targetIdxList, bi)
+				}
+				if wild := bucketIndexes[diffBucketKey{lang: "", layer: bk.layer}]; wild != nil && len(wild.ids) > 0 {
+					targetIdxList = append(targetIdxList, wild)
+				}
+			}
+			if len(targetIdxList) == 0 {
+				continue
+			}
+
+			for _, oldID := range fromBuckets[bk] {
+				oldFP := fromFPs[oldID]
+				for _, bi := range targetIdxList {
+					for _, newID := range selectTopKCandidates(oldFP, bi) {
+						newFP := toFPs[newID]
+						if !langsCompatibleForDiff(oldFP.Lang, newFP.Lang) || !layersCompatibleForDiff(oldFP.Layer, newFP.Layer) {
+							continue
+						}
+						score, reasons := CompareFuncFingerprints(oldFP, newFP)
+						if score >= structuralMatchMinScore {
+							candidates = append(candidates, structuralCand{
+								oldID:   oldID,
+								newID:   newID,
+								score:   score,
+								reasons: reasons,
+							})
+						}
+					}
 				}
 			}
 		}
@@ -1234,4 +1620,11 @@ func firstNonEmptyDiffKey(a, b string) string {
 		return a
 	}
 	return b
+}
+
+func absInt(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
 }

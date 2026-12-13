@@ -53,6 +53,8 @@ type LiveMemoryReadResponse struct {
 	OK              bool                       `json:"ok"`
 	DeviceID        string                     `json:"device_id"`
 	Process         string                     `json:"process,omitempty"`
+	ResolvedPID     int                        `json:"resolved_pid,omitempty"`
+	ResolvedProcess string                     `json:"resolved_process,omitempty"`
 	ResolvedAddress string                     `json:"resolved_address,omitempty"`
 	Module          string                     `json:"module,omitempty"`
 	Offset          string                     `json:"offset,omitempty"`
@@ -83,6 +85,8 @@ type liveMemoryScriptPayload struct {
 
 type liveMemoryScriptOutput struct {
 	OK              bool                       `json:"ok"`
+	ResolvedPID     int                        `json:"resolved_pid,omitempty"`
+	ResolvedProcess string                     `json:"resolved_process,omitempty"`
 	ResolvedAddress string                     `json:"resolved_address,omitempty"`
 	Module          string                     `json:"module,omitempty"`
 	Offset          string                     `json:"offset,omitempty"`
@@ -173,13 +177,14 @@ func validateLiveMemoryReadRequest(req *LiveMemoryReadRequest, sizeProvided bool
 		}
 	}
 
+	// Strict process resolution priority: pid > process_name > package_name.
 	switch {
-	case req.PackageName != "":
-		procLabel = req.PackageName
+	case req.PID > 0:
+		procLabel = "pid:" + strconv.Itoa(req.PID)
 	case req.ProcessName != "":
 		procLabel = req.ProcessName
 	default:
-		procLabel = "pid:" + strconv.Itoa(req.PID)
+		procLabel = req.PackageName
 	}
 	return module, hexOffset, isRelative, procLabel, nil
 }
@@ -321,7 +326,9 @@ func (s *Server) handleDeviceMemoryRead(w http.ResponseWriter, r *http.Request) 
 			})
 			return
 		}
-		if pid == 0 && req.PackageName != "" {
+		// Strict priority: pid > process_name > package_name.
+		// Never resolve package_name when explicit pid or process_name is provided.
+		if pid == 0 && req.ProcessName == "" && req.PackageName != "" {
 			resolvedPID, _, _ := s.resolveOrLaunchPackagePID(ctx, adbPath, deviceID, req.PackageName, false)
 			if resolvedPID > 0 {
 				pid = resolvedPID
@@ -342,12 +349,24 @@ func (s *Server) handleDeviceMemoryRead(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	// Enforce strict target priority in the script payload too so lower-priority
+	// defaults (e.g. package_name) can never shadow explicit pid or process_name.
+	payloadProcName := ""
+	payloadPkgName := ""
+	if pid == 0 {
+		if req.ProcessName != "" {
+			payloadProcName = req.ProcessName
+		} else {
+			payloadPkgName = req.PackageName
+		}
+	}
+
 	payload := liveMemoryScriptPayload{
 		DeviceID:     deviceID,
 		Local:        localTarget,
 		PID:          pid,
-		PackageName:  req.PackageName,
-		ProcessName:  req.ProcessName,
+		PackageName:  payloadPkgName,
+		ProcessName:  payloadProcName,
 		Address:      req.Address,
 		Module:       mod,
 		Offset:       hexOff,
@@ -442,10 +461,24 @@ func (s *Server) handleDeviceMemoryRead(w http.ResponseWriter, r *http.Request) 
 		readSize = req.Size
 	}
 
+	resolvedPID := parsed.ResolvedPID
+	if resolvedPID == 0 && pid > 0 {
+		resolvedPID = pid
+	}
+	resolvedProc := strings.TrimSpace(parsed.ResolvedProcess)
+	displayProc := procLabel
+	if resolvedProc != "" {
+		displayProc = resolvedProc
+	} else if resolvedPID > 0 {
+		displayProc = "pid:" + strconv.Itoa(resolvedPID)
+	}
+
 	writeJSON(w, http.StatusOK, LiveMemoryReadResponse{
 		OK:              true,
 		DeviceID:        deviceID,
-		Process:         procLabel,
+		Process:         displayProc,
+		ResolvedPID:     resolvedPID,
+		ResolvedProcess: resolvedProc,
 		ResolvedAddress: firstNonEmpty(parsed.ResolvedAddress, req.Address),
 		Module:          firstNonEmpty(parsed.Module, mod),
 		Offset:          firstNonEmpty(parsed.Offset, hexOff),
@@ -603,8 +636,20 @@ rpc.exports = {
       }
     }
 
+    var actualPid = 0;
+    try { actualPid = parseInt(Process.id, 10) || 0; } catch (e) {}
+    var actualProc = '';
+    try {
+      var mods = Process.enumerateModules();
+      if (mods && mods.length > 0 && mods[0] && mods[0].name) {
+        actualProc = String(mods[0].name);
+      }
+    } catch (e) {}
+
     return {
       ok: true,
+      resolved_pid: actualPid,
+      resolved_process: actualProc,
       resolved_address: targetAddr.toString(),
       module: modName,
       offset: offsetStr,
@@ -632,19 +677,33 @@ def resolve_device(cfg):
     raise RuntimeError(f"frida device {dev_id!r} not found")
 
 def resolve_target(dev, cfg):
+    """Strict process resolution priority: pid > process_name > package_name."""
     pid = int(cfg.get("pid") or 0)
-    if pid > 0:
-        return pid
-    name = (cfg.get("package_name") or cfg.get("process_name") or "").strip()
-    if not name:
-        raise RuntimeError("target process not specified")
+    proc_name = (cfg.get("process_name") or "").strip()
+    pkg_name = (cfg.get("package_name") or "").strip()
+    procs = []
     try:
-        for p in dev.enumerate_processes():
-            if p.name == name:
-                return p.pid
+        procs = list(dev.enumerate_processes())
     except Exception:
-        pass
-    return name
+        procs = []
+    if pid > 0:
+        matched_name = ""
+        for p in procs:
+            if getattr(p, "pid", 0) == pid:
+                matched_name = getattr(p, "name", "") or ""
+                break
+        return pid, pid, matched_name
+    if proc_name:
+        for p in procs:
+            if getattr(p, "name", "") == proc_name:
+                return int(p.pid), int(p.pid), p.name
+        return proc_name, 0, proc_name
+    if pkg_name:
+        for p in procs:
+            if getattr(p, "name", "") == pkg_name:
+                return int(p.pid), int(p.pid), p.name
+        return pkg_name, 0, pkg_name
+    raise RuntimeError("target process not specified")
 
 def main():
     cfg = json.loads(sys.stdin.read())
@@ -652,11 +711,27 @@ def main():
     script = None
     try:
         dev = resolve_device(cfg)
-        target = resolve_target(dev, cfg)
+        target, resolved_pid, resolved_proc = resolve_target(dev, cfg)
         session = dev.attach(target)
         script = session.create_script(AGENT_JS)
         script.load()
         res = script.exports_sync.read_memory(cfg)
+        actual_pid = int(res.get("resolved_pid") or 0) or int(getattr(session, "pid", 0) or 0) or resolved_pid
+        actual_proc = resolved_proc
+        if not actual_proc and actual_pid > 0:
+            try:
+                for p in dev.enumerate_processes():
+                    if getattr(p, "pid", 0) == actual_pid:
+                        actual_proc = getattr(p, "name", "") or ""
+                        break
+            except Exception:
+                pass
+        if not actual_proc:
+            actual_proc = str(res.get("resolved_process") or "")
+        if actual_pid > 0:
+            res["resolved_pid"] = actual_pid
+        if actual_proc:
+            res["resolved_process"] = actual_proc
         print(json.dumps(res, ensure_ascii=False))
     except Exception as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))

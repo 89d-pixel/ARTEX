@@ -2250,6 +2250,77 @@ func (g *Graph) Merge(nodes []Node, edges []Edge) (nodesAdded, edgesAdded int) {
 	return nodesAdded, edgesAdded
 }
 
+// NodeSemanticInheritanceUpdate carries explicit single-state-machine semantic
+// inheritance fields to apply to an existing callgraph node.
+type NodeSemanticInheritanceUpdate struct {
+	SemanticName        string
+	InheritedFromTarget string
+	InheritedFromNode   string
+	InheritanceScore    float64
+	Reviewed            bool
+	NeedsReview         bool
+}
+
+// ApplyNodeSemanticInheritanceToNode explicitly sets semantic inheritance
+// metadata and a single, mutually consistent review state on n (reviewed,
+// symbol_reviewed, human_reviewed, needs_review). Unlike Merge/MergeStatic,
+// this never leaves stale/split review flags behind.
+func ApplyNodeSemanticInheritanceToNode(n *Node, upd NodeSemanticInheritanceUpdate) {
+	if n == nil {
+		return
+	}
+	if n.Meta == nil {
+		n.Meta = make(map[string]any, 8)
+	}
+	// Single-state-machine invariant: a node needing review can never simultaneously be reviewed.
+	reviewed := upd.Reviewed && !upd.NeedsReview
+	needsReview := upd.NeedsReview
+
+	if sem := strings.TrimSpace(upd.SemanticName); sem != "" {
+		n.Meta["semantic_name"] = sem
+	}
+	if fromT := strings.TrimSpace(upd.InheritedFromTarget); fromT != "" {
+		n.Meta["inherited_from_target"] = fromT
+	}
+	if fromN := strings.TrimSpace(upd.InheritedFromNode); fromN != "" {
+		n.Meta["inherited_from_node"] = fromN
+	}
+	n.Meta["inheritance_score"] = upd.InheritanceScore
+
+	// Write all review state keys atomically and consistently.
+	n.Meta["reviewed"] = reviewed
+	n.Meta["symbol_reviewed"] = reviewed
+	n.Meta["human_reviewed"] = reviewed
+	n.Meta["needs_review"] = needsReview
+	if reviewed {
+		n.Meta["provenance_kind"] = "human_reviewed"
+	} else if strings.EqualFold(metaString(n.Meta, "provenance_kind"), "human_reviewed") {
+		delete(n.Meta, "provenance_kind")
+	}
+}
+
+// ApplyNodeSemanticInheritance explicitly updates nodeID in g with upd under
+// write lock, bypassing preserve-existing MergeStatic/Merge semantics so
+// reviewed / symbol_reviewed / human_reviewed / needs_review are always a
+// single consistent state machine.
+func (g *Graph) ApplyNodeSemanticInheritance(nodeID string, upd NodeSemanticInheritanceUpdate) (Node, bool) {
+	if g == nil {
+		return Node{}, false
+	}
+	nid := NormalizeNodeID(nodeID)
+	if nid == "" {
+		return Node{}, false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	existing, ok := g.nodes[nid]
+	if !ok {
+		return Node{}, false
+	}
+	ApplyNodeSemanticInheritanceToNode(existing, upd)
+	return cloneNode(*existing), true
+}
+
 // MergeNode merges incoming node fields, task/intent attribution, hit count,
 // and metadata into existing while preserving non-empty fields, unioning list
 // metadata, protecting human-reviewed symbol names, and clamping HitCount.

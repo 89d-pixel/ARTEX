@@ -561,13 +561,16 @@ func TestStatefulDebugSessionLifecycleAndMCP(t *testing.T) {
 		return rpcResp.Result
 	}
 
-	cRes := mcpCall(map[string]any{"action": "create", "pid": 5678})
+	cRes := mcpCall(map[string]any{"action": "create", "pid": 5678, "permission_mode": "control"})
 	if cRes.IsError {
 		t.Fatalf("MCP create error: %s", cRes.Content[0].Text)
 	}
 	var mcpCreated DebugSessionCreateResponse
 	if err := json.Unmarshal([]byte(cRes.Content[0].Text), &mcpCreated); err != nil {
 		t.Fatalf("decode MCP create result: %v", err)
+	}
+	if mcpCreated.PermissionMode != DebugPermissionControl {
+		t.Fatalf("MCP create permission_mode = %q, want %q", mcpCreated.PermissionMode, DebugPermissionControl)
 	}
 
 	eRes := mcpCall(map[string]any{"action": "exec", "session_id": mcpCreated.SessionID, "command": "watchpoint set expression -w write -s 4 -- 0x1000"})

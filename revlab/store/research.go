@@ -54,6 +54,10 @@ type ResearchEntryRevision struct {
 	Timestamp time.Time `json:"timestamp"`
 }
 
+// ErrResearchConflict is returned when an optimistic CAS update or review
+// targets a stale version of a ResearchEntryRecord.
+var ErrResearchConflict = errors.New("research entry version conflict")
+
 // ResearchEntryRecord is one structured note / evidence record inside a
 // ResearchLineRecord. Kind is one of fact, hypothesis, conflict, todo, checkpoint.
 type ResearchEntryRecord struct {
@@ -65,6 +69,7 @@ type ResearchEntryRecord struct {
 	Body               string         `json:"body"`
 	Source             string         `json:"source"`
 	TaskID             int64          `json:"task_id,omitempty"`
+	Version            int            `json:"version"`
 	LedgerStatus       string         `json:"ledger_status,omitempty"` // draft | evidenced | reviewed | conflicted | stale
 	ReviewedBy         string         `json:"reviewed_by,omitempty"`
 	ReviewedAt         *time.Time     `json:"reviewed_at,omitempty"`
@@ -103,9 +108,9 @@ func AppendEntryRevision(entry *ResearchEntryRecord, rev ResearchEntryRevision) 
 		return
 	}
 	if rev.Timestamp.IsZero() {
-		rev.Timestamp = time.Now().UTC()
+		rev.Timestamp = time.Now().UTC().Truncate(time.Microsecond)
 	} else {
-		rev.Timestamp = rev.Timestamp.UTC()
+		rev.Timestamp = rev.Timestamp.UTC().Truncate(time.Microsecond)
 	}
 	revs := ReadEntryRevisions(*entry)
 	revs = append(revs, rev)
@@ -116,7 +121,7 @@ func AppendEntryRevision(entry *ResearchEntryRecord, rev ResearchEntryRevision) 
 	for _, r := range revs {
 		item := map[string]any{
 			"action":    r.Action,
-			"timestamp": r.Timestamp.UTC().Format(time.RFC3339Nano),
+			"timestamp": r.Timestamp.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano),
 		}
 		if r.Actor != "" {
 			item["actor"] = r.Actor
@@ -153,7 +158,7 @@ func ReadEntryRevisions(entry ResearchEntryRecord) []ResearchEntryRevision {
 		return nil
 	}
 	for i := range out {
-		out[i].Timestamp = out[i].Timestamp.UTC()
+		out[i].Timestamp = out[i].Timestamp.UTC().Truncate(time.Microsecond)
 	}
 	sort.SliceStable(out, func(i, j int) bool {
 		return out[i].Timestamp.Before(out[j].Timestamp)
@@ -161,25 +166,75 @@ func ReadEntryRevisions(entry ResearchEntryRecord) []ResearchEntryRevision {
 	return out
 }
 
+func normalizeResearchStringSlice(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, raw := range in {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// normalizeResearchEntryMeta enforces identical reserved-key stripping,
+// deep-copy semantics, microsecond UTC timestamp truncation, and empty-slice
+// canonicalization across both memory and PostgreSQL backends.
+func normalizeResearchEntryMeta(e *ResearchEntryRecord) {
+	if e == nil {
+		return
+	}
+	e.ReviewedBy = strings.TrimSpace(e.ReviewedBy)
+	e.ApplicableTargetID = strings.TrimSpace(e.ApplicableTargetID)
+	e.NodeID = strings.TrimSpace(e.NodeID)
+	if !e.CreatedAt.IsZero() {
+		e.CreatedAt = e.CreatedAt.UTC().Truncate(time.Microsecond)
+	}
+	if !e.UpdatedAt.IsZero() {
+		e.UpdatedAt = e.UpdatedAt.UTC().Truncate(time.Microsecond)
+	}
+	if e.ReviewedAt != nil {
+		ts := e.ReviewedAt.UTC().Truncate(time.Microsecond)
+		e.ReviewedAt = &ts
+	}
+	e.SupportingRefs = normalizeResearchStringSlice(e.SupportingRefs)
+	e.ContradictingRefs = normalizeResearchStringSlice(e.ContradictingRefs)
+	e.EvidenceRefs = normalizeResearchStringSlice(e.EvidenceRefs)
+
+	if e.Meta != nil {
+		m := callgraph.DeepCopyMap(e.Meta)
+		delete(m, metaKeySupportingRefs)
+		delete(m, metaKeyContradictingRefs)
+		delete(m, metaKeyNodeID)
+		delete(m, metaKeyEvidenceRefs)
+		delete(m, metaKeyVersion)
+		if len(m) == 0 {
+			e.Meta = nil
+		} else {
+			e.Meta = m
+		}
+	}
+	if e.Version <= 0 {
+		e.Version = 1
+	}
+	e.LedgerStatus = DeriveLedgerStatus(*e)
+}
+
 func cloneResearchEntry(e ResearchEntryRecord) ResearchEntryRecord {
 	cp := e
-	cp.LedgerStatus = DeriveLedgerStatus(cp)
-	if e.ReviewedAt != nil {
-		ts := e.ReviewedAt.UTC()
-		cp.ReviewedAt = &ts
-	}
-	if len(e.SupportingRefs) > 0 {
-		cp.SupportingRefs = append([]string(nil), e.SupportingRefs...)
-	}
-	if len(e.ContradictingRefs) > 0 {
-		cp.ContradictingRefs = append([]string(nil), e.ContradictingRefs...)
-	}
-	if len(e.EvidenceRefs) > 0 {
-		cp.EvidenceRefs = append([]string(nil), e.EvidenceRefs...)
-	}
-	if e.Meta != nil {
-		cp.Meta = callgraph.DeepCopyMap(e.Meta)
-	}
+	normalizeResearchEntryMeta(&cp)
 	return cp
 }
 
@@ -188,13 +243,16 @@ const (
 	metaKeyContradictingRefs = "_contradicting_refs"
 	metaKeyNodeID            = "_node_id"
 	metaKeyEvidenceRefs      = "_evidence_refs"
+	metaKeyVersion           = "_version"
 )
 
 func packResearchEntryMeta(e ResearchEntryRecord) ([]byte, error) {
-	packed := make(map[string]any, len(e.Meta)+4)
+	normalizeResearchEntryMeta(&e)
+	packed := make(map[string]any, len(e.Meta)+5)
 	for k, v := range e.Meta {
 		packed[k] = v
 	}
+	packed[metaKeyVersion] = e.Version
 	if len(e.SupportingRefs) > 0 {
 		packed[metaKeySupportingRefs] = e.SupportingRefs
 	} else {
@@ -205,8 +263,8 @@ func packResearchEntryMeta(e ResearchEntryRecord) ([]byte, error) {
 	} else {
 		delete(packed, metaKeyContradictingRefs)
 	}
-	if strings.TrimSpace(e.NodeID) != "" {
-		packed[metaKeyNodeID] = strings.TrimSpace(e.NodeID)
+	if e.NodeID != "" {
+		packed[metaKeyNodeID] = e.NodeID
 	} else {
 		delete(packed, metaKeyNodeID)
 	}
@@ -220,12 +278,12 @@ func packResearchEntryMeta(e ResearchEntryRecord) ([]byte, error) {
 
 func unpackResearchEntryMeta(e *ResearchEntryRecord, raw []byte) {
 	if len(raw) == 0 {
-		e.LedgerStatus = DeriveLedgerStatus(*e)
+		normalizeResearchEntryMeta(e)
 		return
 	}
 	var m map[string]any
 	if err := json.Unmarshal(raw, &m); err != nil || len(m) == 0 {
-		e.LedgerStatus = DeriveLedgerStatus(*e)
+		normalizeResearchEntryMeta(e)
 		return
 	}
 	extractStrSlice := func(k string) []string {
@@ -257,10 +315,29 @@ func unpackResearchEntryMeta(e *ResearchEntryRecord, raw []byte) {
 			e.NodeID = strings.TrimSpace(s)
 		}
 	}
+	if v, ok := m[metaKeyVersion]; ok {
+		delete(m, metaKeyVersion)
+		switch num := v.(type) {
+		case float64:
+			if int(num) > 0 {
+				e.Version = int(num)
+			}
+		case int:
+			if num > 0 {
+				e.Version = num
+			}
+		case int64:
+			if int(num) > 0 {
+				e.Version = int(num)
+			}
+		}
+	}
 	if len(m) > 0 {
 		e.Meta = m
+	} else {
+		e.Meta = nil
 	}
-	e.LedgerStatus = DeriveLedgerStatus(*e)
+	normalizeResearchEntryMeta(e)
 }
 
 func scanResearchEntryRow(sc rowScanner) (ResearchEntryRecord, error) {
@@ -605,15 +682,12 @@ func (s *Store) UpsertResearchEntryByScope(ctx context.Context, projectID string
 	if entry.Kind == "" {
 		entry.Kind = "fact"
 	}
-	entry.LedgerStatus = DeriveLedgerStatus(entry)
-	entry.ReviewedBy = strings.TrimSpace(entry.ReviewedBy)
-	entry.ApplicableTargetID = strings.TrimSpace(entry.ApplicableTargetID)
-	entry.NodeID = strings.TrimSpace(entry.NodeID)
-	now := s.currentTime()
+	now := s.currentTime().UTC().Truncate(time.Microsecond)
 	if entry.CreatedAt.IsZero() {
 		entry.CreatedAt = now
 	}
 	entry.UpdatedAt = now
+	normalizeResearchEntryMeta(&entry)
 
 	if s.db == nil {
 		s.mu.Lock()
@@ -628,21 +702,30 @@ func (s *Store) UpsertResearchEntryByScope(ctx context.Context, projectID string
 				return ResearchEntryRecord{}, fmt.Errorf("research entry %q belongs to another project", entry.ID)
 			}
 			entry.CreatedAt = prev.CreatedAt
+			prevVer := prev.Version
+			if prevVer <= 0 {
+				prevVer = 1
+			}
+			entry.Version = prevVer + 1
+		} else {
+			entry.Version = 1
 		}
 		cp := cloneResearchEntry(entry)
 		s.mem.researchEntries[entry.ID] = cp
 		return cloneResearchEntry(cp), nil
 	}
 
+	entry.Version = 1
 	metaJSON, err := packResearchEntryMeta(entry)
 	if err != nil {
 		return ResearchEntryRecord{}, fmt.Errorf("marshal research entry meta %s: %w", entry.ID, err)
 	}
 	var reviewedAt any
 	if entry.ReviewedAt != nil {
-		reviewedAt = entry.ReviewedAt.UTC()
+		reviewedAt = entry.ReviewedAt.UTC().Truncate(time.Microsecond)
 	}
 
+	var returnedMeta []byte
 	err = s.db.QueryRowContext(ctx, `
 INSERT INTO revlab_research_entries (
     id, target_id, line_id, kind, title, body, source, task_id,
@@ -664,7 +747,12 @@ ON CONFLICT (id) DO UPDATE SET
     reviewed_by = EXCLUDED.reviewed_by,
     reviewed_at = EXCLUDED.reviewed_at,
     applicable_target_id = EXCLUDED.applicable_target_id,
-    meta_json = EXCLUDED.meta_json,
+    meta_json = jsonb_set(
+        EXCLUDED.meta_json,
+        '{_version}',
+        to_jsonb(COALESCE((revlab_research_entries.meta_json->>'_version')::int, 1) + 1),
+        true
+    ),
     updated_at = EXCLUDED.updated_at
 WHERE revlab_research_entries.target_id = EXCLUDED.target_id
   AND EXISTS (
@@ -673,16 +761,15 @@ WHERE revlab_research_entries.target_id = EXCLUDED.target_id
         AND src.target_id = EXCLUDED.target_id
         AND src.project_id = $16
   )
-RETURNING created_at, updated_at
+RETURNING meta_json, created_at, updated_at
 `, entry.ID, entry.TargetID, entry.LineID, entry.Kind, entry.Title, entry.Body, entry.Source, entry.TaskID,
 		entry.LedgerStatus, entry.ReviewedBy, reviewedAt, entry.ApplicableTargetID, string(metaJSON),
 		entry.CreatedAt, entry.UpdatedAt, projectID).
-		Scan(&entry.CreatedAt, &entry.UpdatedAt)
+		Scan(&returnedMeta, &entry.CreatedAt, &entry.UpdatedAt)
 	if err != nil {
 		return ResearchEntryRecord{}, fmt.Errorf("upsert research entry %s: %w", entry.ID, err)
 	}
-	entry.CreatedAt = entry.CreatedAt.UTC()
-	entry.UpdatedAt = entry.UpdatedAt.UTC()
+	unpackResearchEntryMeta(&entry, returnedMeta)
 	return cloneResearchEntry(entry), nil
 }
 
@@ -698,15 +785,12 @@ func (s *Store) UpsertResearchEntry(ctx context.Context, entry ResearchEntryReco
 	if entry.Kind == "" {
 		entry.Kind = "fact"
 	}
-	entry.LedgerStatus = DeriveLedgerStatus(entry)
-	entry.ReviewedBy = strings.TrimSpace(entry.ReviewedBy)
-	entry.ApplicableTargetID = strings.TrimSpace(entry.ApplicableTargetID)
-	entry.NodeID = strings.TrimSpace(entry.NodeID)
-	now := s.currentTime()
+	now := s.currentTime().UTC().Truncate(time.Microsecond)
 	if entry.CreatedAt.IsZero() {
 		entry.CreatedAt = now
 	}
 	entry.UpdatedAt = now
+	normalizeResearchEntryMeta(&entry)
 
 	if s.db == nil {
 		s.mu.Lock()
@@ -720,23 +804,32 @@ func (s *Store) UpsertResearchEntry(ctx context.Context, entry ResearchEntryReco
 				return ResearchEntryRecord{}, fmt.Errorf("research entry %q belongs to another project", entry.ID)
 			}
 			entry.CreatedAt = prev.CreatedAt
+			prevVer := prev.Version
+			if prevVer <= 0 {
+				prevVer = 1
+			}
+			entry.Version = prevVer + 1
+		} else {
+			entry.Version = 1
 		}
 		cp := cloneResearchEntry(entry)
 		s.mem.researchEntries[entry.ID] = cp
 		return cloneResearchEntry(cp), nil
 	}
 
+	entry.Version = 1
 	metaJSON, err := packResearchEntryMeta(entry)
 	if err != nil {
 		return ResearchEntryRecord{}, fmt.Errorf("marshal research entry meta %s: %w", entry.ID, err)
 	}
 	var reviewedAt any
 	if entry.ReviewedAt != nil {
-		reviewedAt = entry.ReviewedAt.UTC()
+		reviewedAt = entry.ReviewedAt.UTC().Truncate(time.Microsecond)
 	}
 
 	// Keep the parent stable through the insert; migration 0002 has separate
 	// foreign keys for target and line, not a composite ownership constraint.
+	var returnedMeta []byte
 	err = s.db.QueryRowContext(ctx, `
 INSERT INTO revlab_research_entries (
     id, target_id, line_id, kind, title, body, source, task_id,
@@ -757,7 +850,12 @@ ON CONFLICT (id) DO UPDATE SET
     reviewed_by = EXCLUDED.reviewed_by,
     reviewed_at = EXCLUDED.reviewed_at,
     applicable_target_id = EXCLUDED.applicable_target_id,
-    meta_json = EXCLUDED.meta_json,
+    meta_json = jsonb_set(
+        EXCLUDED.meta_json,
+        '{_version}',
+        to_jsonb(COALESCE((revlab_research_entries.meta_json->>'_version')::int, 1) + 1),
+        true
+    ),
     updated_at = EXCLUDED.updated_at
 WHERE revlab_research_entries.target_id = EXCLUDED.target_id
   AND (revlab_research_entries.line_id = EXCLUDED.line_id OR EXISTS (
@@ -765,17 +863,148 @@ WHERE revlab_research_entries.target_id = EXCLUDED.target_id
       JOIN revlab_research_lines dst ON dst.project_id = src.project_id AND dst.target_id = src.target_id
       WHERE src.id = revlab_research_entries.line_id AND dst.id = EXCLUDED.line_id
   ))
-RETURNING created_at, updated_at
+RETURNING meta_json, created_at, updated_at
 `, entry.ID, entry.TargetID, entry.LineID, entry.Kind, entry.Title, entry.Body, entry.Source, entry.TaskID,
 		entry.LedgerStatus, entry.ReviewedBy, reviewedAt, entry.ApplicableTargetID, string(metaJSON),
 		entry.CreatedAt, entry.UpdatedAt).
-		Scan(&entry.CreatedAt, &entry.UpdatedAt)
+		Scan(&returnedMeta, &entry.CreatedAt, &entry.UpdatedAt)
 	if err != nil {
 		return ResearchEntryRecord{}, fmt.Errorf("upsert research entry %s: %w", entry.ID, err)
 	}
-	entry.CreatedAt = entry.CreatedAt.UTC()
-	entry.UpdatedAt = entry.UpdatedAt.UTC()
+	unpackResearchEntryMeta(&entry, returnedMeta)
 	return cloneResearchEntry(entry), nil
+}
+
+// ReviewResearchEntryAtomic atomically loads, checks expectedVersion (when > 0),
+// applies updater, increments Version, and persists the updated entry strictly
+// within (targetID, projectID) scope.
+//
+// In memory mode this executes under a single write lock; in PostgreSQL mode
+// it executes within a single transaction using SELECT ... FOR UPDATE so
+// concurrent reviewers never clobber each other's revisions or review state.
+func (s *Store) ReviewResearchEntryAtomic(
+	ctx context.Context,
+	targetID, projectID, entryID string,
+	expectedVersion int,
+	updater func(entry *ResearchEntryRecord) error,
+) (ResearchEntryRecord, bool, error) {
+	targetID = strings.TrimSpace(targetID)
+	projectID = strings.TrimSpace(projectID)
+	entryID = strings.TrimSpace(entryID)
+	if targetID == "" || entryID == "" || updater == nil {
+		return ResearchEntryRecord{}, false, errors.New("target_id, entry_id and updater are required")
+	}
+	now := s.currentTime().UTC().Truncate(time.Microsecond)
+
+	if s.db == nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		cur, ok := s.mem.researchEntries[entryID]
+		if !ok || cur.TargetID != targetID {
+			return ResearchEntryRecord{}, false, nil
+		}
+		line, ok := s.mem.researchLines[cur.LineID]
+		if !ok || line.TargetID != targetID || line.ProjectID != projectID {
+			return ResearchEntryRecord{}, false, nil
+		}
+		cur = cloneResearchEntry(cur)
+		if expectedVersion > 0 && cur.Version != expectedVersion {
+			return ResearchEntryRecord{}, true, fmt.Errorf("%w: expected version %d, current version %d", ErrResearchConflict, expectedVersion, cur.Version)
+		}
+		origID, origTargetID, origCreatedAt, origVer := cur.ID, cur.TargetID, cur.CreatedAt, cur.Version
+		if err := updater(&cur); err != nil {
+			return ResearchEntryRecord{}, true, err
+		}
+		cur.ID = origID
+		cur.TargetID = origTargetID
+		cur.CreatedAt = origCreatedAt
+		// Validate line scope if updater moved the entry across lines.
+		destLine, ok := s.mem.researchLines[cur.LineID]
+		if !ok || destLine.TargetID != targetID || destLine.ProjectID != projectID {
+			return ResearchEntryRecord{}, true, fmt.Errorf("research line %q not found in scope %q", cur.LineID, projectID)
+		}
+		cur.Version = origVer + 1
+		cur.UpdatedAt = now
+		normalizeResearchEntryMeta(&cur)
+		cp := cloneResearchEntry(cur)
+		s.mem.researchEntries[entryID] = cp
+		return cloneResearchEntry(cp), true, nil
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return ResearchEntryRecord{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	cur, err := scanResearchEntryRow(tx.QueryRowContext(ctx, `
+SELECT e.id, e.target_id, e.line_id, e.kind, e.title, e.body, e.source, e.task_id,
+       e.ledger_status, e.reviewed_by, e.reviewed_at, e.applicable_target_id, e.meta_json,
+       e.created_at, e.updated_at
+FROM revlab_research_entries e
+JOIN revlab_research_lines l ON l.id = e.line_id AND l.target_id = e.target_id
+WHERE e.id = $1 AND e.target_id = $2 AND l.project_id = $3
+FOR UPDATE OF e
+`, entryID, targetID, projectID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return ResearchEntryRecord{}, false, nil
+	}
+	if err != nil {
+		return ResearchEntryRecord{}, false, fmt.Errorf("lock research entry %s: %w", entryID, err)
+	}
+	if expectedVersion > 0 && cur.Version != expectedVersion {
+		return ResearchEntryRecord{}, true, fmt.Errorf("%w: expected version %d, current version %d", ErrResearchConflict, expectedVersion, cur.Version)
+	}
+	origID, origTargetID, origCreatedAt, origVer := cur.ID, cur.TargetID, cur.CreatedAt, cur.Version
+	if err := updater(&cur); err != nil {
+		return ResearchEntryRecord{}, true, err
+	}
+	cur.ID = origID
+	cur.TargetID = origTargetID
+	cur.CreatedAt = origCreatedAt
+	cur.Version = origVer + 1
+	cur.UpdatedAt = now
+	normalizeResearchEntryMeta(&cur)
+
+	metaJSON, err := packResearchEntryMeta(cur)
+	if err != nil {
+		return ResearchEntryRecord{}, true, fmt.Errorf("marshal research entry meta %s: %w", entryID, err)
+	}
+	var reviewedAt any
+	if cur.ReviewedAt != nil {
+		reviewedAt = cur.ReviewedAt.UTC().Truncate(time.Microsecond)
+	}
+
+	var returnedMeta []byte
+	err = tx.QueryRowContext(ctx, `
+UPDATE revlab_research_entries e
+SET line_id = $4,
+    kind = $5,
+    title = $6,
+    body = $7,
+    source = $8,
+    task_id = $9,
+    ledger_status = $10,
+    reviewed_by = $11,
+    reviewed_at = $12,
+    applicable_target_id = $13,
+    meta_json = $14::jsonb,
+    updated_at = $15
+FROM revlab_research_lines dst
+WHERE e.id = $1 AND e.target_id = $2
+  AND dst.id = $4 AND dst.target_id = $2 AND dst.project_id = $3
+RETURNING e.meta_json, e.created_at, e.updated_at
+`, cur.ID, cur.TargetID, projectID, cur.LineID, cur.Kind, cur.Title, cur.Body, cur.Source, cur.TaskID,
+		cur.LedgerStatus, cur.ReviewedBy, reviewedAt, cur.ApplicableTargetID, string(metaJSON), cur.UpdatedAt).
+		Scan(&returnedMeta, &cur.CreatedAt, &cur.UpdatedAt)
+	if err != nil {
+		return ResearchEntryRecord{}, true, fmt.Errorf("update research entry %s: %w", entryID, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return ResearchEntryRecord{}, true, err
+	}
+	unpackResearchEntryMeta(&cur, returnedMeta)
+	return cloneResearchEntry(cur), true, nil
 }
 
 // GetResearchEntryByScope loads one research entry strictly matching both

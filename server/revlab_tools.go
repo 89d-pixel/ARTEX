@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/Autumn-27/artex/revlab/callgraph"
 	revlabstore "github.com/Autumn-27/artex/revlab/store"
@@ -590,40 +591,17 @@ func (s *Server) toolRevlabCallGraphUpsert() actool.CoreTool {
 			}
 			// Agents may not wipe a graph: replace is an operator-only HTTP option.
 			a.Replace = false
-			// Default AI-authored nodes/edges without deterministic tool backing
-			// to source="ai" and provenance_kind="ai_inferred" so they never
-			// masquerade as deterministic StaticFacts.
+			// P1-10: Mark this request as originating from the AI tool boundary so
+			// LLM-supplied strings (evidence_ref, decompiler, provenance_kind) can
+			// NEVER forge deterministic StaticFact or human_reviewed status.
+			a.revlabUpsertRequest.fromAITool = true
 			for i := range a.Nodes {
-				n := &a.Nodes[i]
-				hasToolRef := strings.TrimSpace(n.EvidenceRef) != "" ||
-					strings.TrimSpace(n.Decompiler) != "" ||
-					(len(n.StaticEvidence) > 0 && string(n.StaticEvidence) != "null" && string(n.StaticEvidence) != "[]" && string(n.StaticEvidence) != `""`)
-				pk := strings.ToLower(strings.TrimSpace(n.ProvenanceKind))
-				if pk == "" {
-					if hasToolRef {
-						n.ProvenanceKind = "tool_observed"
-					} else {
-						n.ProvenanceKind = "ai_inferred"
-					}
-				}
-				if strings.TrimSpace(n.Source) == "" && n.ProvenanceKind == "ai_inferred" {
-					n.Source = "ai"
-				}
+				a.Nodes[i].ProvenanceKind = "ai_inferred"
+				a.Nodes[i].Source = "ai"
 			}
 			for i := range a.Edges {
-				e := &a.Edges[i]
-				hasToolRef := strings.TrimSpace(e.EvidenceRef) != "" || e.HitCount > 0 || strings.EqualFold(strings.TrimSpace(e.Kind), "dynamic")
-				pk := strings.ToLower(strings.TrimSpace(e.ProvenanceKind))
-				if pk == "" {
-					if hasToolRef {
-						e.ProvenanceKind = "tool_observed"
-					} else {
-						e.ProvenanceKind = "ai_inferred"
-					}
-				}
-				if strings.TrimSpace(e.EdgeSource) == "" && e.ProvenanceKind == "ai_inferred" {
-					e.EdgeSource = "ai"
-				}
+				a.Edges[i].ProvenanceKind = "ai_inferred"
+				a.Edges[i].EdgeSource = "ai"
 			}
 			explicitTaskID := int64(a.TaskID)
 			if explicitTaskID <= 0 {
@@ -726,14 +704,21 @@ func (s *Server) toolRevlabResearchAppend() actool.CoreTool {
 		}, "target_id", "title"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
-				TargetID  string          `json:"target_id"`
-				ProjectID json.RawMessage `json:"project_id"`
-				LineTitle string          `json:"line_title"`
-				Kind      string          `json:"kind"`
-				Title     string          `json:"title"`
-				Body      string          `json:"body"`
-				Source    string          `json:"source"`
-				TaskID    revlabFlexInt64 `json:"task_id"`
+				TargetID          string          `json:"target_id"`
+				ProjectID         json.RawMessage `json:"project_id"`
+				LineTitle         string          `json:"line_title"`
+				Kind              string          `json:"kind"`
+				Title             string          `json:"title"`
+				Body              string          `json:"body"`
+				Source            string          `json:"source"`
+				TaskID            revlabFlexInt64 `json:"task_id"`
+				LedgerStatus      string          `json:"ledger_status"`
+				Verified          *bool           `json:"verified"`
+				NodeID            string          `json:"node_id"`
+				EvidenceRefs      []string        `json:"evidence_refs"`
+				SupportingRefs    []string        `json:"supporting_refs"`
+				ContradictingRefs []string        `json:"contradicting_refs"`
+				Meta              map[string]any  `json:"meta"`
 			}
 			if err := json.Unmarshal(in, &a); err != nil {
 				return actool.Errorf("invalid arguments: " + err.Error()), nil
@@ -763,6 +748,19 @@ func (s *Server) toolRevlabResearchAppend() actool.CoreTool {
 			if !revlabIsValidResearchKind(kind) {
 				return actool.Errorf(fmt.Sprintf("invalid kind %q (allowed: fact, hypothesis, conflict, todo, checkpoint, or slug matching ^[a-z0-9_]{1,40}$)", kind)), nil
 			}
+			body := revlabCleanText(strings.TrimSpace(a.Body), revlabMaxResearchTextBytes)
+			source := revlabCleanText(strings.TrimSpace(a.Source), revlabMaxResearchSourceBytes)
+			supportingRefs := revlabCleanStringSlice(a.SupportingRefs, 128, 512)
+			contradictingRefs := revlabCleanStringSlice(a.ContradictingRefs, 128, 512)
+			evidenceRefs := revlabCleanStringSlice(a.EvidenceRefs, 128, 512)
+
+			// Enforce P0-02 trust boundary: agents cannot forge reviewed/verified
+			// entries or inject external meta["revisions"]/reviewed_by/reviewed_at.
+			ledgerStatus, err := revlabResolveCreateLedgerStatus(a.LedgerStatus, a.Verified, a.Meta, source, supportingRefs, evidenceRefs)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+
 			lineTitle := revlabCleanText(strings.TrimSpace(a.LineTitle), revlabMaxResearchTitleBytes)
 			if lineTitle == "" {
 				lineTitle = "主线"
@@ -801,16 +799,32 @@ func (s *Server) toolRevlabResearchAppend() actool.CoreTool {
 				lineID = created.ID
 			}
 			taskID, _ := revlabResolveTaskContext(ctx, int64(a.TaskID), &target)
-			rec, err := st.UpsertResearchEntry(ctx, revlabstore.ResearchEntryRecord{
-				ID:       revlabNewResearchID("rent"),
-				TargetID: targetID,
-				LineID:   lineID,
-				Kind:     kind,
-				Title:    title,
-				Body:     revlabCleanText(strings.TrimSpace(a.Body), revlabMaxResearchTextBytes),
-				Source:   revlabCleanText(strings.TrimSpace(a.Source), revlabMaxResearchSourceBytes),
-				TaskID:   max(taskID, 0),
+			entryRec := revlabstore.ResearchEntryRecord{
+				ID:                 revlabNewResearchID("rent"),
+				TargetID:           targetID,
+				LineID:             lineID,
+				Kind:               kind,
+				Title:              title,
+				Body:               body,
+				Source:             source,
+				TaskID:             max(taskID, 0),
+				LedgerStatus:       ledgerStatus,
+				ReviewedBy:         "",
+				ReviewedAt:         nil,
+				SupportingRefs:     supportingRefs,
+				ContradictingRefs:  contradictingRefs,
+				ApplicableTargetID: targetID,
+				NodeID:             revlabCleanText(strings.TrimSpace(a.NodeID), revlabMaxNodeIDLen),
+				EvidenceRefs:       evidenceRefs,
+				Meta:               revlabSanitizeClientEntryMeta(a.Meta),
+			}
+			revlabstore.AppendEntryRevision(&entryRec, revlabstore.ResearchEntryRevision{
+				Action:    "created",
+				Actor:     "agent",
+				ToState:   entryRec.LedgerStatus,
+				Timestamp: time.Now().UTC(),
 			})
+			rec, err := st.UpsertResearchEntryByScope(ctx, projectID, entryRec)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}

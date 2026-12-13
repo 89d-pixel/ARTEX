@@ -134,6 +134,13 @@ type revlabService struct {
 	eventBusMu sync.Mutex
 	eventBus   *revlabEventBus
 
+	debugSessionMu           sync.RWMutex
+	revlabDebugSessionOwners map[string]revlabDebugSessionOwner
+
+	inheritanceMu      sync.Mutex
+	inheritanceIdemRes map[string][]byte
+	inheritanceApplied map[string]string
+
 	// tasks overrides the ARTEX task bridge (tests); zero fields fall back
 	// to the real manager, see revlabTasks.
 	tasks revlabTaskBackend

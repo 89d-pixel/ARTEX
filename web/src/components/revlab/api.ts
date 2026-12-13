@@ -8,6 +8,11 @@ import { ApiError, apiFetch, errorMessage } from "@/lib/api-fetch";
 import type { SSEStream } from "@/lib/sse";
 import type { Task } from "@/lib/types";
 
+import {
+  buildLiveMemoryReadBody,
+  buildResearchEntryReviewBody,
+  buildVersionInheritanceApplyBody,
+} from "./contract-utils";
 import type {
   CallGraphData,
   CallGraphFeatureFlow,
@@ -951,15 +956,12 @@ export async function updateRevlabResearchEntryLedger(
   payload: RevlabResearchEntryReviewPayload,
   projectId?: string,
 ): Promise<RevlabResearchEntry> {
-  const nextStatus = payload.status ?? payload.ledger_status;
+  const body = buildResearchEntryReviewBody(payload);
   return revlabJson<RevlabResearchEntry>(
     `/targets/${enc(targetId)}/research/entries/${enc(entryId)}/review${researchProjectQuery(projectId)}`,
     {
       method: "PATCH",
-      body: JSON.stringify({
-        ...payload,
-        ...(nextStatus ? { status: nextStatus, ledger_status: nextStatus } : {}),
-      }),
+      body: JSON.stringify(body),
     },
   );
 }
@@ -1085,11 +1087,16 @@ export async function getRevlabVersionInheritance(
     to_target_id: raw?.to_target_id ?? toTargetId,
     from_label: raw?.from_label,
     to_label: raw?.to_label,
-    summary: raw?.summary ?? {
-      reusable: reusable.length,
-      needs_confirm: needsConfirm.length,
-      invalidated: invalidated.length,
-      new_findings: newFindings.length,
+    generated_at: raw?.generated_at,
+    diff_summary: raw?.diff_summary,
+    summary: {
+      reusable: raw?.summary?.reusable ?? reusable.length,
+      needs_confirm: raw?.summary?.needs_confirm ?? needsConfirm.length,
+      invalidated: raw?.summary?.invalidated ?? invalidated.length,
+      new_findings: raw?.summary?.new_findings ?? newFindings.length,
+      total_evaluated:
+        raw?.summary?.total_evaluated ??
+        reusable.length + needsConfirm.length + invalidated.length + newFindings.length,
     },
     reusable,
     needs_confirm: needsConfirm,
@@ -1102,11 +1109,12 @@ export async function applyRevlabVersionInheritance(
   projectId: string,
   payload: RevlabVersionInheritanceApplyPayload,
 ): Promise<RevlabVersionInheritanceApplyResult> {
+  const body = buildVersionInheritanceApplyBody(payload);
   return revlabJson<RevlabVersionInheritanceApplyResult>(
     `/projects/${enc(projectId || "compare")}/inheritance/apply`,
     {
       method: "POST",
-      body: JSON.stringify(payload),
+      body: JSON.stringify(body),
     },
   );
 }
@@ -1347,9 +1355,10 @@ export async function readRevlabLiveMemory(
   targetId: string,
   payload: RevlabLiveMemoryReadRequest,
 ): Promise<RevlabLiveMemoryReadResult> {
+  const body = buildLiveMemoryReadBody(payload);
   return revlabJson<RevlabLiveMemoryReadResult>(`/targets/${enc(targetId)}/memory/read`, {
     method: "POST",
-    body: JSON.stringify(payload),
+    body: JSON.stringify(body),
   });
 }
 

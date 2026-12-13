@@ -345,13 +345,14 @@ func (s *Server) mcpToolCatalog() []MCPTool {
 				"type":     "object",
 				"required": []string{"task_id", "rel_path"},
 				"properties": map[string]any{
-					"task_id":  map[string]any{"type": "string"},
-					"rel_path": map[string]any{"type": "string"},
-					"arch":     map[string]any{"type": "string", "enum": []string{"arm64", "arm", "thumb", "x86_64", "x86", "mips", "mipsel"}, "description": "Target CPU architecture (default: arm64)."},
-					"abi":      map[string]any{"type": "string", "enum": []string{"auto", "sysv", "win64"}, "description": "Calling convention ABI for x86_64 (default: auto; PE selects win64)."},
-					"offset":   map[string]any{"type": "string", "description": "Non-negative hex or decimal entry offset/VA (e.g. 0x0)."},
-					"stop":     map[string]any{"type": "string", "description": "Optional non-negative stop offset/VA (0 = return via sentinel)."},
-					"vectors":  map[string]any{"type": "string", "description": "JSON array of register input maps."},
+					"task_id":      map[string]any{"type": "string"},
+					"rel_path":     map[string]any{"type": "string"},
+					"arch":         map[string]any{"type": "string", "enum": []string{"arm64", "arm", "thumb", "x86_64", "x86", "mips", "mipsel"}, "description": "Target CPU architecture (default: arm64)."},
+					"abi":          map[string]any{"type": "string", "enum": []string{"auto", "sysv", "win64"}, "description": "Calling convention ABI for x86_64 (default: auto; PE selects win64)."},
+					"address_mode": map[string]any{"type": "string", "enum": []string{"auto", "va", "rva", "file_offset"}, "description": "How to interpret offset/stop addresses (default: auto)."},
+					"offset":       map[string]any{"type": "string", "description": "Non-negative hex or decimal entry offset/VA (e.g. 0x0)."},
+					"stop":         map[string]any{"type": "string", "description": "Optional non-negative stop offset/VA (0 = return via sentinel)."},
+					"vectors":      map[string]any{"type": "string", "description": "JSON array of register input maps."},
 				},
 			},
 		},
@@ -439,15 +440,19 @@ func (s *Server) mcpToolCatalog() []MCPTool {
 				"type":     "object",
 				"required": []string{"action"},
 				"properties": map[string]any{
-					"action":      map[string]any{"type": "string", "enum": []string{"create", "exec", "list", "close"}},
-					"session_id":  map[string]any{"type": "string", "description": "Debug session ID for exec/close."},
-					"binary_path": map[string]any{"type": "string", "description": "Target binary path for create (or provide task_id + rel_path)."},
-					"task_id":     map[string]any{"type": "string", "description": "Workspace task ID for create."},
-					"rel_path":    map[string]any{"type": "string", "description": "Workspace-relative artifact path for create."},
-					"pid":         map[string]any{"type": "integer", "description": "Target process PID to attach during create."},
-					"backend":     map[string]any{"type": "string", "enum": []string{"lldb", "cdb"}, "description": "Optional debugger backend override (default: platform auto)."},
-					"command":     map[string]any{"type": "string", "description": "Read-only debugger inspection command for exec."},
-					"timeout_sec": map[string]any{"type": "integer", "description": "Optional per-command timeout in seconds (1..30)."},
+					"action":           map[string]any{"type": "string", "enum": []string{"create", "exec", "list", "close"}},
+					"session_id":       map[string]any{"type": "string", "description": "Debug session ID for exec/close."},
+					"binary_path":      map[string]any{"type": "string", "description": "Target binary path for create (or provide task_id + rel_path)."},
+					"task_id":          map[string]any{"type": "string", "description": "Workspace task ID for create."},
+					"rel_path":         map[string]any{"type": "string", "description": "Workspace-relative artifact path for create."},
+					"pid":              map[string]any{"type": "integer", "description": "Target process PID to attach during create."},
+					"backend":          map[string]any{"type": "string", "enum": []string{"lldb", "cdb"}, "description": "Optional debugger backend override (default: platform auto)."},
+					"owner_target_id":  map[string]any{"type": "string", "description": "Immutable owner target ID for session isolation and filtering."},
+					"owner_project_id": map[string]any{"type": "string", "description": "Immutable owner project ID for session isolation and filtering."},
+					"owner_actor":      map[string]any{"type": "string", "description": "Immutable owner actor identifier for session isolation and filtering."},
+					"permission_mode":  map[string]any{"type": "string", "enum": []string{"observe", "control"}, "description": "Debug session permission mode: observe (default read-only) or control (explicit breakpoints/stepping)."},
+					"command":          map[string]any{"type": "string", "description": "Debugger command for exec (enforced by session permission_mode)."},
+					"timeout_sec":      map[string]any{"type": "integer", "description": "Optional per-command timeout in seconds (1..30)."},
 				},
 			},
 		},
@@ -726,22 +731,68 @@ func sanitizeDecompileAddrs(primary, alias decompileAddrList) (string, []string,
 	return strings.Join(out, ","), out, nil
 }
 
+type refCountedMutex struct {
+	mu   sync.Mutex
+	refs int
+}
+
+type decompilerCacheManifest struct {
+	Tool             string `json:"tool"`
+	SHA256           string `json:"sha256"`
+	ImportedFilename string `json:"imported_filename"`
+	ToolVersion      string `json:"tool_version"`
+	ScriptHash       string `json:"script_hash"`
+	UpdatedAt        string `json:"updated_at,omitempty"`
+}
+
+func (m decompilerCacheManifest) matches(expected decompilerCacheManifest) bool {
+	return m.Tool == expected.Tool &&
+		m.SHA256 != "" && m.SHA256 == expected.SHA256 &&
+		m.ImportedFilename != "" && m.ImportedFilename == expected.ImportedFilename &&
+		m.ToolVersion != "" && m.ToolVersion == expected.ToolVersion &&
+		m.ScriptHash != "" && m.ScriptHash == expected.ScriptHash
+}
+
 func (s *Server) lockCacheKey(key string) func() {
 	s.cacheMu.Lock()
 	if s.cacheLocks == nil {
-		s.cacheLocks = make(map[string]*sync.Mutex)
+		s.cacheLocks = make(map[string]*refCountedMutex)
 	}
-	mu, ok := s.cacheLocks[key]
+	entry, ok := s.cacheLocks[key]
 	if !ok {
-		mu = &sync.Mutex{}
-		s.cacheLocks[key] = mu
+		entry = &refCountedMutex{}
+		s.cacheLocks[key] = entry
 	}
+	entry.refs++
 	s.cacheMu.Unlock()
-	mu.Lock()
-	return mu.Unlock
+
+	entry.mu.Lock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			entry.mu.Unlock()
+			s.cacheMu.Lock()
+			entry.refs--
+			if entry.refs <= 0 {
+				delete(s.cacheLocks, key)
+			}
+			s.cacheMu.Unlock()
+		})
+	}
 }
 
-func hashFilePrefix(path string) (string, error) {
+func (s *Server) cacheLockCount() int {
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	return len(s.cacheLocks)
+}
+
+func hashBytesSHA256(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func hashFileSHA256(path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", err
@@ -751,24 +802,107 @@ func hashFilePrefix(path string) (string, error) {
 	if _, err := io.Copy(h, f); err != nil {
 		return "", err
 	}
-	return hex.EncodeToString(h.Sum(nil))[:16], nil
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-func (s *Server) decompilerCacheDir(tool, binaryPath string) (cacheDir, cacheKey, relDir string, err error) {
-	prefix, err := hashFilePrefix(binaryPath)
-	if err != nil {
-		return "", "", "", fmt.Errorf("hash artifact for %s cache: %w", tool, err)
+func decompilerToolVersion(binPath string) string {
+	cleaned := filepath.Clean(strings.TrimSpace(binPath))
+	if st, err := os.Stat(cleaned); err == nil && !st.IsDir() {
+		return fmt.Sprintf("%s@%d:%d", cleaned, st.Size(), st.ModTime().UnixNano())
 	}
-	cacheKey = tool + "-" + prefix
+	return cleaned
+}
+
+func newDecompilerRunID() string {
+	var raw [8]byte
+	_, _ = rand.Read(raw[:])
+	return hex.EncodeToString(raw[:])
+}
+
+func readDecompilerManifest(cacheDir string) (decompilerCacheManifest, error) {
+	raw, err := os.ReadFile(filepath.Join(cacheDir, "manifest.json"))
+	if err != nil {
+		return decompilerCacheManifest{}, err
+	}
+	var m decompilerCacheManifest
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return decompilerCacheManifest{}, err
+	}
+	return m, nil
+}
+
+func writeDecompilerManifest(cacheDir string, m decompilerCacheManifest) error {
+	m.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	raw, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(cacheDir, ".manifest-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return os.Rename(tmpPath, filepath.Join(cacheDir, "manifest.json"))
+}
+
+func dirHasEntries(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	return err == nil && len(entries) > 0
+}
+
+func resetDecompilerCacheDir(cacheDir string) error {
+	if err := os.RemoveAll(cacheDir); err != nil {
+		return fmt.Errorf("reset decompiler cache dir: %w", err)
+	}
+	if err := os.MkdirAll(cacheDir, 0o750); err != nil {
+		return fmt.Errorf("recreate decompiler cache dir: %w", err)
+	}
+	return nil
+}
+
+func verifyFreshDecompilerExport(outJSON string, runStart time.Time) error {
+	st, err := os.Stat(outJSON)
+	if err != nil {
+		return err
+	}
+	if !st.Mode().IsRegular() {
+		return errors.New("export artifact is not a regular file")
+	}
+	if st.Size() == 0 {
+		return errors.New("export artifact is empty")
+	}
+	// Guard against pre-existing stale files while tolerating coarse FS mtime granularity.
+	minMtime := runStart.Truncate(time.Second).Add(-2 * time.Second)
+	if st.ModTime().Before(minMtime) {
+		return fmt.Errorf("export artifact mtime %s predates current run start %s", st.ModTime().UTC().Format(time.RFC3339), runStart.UTC().Format(time.RFC3339))
+	}
+	return nil
+}
+
+func (s *Server) decompilerCacheDir(tool, binaryPath string) (cacheDir, cacheKey, relDir, fullSHA256 string, err error) {
+	fullSHA256, err = hashFileSHA256(binaryPath)
+	if err != nil {
+		return "", "", "", "", fmt.Errorf("hash artifact for %s cache: %w", tool, err)
+	}
+	cacheKey = tool + "-" + fullSHA256[:16]
 	relDir = filepath.ToSlash(filepath.Join("decompiler-cache", cacheKey))
 	cacheDir, err = safeJoin(s.cfg.WorkspaceRoot, relDir)
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", "", err
 	}
 	if err := os.MkdirAll(cacheDir, 0o750); err != nil {
-		return "", "", "", fmt.Errorf("create decompiler cache dir: %w", err)
+		return "", "", "", "", fmt.Errorf("create decompiler cache dir: %w", err)
 	}
-	return cacheDir, cacheKey, relDir, nil
+	return cacheDir, cacheKey, relDir, fullSHA256, nil
 }
 
 func sliceAnyCap(v any, limit int) any {
@@ -884,23 +1018,54 @@ func (s *Server) toolIDAAnalyze(ctx context.Context, rawArgs json.RawMessage) MC
 		})
 	}
 
-	cacheDir, cacheKey, cacheRelDir, err := s.decompilerCacheDir("ida", full)
+	cacheDir, cacheKey, cacheRelDir, fullSHA256, err := s.decompilerCacheDir("ida", full)
 	if err != nil {
 		return mcpErrorResult(err.Error())
 	}
 	unlock := s.lockCacheKey(cacheKey)
 	defer unlock()
 
-	idbPath := filepath.Join(cacheDir, "analysis.i64")
-	outJSON := filepath.Join(cacheDir, "export.json")
-	_ = os.Remove(outJSON)
-
-	var scriptPath string
+	var customScriptPath string
+	var scriptHash string
 	if strings.TrimSpace(a.Script) != "" {
-		scriptPath, err = s.resolveTaskArtifact(a.TaskID, a.Script)
+		customScriptPath, err = s.resolveTaskArtifact(a.TaskID, a.Script)
 		if err != nil {
 			return mcpErrorResult("invalid script path: " + err.Error())
 		}
+		scriptHash, err = hashFileSHA256(customScriptPath)
+		if err != nil {
+			return mcpErrorResult("hash custom IDA script: " + err.Error())
+		}
+	} else {
+		scriptHash = hashBytesSHA256([]byte(embeddedIDABatchExportScript))
+	}
+
+	expectedManifest := decompilerCacheManifest{
+		Tool:             "ida",
+		SHA256:           fullSHA256,
+		ImportedFilename: filepath.Base(full),
+		ToolVersion:      decompilerToolVersion(idaBin),
+		ScriptHash:       scriptHash,
+	}
+
+	idbPath := filepath.Join(cacheDir, "analysis.i64")
+	cacheHit := false
+	cacheRebuilt := false
+	if st, statErr := os.Stat(idbPath); statErr == nil && !st.IsDir() && st.Size() > 0 {
+		if manifest, mErr := readDecompilerManifest(cacheDir); mErr == nil && manifest.matches(expectedManifest) {
+			cacheHit = true
+		}
+	}
+	if !cacheHit && dirHasEntries(cacheDir) {
+		if err := resetDecompilerCacheDir(cacheDir); err != nil {
+			return mcpErrorResult(err.Error())
+		}
+		cacheRebuilt = true
+	}
+
+	var scriptPath string
+	if customScriptPath != "" {
+		scriptPath = customScriptPath
 	} else {
 		scriptPath = filepath.Join(cacheDir, "batch_export_callgraph.py")
 		if err := os.WriteFile(scriptPath, []byte(embeddedIDABatchExportScript), 0o600); err != nil {
@@ -908,11 +1073,9 @@ func (s *Server) toolIDAAnalyze(ctx context.Context, rawArgs json.RawMessage) MC
 		}
 	}
 
-	// Reuse existing cached .i64 database when present and non-empty.
-	cacheHit := false
-	if st, statErr := os.Stat(idbPath); statErr == nil && !st.IsDir() && st.Size() > 0 {
-		cacheHit = true
-	}
+	runID := newDecompilerRunID()
+	outJSON := filepath.Join(cacheDir, "export-"+runID+".json")
+	_ = os.Remove(outJSON)
 
 	var args []string
 	envVars := []string{"TVHEADLESS=1", "REVLAB_IDA_OUT=" + outJSON}
@@ -930,6 +1093,7 @@ func (s *Server) toolIDAAnalyze(ctx context.Context, rawArgs json.RawMessage) MC
 	if timeout < 120*time.Second {
 		timeout = 120 * time.Second
 	}
+	runStart := time.Now()
 	res, err := s.runTool(ctx, ToolExecRequest{
 		Binary:  idaBin,
 		Args:    args,
@@ -939,11 +1103,18 @@ func (s *Server) toolIDAAnalyze(ctx context.Context, rawArgs json.RawMessage) MC
 	if err != nil {
 		return mcpErrorResult("ida batch failed: " + err.Error())
 	}
+	if res.ExitCode == 0 {
+		if st, statErr := os.Stat(idbPath); statErr == nil && !st.IsDir() && st.Size() > 0 {
+			_ = writeDecompilerManifest(cacheDir, expectedManifest)
+		}
+	}
 	payload := map[string]any{
 		"resolved_ida_path": idaBin,
 		"source":            source,
 		"cache_hit":         cacheHit,
+		"cache_rebuilt":     cacheRebuilt,
 		"cache_dir":         cacheRelDir,
+		"run_id":            runID,
 		"exit_code":         res.ExitCode,
 		"duration_ms":       res.DurationMs,
 		"stdout":            truncateStr(res.Stdout, 8192),
@@ -952,7 +1123,12 @@ func (s *Server) toolIDAAnalyze(ctx context.Context, rawArgs json.RawMessage) MC
 	if len(decompileList) > 0 {
 		payload["requested_decompile_addrs"] = decompileList
 	}
-	s.attachDecompilerExport(payload, outJSON, cacheRelDir)
+	if freshErr := verifyFreshDecompilerExport(outJSON, runStart); freshErr == nil {
+		s.attachDecompilerExport(payload, outJSON, cacheRelDir)
+	} else {
+		payload["export_missing"] = true
+		payload["export_error"] = freshErr.Error()
+	}
 	return mcpJSONResult(payload)
 }
 
@@ -979,12 +1155,36 @@ func (s *Server) toolGhidraAnalyze(ctx context.Context, rawArgs json.RawMessage)
 		return mcpErrorResult("host-native analyzeHeadless not detected; use the built-in ghidra_* sidecar tools or revlab_neverd_analyze instead")
 	}
 
-	projDir, cacheKey, cacheRelDir, err := s.decompilerCacheDir("ghidra", full)
+	projDir, cacheKey, cacheRelDir, fullSHA256, err := s.decompilerCacheDir("ghidra", full)
 	if err != nil {
 		return mcpErrorResult(err.Error())
 	}
 	unlock := s.lockCacheKey(cacheKey)
 	defer unlock()
+
+	expectedManifest := decompilerCacheManifest{
+		Tool:             "ghidra",
+		SHA256:           fullSHA256,
+		ImportedFilename: filepath.Base(full),
+		ToolVersion:      decompilerToolVersion(ghidraBin),
+		ScriptHash:       hashBytesSHA256([]byte(embeddedGhidraPostScript)),
+	}
+
+	const projName = "revlab_proj"
+	gprPath := filepath.Join(projDir, projName+".gpr")
+	cacheHit := false
+	cacheRebuilt := false
+	if fileExists(gprPath) {
+		if manifest, mErr := readDecompilerManifest(projDir); mErr == nil && manifest.matches(expectedManifest) {
+			cacheHit = true
+		}
+	}
+	if !cacheHit && dirHasEntries(projDir) {
+		if err := resetDecompilerCacheDir(projDir); err != nil {
+			return mcpErrorResult(err.Error())
+		}
+		cacheRebuilt = true
+	}
 
 	scriptDir := filepath.Join(projDir, "scripts")
 	if err := os.MkdirAll(scriptDir, 0o700); err != nil {
@@ -994,12 +1194,9 @@ func (s *Server) toolGhidraAnalyze(ctx context.Context, rawArgs json.RawMessage)
 	if err := os.WriteFile(filepath.Join(scriptDir, postScriptName), []byte(embeddedGhidraPostScript), 0o600); err != nil {
 		return mcpErrorResult("write embedded ghidra postScript: " + err.Error())
 	}
-	outJSON := filepath.Join(projDir, "ghidra_export.json")
+	runID := newDecompilerRunID()
+	outJSON := filepath.Join(projDir, "export-"+runID+".json")
 	_ = os.Remove(outJSON)
-
-	const projName = "revlab_proj"
-	gprPath := filepath.Join(projDir, projName+".gpr")
-	cacheHit := fileExists(gprPath)
 
 	var args []string
 	if cacheHit {
@@ -1029,6 +1226,7 @@ func (s *Server) toolGhidraAnalyze(ctx context.Context, rawArgs json.RawMessage)
 	if timeout < 180*time.Second {
 		timeout = 180 * time.Second
 	}
+	runStart := time.Now()
 	res, err := s.runTool(ctx, ToolExecRequest{
 		Binary:  ghidraBin,
 		Args:    args,
@@ -1038,18 +1236,28 @@ func (s *Server) toolGhidraAnalyze(ctx context.Context, rawArgs json.RawMessage)
 	if err != nil {
 		return mcpErrorResult("ghidra analyzeHeadless failed: " + err.Error())
 	}
+	if res.ExitCode == 0 && fileExists(gprPath) {
+		_ = writeDecompilerManifest(projDir, expectedManifest)
+	}
 	payload := map[string]any{
-		"cache_hit":   cacheHit,
-		"cache_dir":   cacheRelDir,
-		"exit_code":   res.ExitCode,
-		"duration_ms": res.DurationMs,
-		"stdout":      truncateStr(res.Stdout, 8192),
-		"stderr":      truncateStr(res.Stderr, 4096),
+		"cache_hit":     cacheHit,
+		"cache_rebuilt": cacheRebuilt,
+		"cache_dir":     cacheRelDir,
+		"run_id":        runID,
+		"exit_code":     res.ExitCode,
+		"duration_ms":   res.DurationMs,
+		"stdout":        truncateStr(res.Stdout, 8192),
+		"stderr":        truncateStr(res.Stderr, 4096),
 	}
 	if len(decompileList) > 0 {
 		payload["requested_decompile_addrs"] = decompileList
 	}
-	s.attachDecompilerExport(payload, outJSON, cacheRelDir)
+	if freshErr := verifyFreshDecompilerExport(outJSON, runStart); freshErr == nil {
+		s.attachDecompilerExport(payload, outJSON, cacheRelDir)
+	} else {
+		payload["export_missing"] = true
+		payload["export_error"] = freshErr.Error()
+	}
 	return mcpJSONResult(payload)
 }
 
@@ -1390,13 +1598,14 @@ func (s *Server) toolDeobfRun(ctx context.Context, rawArgs json.RawMessage) MCPT
 
 func (s *Server) toolEmulateUnicorn(ctx context.Context, rawArgs json.RawMessage) MCPToolCallResult {
 	var a struct {
-		TaskID  string `json:"task_id"`
-		RelPath string `json:"rel_path"`
-		Arch    string `json:"arch"`
-		ABI     string `json:"abi"`
-		Offset  string `json:"offset"`
-		Stop    string `json:"stop"`
-		Vectors string `json:"vectors"`
+		TaskID      string `json:"task_id"`
+		RelPath     string `json:"rel_path"`
+		Arch        string `json:"arch"`
+		ABI         string `json:"abi"`
+		AddressMode string `json:"address_mode"`
+		Offset      string `json:"offset"`
+		Stop        string `json:"stop"`
+		Vectors     string `json:"vectors"`
 	}
 	if err := json.Unmarshal(rawArgs, &a); err != nil {
 		return mcpErrorResult("invalid arguments: " + err.Error())
@@ -1410,6 +1619,10 @@ func (s *Server) toolEmulateUnicorn(ctx context.Context, rawArgs json.RawMessage
 		return mcpErrorResult(err.Error())
 	}
 	abi, err := normalizeUnicornABI(a.ABI)
+	if err != nil {
+		return mcpErrorResult(err.Error())
+	}
+	addressMode, err := normalizeUnicornAddressMode(a.AddressMode)
 	if err != nil {
 		return mcpErrorResult(err.Error())
 	}
@@ -1428,7 +1641,7 @@ func (s *Server) toolEmulateUnicorn(ctx context.Context, rawArgs json.RawMessage
 		return mcpErrorResult("write embedded unicorn script: " + err.Error())
 	}
 
-	args := []string{scriptPath, "--binary", full, "--arch", arch, "--abi", abi}
+	args := []string{scriptPath, "--binary", full, "--arch", arch, "--abi", abi, "--address-mode", addressMode}
 	if a.Offset != "" {
 		if !reNonNegOffset.MatchString(strings.TrimSpace(a.Offset)) {
 			return mcpErrorResult("invalid offset format: expected non-negative hex or decimal integer")
@@ -1746,34 +1959,47 @@ func (s *Server) toolDbgExec(ctx context.Context, rawArgs json.RawMessage) MCPTo
 
 func (s *Server) toolDbgSession(ctx context.Context, rawArgs json.RawMessage) MCPToolCallResult {
 	var a struct {
-		Action     string `json:"action"`
-		SessionID  string `json:"session_id"`
-		BinaryPath string `json:"binary_path"`
-		TaskID     string `json:"task_id"`
-		RelPath    string `json:"rel_path"`
-		PID        int    `json:"pid"`
-		Backend    string `json:"backend"`
-		Command    string `json:"command"`
-		TimeoutSec int    `json:"timeout_sec"`
+		Action         string `json:"action"`
+		SessionID      string `json:"session_id"`
+		BinaryPath     string `json:"binary_path"`
+		TaskID         string `json:"task_id"`
+		RelPath        string `json:"rel_path"`
+		PID            int    `json:"pid"`
+		Backend        string `json:"backend"`
+		OwnerTargetID  string `json:"owner_target_id"`
+		OwnerProjectID string `json:"owner_project_id"`
+		OwnerActor     string `json:"owner_actor"`
+		PermissionMode string `json:"permission_mode"`
+		Command        string `json:"command"`
+		TimeoutSec     int    `json:"timeout_sec"`
 	}
 	if err := json.Unmarshal(rawArgs, &a); err != nil {
 		return mcpErrorResult("invalid arguments: " + err.Error())
 	}
+	owner := DebugSessionOwnership{
+		TargetID:  a.OwnerTargetID,
+		ProjectID: a.OwnerProjectID,
+		Actor:     a.OwnerActor,
+	}
 	switch strings.ToLower(strings.TrimSpace(a.Action)) {
 	case "create":
 		res, _, err := s.createDebugSession(ctx, DebugSessionCreateRequest{
-			BinaryPath: a.BinaryPath,
-			TaskID:     a.TaskID,
-			RelPath:    a.RelPath,
-			PID:        a.PID,
-			Backend:    a.Backend,
+			BinaryPath:     a.BinaryPath,
+			TaskID:         a.TaskID,
+			RelPath:        a.RelPath,
+			PID:            a.PID,
+			Backend:        a.Backend,
+			OwnerTargetID:  a.OwnerTargetID,
+			OwnerProjectID: a.OwnerProjectID,
+			OwnerActor:     a.OwnerActor,
+			PermissionMode: a.PermissionMode,
 		})
 		if err != nil {
 			return mcpErrorResult(err.Error())
 		}
 		return mcpJSONResult(res)
 	case "list":
-		list := s.debugSessions.List()
+		list := s.debugSessions.ListFiltered(owner)
 		return mcpJSONResult(DebugSessionListResponse{
 			OK:          true,
 			Sessions:    list,
@@ -1798,7 +2024,7 @@ func (s *Server) toolDbgSession(ctx context.Context, rawArgs json.RawMessage) MC
 		}
 		execCtx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
-		res, err := s.debugSessions.Exec(execCtx, sid, cmd)
+		res, err := s.debugSessions.ExecWithOwnership(execCtx, sid, cmd, owner)
 		if err != nil {
 			return mcpErrorResult(err.Error())
 		}
@@ -1808,7 +2034,7 @@ func (s *Server) toolDbgSession(ctx context.Context, rawArgs json.RawMessage) MC
 		if !reDebugSessionID.MatchString(sid) {
 			return mcpErrorResult(fmt.Sprintf("invalid session_id %q", a.SessionID))
 		}
-		if err := s.debugSessions.Close(sid); err != nil {
+		if err := s.debugSessions.CloseWithOwnership(sid, owner); err != nil {
 			return mcpErrorResult(err.Error())
 		}
 		return mcpJSONResult(map[string]any{

@@ -17,7 +17,8 @@ func TestRevlabV4SearchNodeGetAndAITruthfulness(t *testing.T) {
 	s := rs.s
 	tgt := revlabCGUpload(t, rs, "app.exe", revlabTestELF(t))
 
-	// 1. Upsert AI-only node (no evidence_ref/decompiler/static_evidence) vs tool-observed node,
+	// 1. Upsert AI-only node AND an AI node attempting to forge tool_observed via
+	//    string evidence_ref (P1-10: AI tool must NOT forge StaticFact!),
 	//    plus custom layer (raw_layer) and custom slug edge kind.
 	out, failed := revlabCallToolWithCtx(t, context.Background(), s, "revlab_callgraph_upsert", map[string]any{
 		"target_id": tgt.ID,
@@ -31,14 +32,14 @@ func TestRevlabV4SearchNodeGetAndAITruthfulness(t *testing.T) {
 				"layer":         "custom_auth_gate",
 			},
 			{
-				"id":              "pe:app.exe!sub_140002000",
-				"symbol":          "sub_140002000",
-				"semantic_name":   "真实反编译函数",
-				"address":         "0x140002000",
+				"id":              "pe:app.exe!sub_140001500",
+				"symbol":          "sub_140001500",
+				"semantic_name":   "AI伪造evidence_ref",
+				"address":         "0x140001500",
 				"language":        "pe_native",
 				"layer":           "native",
 				"provenance_kind": "tool_observed",
-				"evidence_ref":    "neverd:app.exe!0x140002000",
+				"evidence_ref":    "neverd:app.exe!0x140001500",
 			},
 			{
 				"id":       "native:libc.so!memcpy",
@@ -57,12 +58,32 @@ func TestRevlabV4SearchNodeGetAndAITruthfulness(t *testing.T) {
 		},
 		"edges": []map[string]any{
 			{"source": "pe:app.exe!sub_140001000", "target": "pe:app.exe!sub_140002000", "kind": "vtable_dispatch"},
-			{"source": "pe:app.exe!sub_140002000", "target": "native:libc.so!memcpy", "kind": "static", "provenance_kind": "tool_observed", "evidence_ref": "ida:xref"},
-			{"source": "native:libc.so!memcpy", "target": "native:libc.so!__memcpy_internal", "kind": "static", "provenance_kind": "tool_observed", "evidence_ref": "ida:xref"},
 		},
 	})
 	if failed {
 		t.Fatalf("revlab_callgraph_upsert failed: %s", out)
+	}
+	// Server-issued tool_provenance via trusted deterministic HTTP ingest grants StaticFact.
+	upCode, upBody := rs.do(t, http.MethodPost, "/api/revlab/callgraph/"+tgt.ID+"/upsert", map[string]any{
+		"nodes": []map[string]any{
+			{
+				"id":              "pe:app.exe!sub_140002000",
+				"symbol":          "sub_140002000",
+				"semantic_name":   "真实反编译函数",
+				"address":         "0x140002000",
+				"language":        "pe_native",
+				"layer":           "native",
+				"provenance_kind": "tool_observed",
+				"evidence_ref":    "neverd:app.exe!0x140002000",
+			},
+		},
+		"edges": []map[string]any{
+			{"source": "pe:app.exe!sub_140002000", "target": "native:libc.so!memcpy", "kind": "static", "provenance_kind": "tool_observed", "evidence_ref": "ida:xref"},
+			{"source": "native:libc.so!memcpy", "target": "native:libc.so!__memcpy_internal", "kind": "static", "provenance_kind": "tool_observed", "evidence_ref": "ida:xref"},
+		},
+	})
+	if upCode != http.StatusOK {
+		t.Fatalf("POST /callgraph/upsert = %d: %s", upCode, upBody)
 	}
 
 	// Verify /topic surfaces AI-only node as Inferred=true, StaticFact=false, and tool_observed as StaticFact=true.
@@ -85,9 +106,13 @@ func TestRevlabV4SearchNodeGetAndAITruthfulness(t *testing.T) {
 	if revlabMetaString(aiNode.Meta, "raw_layer") != "custom_auth_gate" {
 		t.Fatalf("expected custom raw_layer preserved, got %+v", aiNode.Meta)
 	}
+	aiForgedNode := byID["pe:app.exe!sub_140001500"]
+	if aiForgedNode.Evidence.StaticFact || !aiForgedNode.Evidence.Inferred {
+		t.Fatalf("P1-10: AI tool node with forged evidence_ref/tool_observed must stay StaticFact=false, Inferred=true; got %+v", aiForgedNode.Evidence)
+	}
 	toolNode := byID["pe:app.exe!sub_140002000"]
 	if !toolNode.Evidence.StaticFact || toolNode.Evidence.Inferred {
-		t.Fatalf("tool_observed upserted node must have StaticFact=true, Inferred=false; got %+v", toolNode.Evidence)
+		t.Fatalf("server tool_provenance node must have StaticFact=true, Inferred=false; got %+v", toolNode.Evidence)
 	}
 
 	// Verify ?hide_noise=true folds deep internal libc node while keeping boundary call.

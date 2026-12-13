@@ -223,9 +223,11 @@ func ComputeVersionInheritance(
 	// 2. Evaluate research entries from fromEntries.
 	for _, e := range fromEntries {
 		linked := collectEntryNodeRefs(e, fromNodeIDs)
-		oldStatus := strings.TrimSpace(e.LedgerStatus)
+		oldStatus := strings.ToLower(strings.TrimSpace(e.LedgerStatus))
 		if oldStatus == "" {
-			if strings.TrimSpace(e.Source) != "" {
+			if strings.EqualFold(strings.TrimSpace(e.Kind), "conflict") {
+				oldStatus = "conflicted"
+			} else if strings.TrimSpace(e.Source) != "" {
 				oldStatus = "evidenced"
 			} else {
 				oldStatus = "draft"
@@ -243,30 +245,66 @@ func ComputeVersionInheritance(
 			OldStatus:      oldStatus,
 		}
 
+		var (
+			bucket     InheritanceBucket
+			primaryOld string
+			primaryNew string
+			score      float64
+			reasons    []string
+			reason     string
+		)
 		if len(linked) == 0 {
-			item.Bucket = BucketNeedsConfirm
-			item.Confidence = 0.60
-			item.Reason = "research entry has no bound callgraph node; confirm applicability to target version"
-			item.RecommendedStatus = "draft"
-			addItem(item)
-			continue
+			bucket = BucketNeedsConfirm
+			score = 0.60
+			reason = "research entry has no bound callgraph node; confirm applicability to target version"
+		} else {
+			bucket, primaryOld, primaryNew, score, reasons, reason = evaluateLinkedNodeRefs(linked, diffByOldID)
 		}
 
-		bucket, primaryOld, primaryNew, score, reasons, reason := evaluateLinkedNodeRefs(linked, diffByOldID)
-		item.Bucket = bucket
 		item.SourceNodeID = primaryOld
 		item.TargetNodeID = primaryNew
 		item.MatchScore = score
 		item.MatchReasons = reasons
-		item.Confidence = score
-		item.Reason = reason
-		switch bucket {
-		case BucketReusable:
-			item.RecommendedStatus = "evidenced"
-		case BucketNeedsConfirm:
-			item.RecommendedStatus = "draft"
-		case BucketInvalidated:
+
+		// P1-04: Enforce source entry trustworthiness.
+		// A source entry marked stale, conflicted, or draft MUST NEVER enter
+		// BucketReusable or be silently promoted to "evidenced".
+		switch oldStatus {
+		case "stale":
+			item.Bucket = BucketInvalidated
+			item.Confidence = 0.0
 			item.RecommendedStatus = "stale"
+			item.Reason = fmt.Sprintf("source entry is stale and cannot be reused (%s)", reason)
+		case "conflicted":
+			item.Bucket = BucketInvalidated
+			item.Confidence = math.Min(score, 0.35)
+			item.RecommendedStatus = "conflicted"
+			item.Reason = fmt.Sprintf("source entry is conflicted and cannot be promoted (%s)", reason)
+		case "draft":
+			if bucket == BucketInvalidated {
+				item.Bucket = BucketInvalidated
+				item.Confidence = 0.0
+				item.RecommendedStatus = "stale"
+				item.Reason = reason
+			} else {
+				item.Bucket = BucketNeedsConfirm
+				item.Confidence = math.Min(score, 0.70)
+				item.RecommendedStatus = "draft"
+				item.Reason = fmt.Sprintf("source entry is unverified draft; capped at needs_confirm/draft (%s)", reason)
+			}
+		default:
+			// Source entry is trusted (reviewed or evidenced).
+			item.Bucket = bucket
+			item.Confidence = score
+			item.Reason = reason
+			switch bucket {
+			case BucketReusable:
+				item.RecommendedStatus = "evidenced"
+			case BucketNeedsConfirm:
+				item.RecommendedStatus = "draft"
+			case BucketInvalidated:
+				item.RecommendedStatus = "stale"
+			}
 		}
 		addItem(item)
 	}

@@ -355,6 +355,8 @@ export function StructInspectorPanel({
   const [liveMeta, setLiveMeta] = React.useState<{
     address: string;
     resolvedLabel: string;
+    resolvedPid?: number;
+    resolvedProcess?: string;
     timestamp: string;
     pointerPreviews?: RevlabLiveMemoryReadResult["pointer_previews"];
   } | null>(null);
@@ -780,7 +782,6 @@ export function StructInspectorPanel({
               fields: reqFields,
             }
           : undefined,
-        follow_pointers: true,
       });
       if (reqTargetId !== activeTargetIdRef.current || reqSessionSeq !== draftSessionSeqRef.current) return;
       const freshHex = (res.hex ?? "").trim();
@@ -799,32 +800,61 @@ export function StructInspectorPanel({
       const resolvedLabel =
         res.module_offset ||
         (modName && formattedOffset ? `${modName}+${formattedOffset}` : res.resolved_address || res.address || queryAddr);
+      const resolvedPid =
+        typeof res.resolved_pid === "number" && res.resolved_pid > 0
+          ? res.resolved_pid
+          : typeof res.pid === "number" && res.pid > 0
+            ? res.pid
+            : undefined;
+      const resolvedProcess = (res.resolved_process || res.process || "").trim() || undefined;
       setLiveMeta({
         address: queryAddr,
         resolvedLabel,
+        resolvedPid,
+        resolvedProcess,
         timestamp: formatLiveTimestamp(res.timestamp ?? res.read_at),
         pointerPreviews: res.pointer_previews,
       });
 
-      if (res.decoded) {
+      const snapshotPayload = {
+        activeId: reqActiveId,
+        name: reqName,
+        baseAddr: queryAddr,
+        protocolHint: reqProtocolHint,
+        endian: reqEndian,
+        pointerSize: reqPointerSize,
+        fields: reqFields,
+        hexInput: freshHex,
+      };
+      if (res.decode_error) {
+        setLiveError(res.decode_error);
+        toast.warning(res.decode_error);
+      } else if (Array.isArray(res.decoded_fields)) {
+        const resolvedStructDef: RevlabStructRecord = res.struct_def ?? {
+          id: res.struct_id || reqActiveId || "draft",
+          target_id: reqTargetId,
+          name: reqName || "LiveStruct",
+          base_addr: queryAddr,
+          protocol_hint: reqProtocolHint || undefined,
+          endian: reqEndian,
+          pointer_size: reqPointerSize,
+          fields: reqFields,
+        };
+        setDecoded({
+          struct_def: resolvedStructDef,
+          fields: res.decoded_fields,
+          c_header: res.decoded?.c_header ?? "",
+          python_struct: res.decoded?.python_struct ?? "",
+        });
+        setDecodedSnapshotKey(computeDecodeSnapshotKey(snapshotPayload));
+      } else if (res.decoded) {
         setDecoded(res.decoded);
-        setDecodedSnapshotKey(
-          computeDecodeSnapshotKey({
-            activeId: reqActiveId,
-            name: reqName,
-            baseAddr: queryAddr,
-            protocolHint: reqProtocolHint,
-            endian: reqEndian,
-            pointerSize: reqPointerSize,
-            fields: reqFields,
-            hexInput: freshHex,
-          }),
-        );
-      } else if (freshHex) {
+        setDecodedSnapshotKey(computeDecodeSnapshotKey(snapshotPayload));
+      } else if (!reqActiveId && freshHex) {
         try {
           const dec = await decodeTargetStruct(reqTargetId, {
             struct_def: {
-              id: reqActiveId || "draft",
+              id: "draft",
               name: reqName || "LiveStruct",
               base_addr: queryAddr,
               endian: reqEndian,
@@ -847,14 +877,8 @@ export function StructInspectorPanel({
           setDecoded(dec);
           setDecodedSnapshotKey(
             computeDecodeSnapshotKey({
-              activeId: reqActiveId,
-              name: reqName,
-              baseAddr: queryAddr,
-              protocolHint: reqProtocolHint,
-              endian: reqEndian,
-              pointerSize: reqPointerSize,
+              ...snapshotPayload,
               fields: nextFields,
-              hexInput: freshHex,
             }),
           );
         } catch {
@@ -1302,6 +1326,16 @@ export function StructInspectorPanel({
                       {liveMeta.timestamp}
                     </span>
                   </div>
+                  {(liveMeta.resolvedProcess || liveMeta.resolvedPid) && (
+                    <div className="flex min-w-0 flex-wrap items-center gap-1.5 font-mono text-[10px] text-muted-foreground">
+                      {liveMeta.resolvedProcess && <span className="truncate">{liveMeta.resolvedProcess}</span>}
+                      {liveMeta.resolvedPid && (
+                        <Badge variant="outline" className="h-4 px-1 text-[9.5px]">
+                          PID {liveMeta.resolvedPid}
+                        </Badge>
+                      )}
+                    </div>
+                  )}
                   {changedByteIndices.size > 0 && (
                     <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                       <Badge

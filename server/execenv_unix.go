@@ -41,6 +41,7 @@ var executorEnvNames = nameSet(
 	"PLAYWRIGHT_BROWSERS_PATH",
 	envExecBash, envExecUID, envExecGID, envExecHome,
 	agent.ExecTaskEnv,
+	"ARTEX_EXEC_OWNER", // non-secret process-instance ownership marker
 )
 
 func nameSet(names ...string) map[string]bool {

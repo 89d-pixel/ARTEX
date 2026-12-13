@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
@@ -147,11 +148,13 @@ func TestNativeHTTPReceiptRequiredSandbox(t *testing.T) {
 	target, hits := canaryServer(t, "127.0.0.2", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("X-Request-ID", "sandbox-allowed")
 	})
+	addr := target.Listener.Addr().(*net.TCPAddr).AddrPort().Addr().Unmap()
+	targetCIDR := netip.PrefixFrom(addr, addr.BitLen()).String()
 	var activities []db.Activity
 	base := nativeReceiptTestContext("42", func(a db.Activity) { activities = append(activities, a) })
 	spec := httpExec{URL: target.URL + "/receipt", UseRecordingProxy: true}
 	allowed := agent.WithSandboxRunInfo(base, agent.SandboxRunInfo{
-		TaskID: "42", ScopeCIDRs: []string{"127.0.0.1/32", "127.0.0.2/32"},
+		TaskID: "42", ScopeCIDRs: []string{"127.0.0.1/32", targetCIDR},
 	})
 	runAssessmentHTTPTool(t, s, allowed, spec)
 	if hits.Load() != 1 || len(activities) != 1 ||
@@ -160,7 +163,7 @@ func TestNativeHTTPReceiptRequiredSandbox(t *testing.T) {
 	}
 
 	proxyDenied := agent.WithSandboxRunInfo(base, agent.SandboxRunInfo{
-		TaskID: "42", ScopeCIDRs: []string{"127.0.0.2/32"},
+		TaskID: "42", ScopeCIDRs: []string{targetCIDR},
 	})
 	result, err := s.runHTTPTool(proxyDenied, "assessment_label_test", execJSON(t, spec), nil, nil)
 	if err != nil || !result.IsError || !strings.Contains(result.Flatten(), "egress denied") {

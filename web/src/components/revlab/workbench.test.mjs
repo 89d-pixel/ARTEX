@@ -1,6 +1,19 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import {
+  buildLiveMemoryReadBody,
+  buildResearchEntryReviewBody,
+  buildVersionInheritanceApplyBody,
+  createInheritancePreviewGuard,
+  extractEntryInheritance,
+  graphPanelCoverage,
+  normalizeDetectedTechniques,
+  normalizeReplayLinkedNode,
+  resolveGraphCoverage,
+  summarizeInheritanceApplyResult,
+  summarizeLedgerEvidence,
+} from "./contract-utils.ts";
 import { resolveActivityTabNavigation, shouldShowGapTrigger } from "./layout-utils.ts";
 import {
   createRegressionGuard,
@@ -561,4 +574,257 @@ test("V05: shouldShowGapTrigger hides Gap Popover trigger at 0 gaps and shows si
   assert.equal(shouldShowGapTrigger(Number.NaN), false);
   assert.equal(shouldShowGapTrigger(1), true);
   assert.equal(shouldShowGapTrigger(12), true);
+});
+
+test("P0-01: buildVersionInheritanceApplyBody serializes ONLY backend-declared fields and strips unknown keys", () => {
+  const dirtyInput = {
+    from_target_id: " tgt-v1 ",
+    to_target_id: " tgt-v2 ",
+    item_ids: [" item-1 ", "item-2", "item-1", ""],
+    target_line_id: " line-42 ",
+    idempotency_key: " idem-001 ",
+    // Legacy unknown fields that previously caused Go DisallowUnknownFields HTTP 400:
+    symbol_ids: ["sym-1"],
+    entry_ids: ["ent-1"],
+    include_needs_confirm: true,
+    items: [{ id: "item-1", item_kind: "research_entry", bucket: "reusable" }],
+  };
+
+  const body = buildVersionInheritanceApplyBody(dirtyInput);
+  assert.deepEqual(Object.keys(body).sort(), [
+    "from_target_id",
+    "idempotency_key",
+    "item_ids",
+    "target_line_id",
+    "to_target_id",
+  ]);
+  assert.deepEqual(body, {
+    from_target_id: "tgt-v1",
+    to_target_id: "tgt-v2",
+    item_ids: ["item-1", "item-2"],
+    target_line_id: "line-42",
+    idempotency_key: "idem-001",
+  });
+  assert.equal("symbol_ids" in body, false);
+  assert.equal("entry_ids" in body, false);
+  assert.equal("include_needs_confirm" in body, false);
+  assert.equal("items" in body, false);
+
+  // Optional fields are omitted when empty/unset
+  const minimal = buildVersionInheritanceApplyBody({
+    from_target_id: "tgt-v1",
+    to_target_id: "tgt-v2",
+    item_ids: ["item-1"],
+    target_line_id: "   ",
+    idempotency_key: "",
+  });
+  assert.deepEqual(Object.keys(minimal).sort(), ["from_target_id", "item_ids", "to_target_id"]);
+});
+
+test("Ledger: invalid explicit versions cannot become unconditional requests", () => {
+  for (const expected_version of [0, -1, 1.1, NaN, Infinity, 2 ** 53, null, "1"]) {
+    assert.throws(() => buildResearchEntryReviewBody({ expected_version }), /expected_version/);
+  }
+  assert.equal(Object.hasOwn(buildResearchEntryReviewBody({ ledger_status: "draft" }), "expected_version"), false);
+});
+
+test("Ledger: reviewed checkpoints and unresolved conflicts follow status, not kind alone", () => {
+  const reviewed = { kind: "checkpoint", ledger_status: "reviewed" };
+  assert.equal(summarizeLedgerEvidence([]).verified, false);
+  for (const ledger_status of [undefined, "draft", "stale", "evidenced", "conflicted", "unknown"]) {
+    assert.equal(summarizeLedgerEvidence([{ kind: "checkpoint", ledger_status }]).verified, false);
+  }
+  assert.deepEqual(summarizeLedgerEvidence([reviewed, { kind: "conflict", ledger_status: "reviewed" }]),
+    { checkpointCount: 1, conflictCount: 0, verified: true });
+  for (const kind of ["checkpoint", "fact", "conflict"]) {
+    assert.deepEqual(summarizeLedgerEvidence([reviewed, { kind, ledger_status: "conflicted", status: "reviewed" }]),
+      { checkpointCount: 1, conflictCount: 1, verified: false });
+  }
+  assert.equal(summarizeLedgerEvidence([reviewed, { kind: "conflict" }]).verified, false);
+});
+
+test("Graph: refresh errors suppress both stale sources until recovery, including a valid empty graph", () => {
+  const previous = { total_nodes: 36, dynamic_verified_count: 13 };
+  assert.equal(graphPanelCoverage(false, null, previous).state, "ready");
+  assert.deepEqual(graphPanelCoverage(false, "failed", previous, previous), { state: "error", coverage: undefined });
+  assert.deepEqual(graphPanelCoverage(true, null, previous), { state: "loading", coverage: undefined });
+  assert.deepEqual(graphPanelCoverage(false, null, { total_nodes: 0, dynamic_verified_count: 0 }),
+    { state: "ready", coverage: { total: 0, verified: 0 } });
+});
+
+test("Contract: buildResearchEntryReviewBody strips reviewed_by and forwards expected_version + evidence refs", () => {
+  const dirtyReview = {
+    status: "reviewed",
+    ledger_status: "reviewed",
+    reviewed_by: "spoofed-client-user",
+    review_note: "Verified against Frida trace",
+    expected_version: 3,
+    supporting_refs: ["node:a", "node:b"],
+    contradicting_refs: [],
+    applicable_target_id: "tgt-v2",
+  };
+
+  const body = buildResearchEntryReviewBody(dirtyReview);
+  assert.equal("reviewed_by" in body, false);
+  assert.deepEqual(body, {
+    ledger_status: "reviewed",
+    status: "reviewed",
+    review_note: "Verified against Frida trace",
+    expected_version: 3,
+    supporting_refs: ["node:a", "node:b"],
+    contradicting_refs: [],
+    applicable_target_id: "tgt-v2",
+  });
+});
+
+test("Contract: buildLiveMemoryReadBody strips unused process/follow_pointers and preserves valid fields", () => {
+  const dirtyMemReq = {
+    address: "libnative.so+0x1200",
+    size: 128,
+    host_id: "host-1",
+    device_id: "dev-1",
+    package_name: "com.demo.app",
+    process_name: "com.demo.app",
+    process: "legacy-unused-process",
+    follow_pointers: true,
+    ptr_size: 8,
+    pointer_size: 8,
+    deref_offsets: [0, 16, -4],
+    struct_id: "struct-1",
+  };
+
+  const body = buildLiveMemoryReadBody(dirtyMemReq);
+  assert.equal("process" in body, false);
+  assert.equal("follow_pointers" in body, false);
+  assert.deepEqual(body, {
+    address: "libnative.so+0x1200",
+    size: 128,
+    host_id: "host-1",
+    device_id: "dev-1",
+    package_name: "com.demo.app",
+    process_name: "com.demo.app",
+    pointer_size: 8,
+    ptr_size: 8,
+    deref_offsets: [0, 16],
+    struct_id: "struct-1",
+  });
+});
+
+test("P2-03: inheritance preview guard binds (projectId, fromTargetId, toTargetId, seq) and apply summary never fabricates success", () => {
+  const guard = createInheritancePreviewGuard("bp-1", "tgt-v1", "tgt-v2");
+  const tok1 = guard.next("bp-1", "tgt-v1", "tgt-v2");
+  assert.equal(guard.isCurrent(tok1), true);
+
+  // Switching business project immediately invalidates in-flight preview
+  guard.invalidate("bp-2", "tgt-v1", "tgt-v2");
+  assert.equal(guard.isCurrent(tok1), false);
+
+  const tok2 = guard.next("bp-2", "tgt-v1", "tgt-v2");
+  assert.equal(guard.isCurrent(tok2), true);
+
+  // Switching destination target invalidates previous response
+  guard.invalidate("bp-2", "tgt-v1", "tgt-v3");
+  assert.equal(guard.isCurrent(tok2), false);
+
+  // Missing counts + empty results MUST NOT fall back to "all succeeded"
+  const missingCounts = summarizeInheritanceApplyResult({});
+  assert.equal(missingCounts.countsUnknown, true);
+  assert.equal(missingCounts.appliedCount, null);
+  assert.equal(missingCounts.skippedCount, null);
+  assert.equal(missingCounts.failedCount, null);
+
+  // Per-item results accurately report applied / skipped / failed counts and reasons
+  const detailed = summarizeInheritanceApplyResult({
+    results: [
+      { item_id: "i-1", status: "applied", target_node_id: "n-1" },
+      { item_id: "i-2", status: "skipped", reason: "target node already has a human-reviewed symbol mapping" },
+      { item_id: "i-3", status: "failed", reason: "write conflict" },
+    ],
+  });
+  assert.equal(detailed.countsUnknown, false);
+  assert.equal(detailed.appliedCount, 1);
+  assert.equal(detailed.skippedCount, 1);
+  assert.equal(detailed.failedCount, 1);
+  assert.equal(detailed.results.length, 3);
+});
+
+test("P1-01 & P2-05: replay DTO normalization handles structured/string techniques, meta.inherited_from_*, linked_nodes, and unified dynamic counts", () => {
+  // Structured + string fallback techniques strictly separate detected vs suspected
+  const techniques = normalizeDetectedTechniques([
+    { id: "ollvm", label: "OLLVM", group: "obfuscation", status: "detected", evidence_node_count: 7 },
+    { id: "frida_detect", label: "Anti-Frida", group: "anti_hook", status: "suspected", evidence_node_count: 2 },
+    "LegacyStringHint",
+  ]);
+  assert.equal(techniques.length, 3);
+  assert.equal(techniques[0].status, "detected");
+  assert.equal(techniques[1].status, "suspected");
+  assert.equal(techniques[2].status, "suspected");
+  assert.equal(techniques[2].label, "LegacyStringHint");
+
+  // Inheritance provenance extracted cleanly from entry.meta.inherited_from_*
+  const inh = extractEntryInheritance({
+    id: "rent-2",
+    target_id: "tgt-v2",
+    line_id: "line-1",
+    kind: "fact",
+    title: "AES key schedule",
+    body: "",
+    source: "",
+    created_at: "",
+    updated_at: "",
+    meta: {
+      inherited_from_target: "tgt-v1",
+      inherited_from_entry: "rent-1",
+      inherited_from_node: "native:0x1000",
+      inheritance_score: 0.91,
+      inheritance_bucket: "reusable",
+    },
+  });
+  assert.deepEqual(inh, {
+    from_target_id: "tgt-v1",
+    from_target_label: undefined,
+    from_entry_id: "rent-1",
+    from_node_id: "native:0x1000",
+    bucket: "reusable",
+    match_score: 0.91,
+    match_reasons: undefined,
+    inherited_at: undefined,
+  });
+
+  // Canonical linked_nodes DTO normalization
+  const node = normalizeReplayLinkedNode({
+    id: "n-1",
+    name: "sub_1234",
+    semantic_name: "signRequest",
+    layer: "native",
+    lang: "native",
+    addr: "0x1234",
+    dynamic_hits: 9,
+  });
+  assert.deepEqual(node, {
+    id: "n-1",
+    displayName: "signRequest",
+    name: "sub_1234",
+    semantic_name: "signRequest",
+    layer: "native",
+    lang: "native",
+    addr: "0x1234",
+    dynamic_hits: 9,
+  });
+});
+
+test("Coverage counts distinct verified nodes from one complete snapshot, not events or partial lists", () => {
+  const graph = { total_nodes: 200, dynamic_nodes: 12, dynamic_verified_count: 59 };
+  const topic = { total_nodes: 200, dynamic_verified_nodes: 59 };
+  const expected = { total: 200, verified: 59 };
+  assert.deepEqual(resolveGraphCoverage(graph, topic), expected);
+  assert.deepEqual(resolveGraphCoverage({ total_nodes: 100, dynamic_nodes: 12 }, topic), expected);
+  assert.deepEqual(resolveGraphCoverage(topic), expected);
+  assert.deepEqual(resolveGraphCoverage({ total_nodes: 0, dynamic_verified_count: 0 }), { total: 0, verified: 0 });
+  assert.equal(resolveGraphCoverage({ total_nodes: 200 }, { dynamic_verified_count: 59 }), undefined);
+  assert.equal(resolveGraphCoverage({ total_nodes: 200, dynamic_nodes: 12 }), undefined);
+  assert.equal(resolveGraphCoverage(null, undefined), undefined);
+  for (const invalid of [-1, 201, 0.5, Number.NaN, Infinity, "12"]) {
+    assert.equal(resolveGraphCoverage({ ...graph, dynamic_verified_count: invalid }), undefined);
+  }
 });

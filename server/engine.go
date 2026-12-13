@@ -198,15 +198,26 @@ func (e *Engine) SetSandbox(client SandboxClient, mode, dataDir string) {
 	e.sandboxDataDir = dataDir
 }
 
-func (e *Engine) killSandboxTask(taskID string) {
-	if e.sandboxClient == nil || e.sandboxMode != sandbox.ModeRequired {
-		return
+func (e *Engine) killSandboxTask(taskID string) error {
+	if e.sandboxMode != sandbox.ModeRequired {
+		return nil
+	}
+	if e.sandboxClient == nil {
+		return sandbox.ErrRunnerUnavailable
 	}
 	kctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if _, err := e.sandboxClient.Kill(kctx, taskID); err != nil && !errors.Is(err, sandbox.ErrNotFound) {
+	result, err := e.sandboxClient.Kill(kctx, taskID)
+	if errors.Is(err, sandbox.ErrNotFound) {
+		return nil
+	}
+	if err == nil && !result.Killed {
+		err = errors.New("sandbox stop not confirmed")
+	}
+	if err != nil {
 		log.Printf("[sandbox] kill task %s: %v", taskID, err)
 	}
+	return err
 }
 
 func (e *Engine) withTaskSandbox(ctx context.Context, taskID string) context.Context {
@@ -227,31 +238,38 @@ func (e *Engine) withTaskSandbox(ctx context.Context, taskID string) context.Con
 	return agent.WithSandboxRunInfo(ctx, info)
 }
 
-// Pause stops a task: marks it paused AND cancels any in-flight planner/worker run
-// for it (a long worker.Execute would otherwise keep going until it finishes).
 // SetKillSwitchConfig configures the data directory and executor privilege used
 // by Pause/BeginDelete to terminate escaped local child trees (setsid/nohup/daemons).
 func (e *Engine) SetKillSwitchConfig(dataDir string, priv ExecPrivilege) {
+	enableLocalTaskOwnership()
 	e.killDataDir = dataDir
 	e.killExecPriv = priv
 }
 
-func (e *Engine) killLocalTask(taskID string) {
-	taskDir := ""
-	if e.killDataDir != "" && taskID != "" {
-		taskDir = filepath.Join(e.killDataDir, "tasks", taskID)
+func (e *Engine) killLocalTask(taskID string) error {
+	if e.killDataDir == "" || taskID == "" {
+		return nil
 	}
-	_ = KillLocalTaskProcesses(taskDir, e.killExecPriv)
+	err := KillLocalTaskProcesses(filepath.Join(e.killDataDir, "tasks", taskID), e.killExecPriv)
+	if err != nil {
+		log.Printf("[task] %s: detached process cleanup not confirmed: %v", taskID, err)
+	}
+	return err
 }
 
+// Pause stops scheduling and cancels in-flight work, even if local cleanup fails.
 func (e *Engine) Pause(taskID string, cause error) {
+	e.pauseWithCleanup(taskID, cause)
+}
+
+// The return value concerns process cleanup only, not the pause itself.
+func (e *Engine) pauseWithCleanup(taskID string, cause error) error {
 	e.paused.Store(taskID, true)
 	e.cancelExec(taskID, cause)
 	if e.sandboxMode == sandbox.ModeRequired {
-		e.killSandboxTask(taskID)
-	} else {
-		e.killLocalTask(taskID)
+		return e.killSandboxTask(taskID)
 	}
+	return e.killLocalTask(taskID)
 }
 
 // BeginDelete installs an execution barrier before task data/files are removed.

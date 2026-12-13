@@ -14,7 +14,7 @@ import (
 	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
-// TestWorkbenchRealPostgreSQLContract runs full migration 0001..0005, idempotent
+// TestWorkbenchRealPostgreSQLContract runs all migrations, idempotent
 // reopen, concurrent AppendTimelineEvent, nested JSONB round-trip isolation,
 // atomic ListLatestTimelineWithCursor, all-time TimelineStats (>500 rows),
 // lightweight ListBaselineSummaries, and DeleteTarget cascade against a real
@@ -40,7 +40,7 @@ func TestWorkbenchRealPostgreSQLContract(t *testing.T) {
 		t.Fatalf("ping pg: %v", err)
 	}
 
-	// Open twice to verify idempotent migrations (0001..0005).
+	// Open twice to verify idempotent migrations, including the evidence ledger.
 	s, err := Open(ctx, db)
 	if err != nil {
 		t.Fatalf("Open #1: %v", err)
@@ -48,6 +48,8 @@ func TestWorkbenchRealPostgreSQLContract(t *testing.T) {
 	if _, err := Open(ctx, db); err != nil {
 		t.Fatalf("Open #2 (idempotent): %v", err)
 	}
+
+	t.Run("LedgerConcurrency", func(t *testing.T) { verifyLedgerConcurrency(t, s) })
 
 	tid := fmt.Sprintf("tgt-pg-contract-%d", time.Now().UnixNano())
 	if err := s.UpsertTarget(ctx, TargetRecord{

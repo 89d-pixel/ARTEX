@@ -43,6 +43,7 @@ import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Textarea } from "@/components/ui/textarea";
 import { intlLocale, t } from "@/i18n";
+import { ApiError } from "@/lib/api-fetch";
 import { cn } from "@/lib/utils";
 
 import {
@@ -56,10 +57,14 @@ import {
   updateResearchLine,
   updateRevlabResearchEntryLedger,
 } from "./api";
+import {
+  extractEntryInheritance,
+  normalizeDetectedTechniques,
+  normalizeReplayLinkedNode,
+} from "./contract-utils";
 import { targetLabel } from "./device-meta";
 import type { LaunchTaskRequest } from "./launch-task-dialog";
 import type {
-  RevlabReplayCitedNode,
   RevlabResearchEntry,
   RevlabResearchEntryReplay,
   RevlabResearchKind,
@@ -617,7 +622,11 @@ export function ProjectResearch({
       const updated = await updateRevlabResearchEntryLedger(
         project.id,
         entry.id,
-        { status: nextStatus, ledger_status: nextStatus },
+        {
+          status: nextStatus,
+          ledger_status: nextStatus,
+          ...(typeof entry.version === "number" ? { expected_version: entry.version } : {}),
+        },
         businessProjectId,
       );
       const merged: RevlabResearchEntry = {
@@ -647,9 +656,17 @@ export function ProjectResearch({
       }
       toast.success(t("Evidence status updated to {status}", { status: ledgerStatusMeta(nextStatus).label }));
     } catch (e) {
-      toast.error(
-        t("Failed to update ledger status: {error}", { error: e instanceof Error ? e.message : String(e) }),
-      );
+      if (e instanceof ApiError && e.status === 409) {
+        toast.error(t("This record was updated by someone else; please refresh and review again."));
+        onReload();
+        if (replayOpen && replayTargetEntry?.id === entry.id) {
+          void handleOpenReplay(entry);
+        }
+      } else {
+        toast.error(
+          t("Failed to update ledger status: {error}", { error: e instanceof Error ? e.message : String(e) }),
+        );
+      }
     } finally {
       setReviewingEntryId(null);
     }
@@ -836,34 +853,28 @@ export function ProjectResearch({
     const displaySha = identity?.sha256 || project.sha256 || "";
     const displayFormat = identity?.format || identity?.kind || project.kind;
     const displayPlatform = identity?.platform || project.platform;
-    const displayTechniques =
+    const displayArch = identity?.arch || project.arch || "";
+    const displayTechniques = normalizeDetectedTechniques(
       identity?.detected_techniques?.length
         ? identity.detected_techniques
-        : project.protection_summary?.detected_techniques ?? [];
+        : project.protection_summary?.detected_techniques,
+    );
+    const hasConfirmedTechniques = displayTechniques.some((tech) => tech.status === "detected");
     const displayStatus = entry ? resolveLedgerStatus({ ...entry, ledger_status: replayData?.ledger_status ?? entry.ledger_status }) : "draft";
     const statusInfo = ledgerStatusMeta(displayStatus);
     const reviewer = replayData?.reviewed_by || entry?.reviewed_by;
     const reviewedAt = replayData?.reviewed_at || entry?.reviewed_at;
     const reviewNote = replayData?.review_note || entry?.review_note;
-    const inheritance =
-      replayData?.inheritance ??
-      (entry?.inherited_from_target_id
-        ? {
-            from_target_id: entry.inherited_from_target_id,
-            from_entry_id: entry.inherited_from_entry_id,
-            match_score: entry.inheritance_score,
-            match_reasons: entry.inheritance_reasons,
-          }
-        : null);
-    const rawCitedNodes = replayData?.cited_nodes ?? replayData?.nodes ?? [];
+    const inheritance = extractEntryInheritance(entry, replayData?.inheritance);
+    const rawLinkedNodes = replayData?.linked_nodes ?? replayData?.cited_nodes ?? replayData?.nodes ?? [];
     const fallbackNodeIds = [
       ...(entry?.node_id ? [entry.node_id] : []),
       ...(entry?.cited_node_ids ?? []),
       ...(entry?.node_ids ?? []),
-    ].filter((id, idx, arr) => id && arr.indexOf(id) === idx && !rawCitedNodes.some((n) => n.id === id));
-    const citedNodes: RevlabReplayCitedNode[] = [
-      ...rawCitedNodes,
-      ...fallbackNodeIds.map((id): RevlabReplayCitedNode => ({ id, label: id })),
+    ].filter((id, idx, arr) => id && arr.indexOf(id) === idx && !rawLinkedNodes.some((n) => n.id === id));
+    const linkedNodes = [
+      ...rawLinkedNodes.map(normalizeReplayLinkedNode),
+      ...fallbackNodeIds.map((id) => normalizeReplayLinkedNode({ id, label: id })),
     ];
     const timelineEvents = replayData?.timeline_events ?? replayData?.events ?? [];
     const revisions = replayData?.revisions ?? replayData?.history ?? [];
@@ -913,6 +924,11 @@ export function ProjectResearch({
                 <Badge variant="outline" className="h-5 font-mono text-[10px]">
                   {displayPlatform}
                 </Badge>
+                {displayArch && (
+                  <Badge variant="outline" className="h-5 font-mono text-[10px]">
+                    {displayArch}
+                  </Badge>
+                )}
                 {displaySha && (
                   <span className="max-w-full truncate rounded border bg-background px-1.5 py-0.5" title={displaySha}>
                     SHA-256: {displaySha.slice(0, 16)}…
@@ -920,21 +936,38 @@ export function ProjectResearch({
                 )}
               </div>
               {displayTechniques.length > 0 && (
-                <div className="flex flex-wrap gap-1 pt-1">
-                  {displayTechniques.map((tech) => (
-                    <Badge
-                      key={tech.id}
-                      variant="outline"
-                      className={cn(
-                        "h-5 px-1.5 text-[10px]",
-                        tech.status === "detected"
-                          ? "border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300"
-                          : "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300",
-                      )}
-                    >
-                      {tech.label} ({tech.evidence_node_count})
-                    </Badge>
-                  ))}
+                <div className="space-y-1 pt-1">
+                  <div className="text-[10px] font-medium text-muted-foreground">
+                    {hasConfirmedTechniques ? t("Protection signals") : t("Suspected protections")}
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    {displayTechniques.map((tech) => {
+                      const isDetected = tech.status === "detected";
+                      return (
+                        <Badge
+                          key={tech.id}
+                          variant="outline"
+                          data-protection-status={tech.status}
+                          title={tech.matched_signals?.join(", ") || tech.label}
+                          className={cn(
+                            "h-5 gap-1 px-1.5 text-[10px]",
+                            isDetected
+                              ? "border-rose-500/45 bg-rose-500/12 text-rose-700 dark:text-rose-300"
+                              : "border-dashed border-amber-500/60 bg-amber-500/10 text-amber-800 dark:text-amber-300",
+                          )}
+                        >
+                          <span className="font-semibold">
+                            {isDetected ? t("Detected") : t("Suspected")}
+                          </span>
+                          <span>·</span>
+                          <span>{tech.label}</span>
+                          {tech.evidence_node_count > 0 && (
+                            <span className="font-mono text-[9.5px] opacity-85">({tech.evidence_node_count})</span>
+                          )}
+                        </Badge>
+                      );
+                    })}
+                  </div>
                 </div>
               )}
             </section>
@@ -981,7 +1014,10 @@ export function ProjectResearch({
                   </div>
                 )}
                 {inheritance && (
-                  <div className="space-y-1 rounded border border-indigo-500/30 bg-indigo-500/5 px-2.5 py-2 text-[11px]">
+                  <div
+                    data-testid="replay-inheritance-provenance"
+                    className="space-y-1 rounded border border-indigo-500/30 bg-indigo-500/5 px-2.5 py-2 text-[11px]"
+                  >
                     <div className="flex flex-wrap items-center gap-1.5 font-medium text-indigo-700 dark:text-indigo-300">
                       <GitBranchIcon className="size-3 shrink-0" />
                       <span>
@@ -994,7 +1030,18 @@ export function ProjectResearch({
                           {Math.round(inheritance.match_score <= 1 ? inheritance.match_score * 100 : inheritance.match_score)}%
                         </Badge>
                       )}
+                      {inheritance.bucket && (
+                        <Badge variant="outline" className="h-4 px-1 text-[9.5px]">
+                          {inheritance.bucket}
+                        </Badge>
+                      )}
                     </div>
+                    {(inheritance.from_entry_id || inheritance.from_node_id) && (
+                      <div className="flex flex-wrap gap-2 font-mono text-[10px] text-muted-foreground">
+                        {inheritance.from_entry_id && <span>entry: {inheritance.from_entry_id}</span>}
+                        {inheritance.from_node_id && <span>node: {inheritance.from_node_id}</span>}
+                      </div>
+                    )}
                     {(inheritance.match_reasons?.length ?? 0) > 0 && (
                       <div className="flex flex-wrap gap-1">
                         {inheritance.match_reasons?.map((r, i) => (
@@ -1009,21 +1056,22 @@ export function ProjectResearch({
               </section>
             )}
 
-            {/* 3. Cited CallGraph Nodes */}
+            {/* 3. Linked CallGraph Nodes */}
             <section className="min-w-0 space-y-2 rounded-lg border bg-card p-3">
               <div className="text-[11px] font-semibold tracking-wide text-muted-foreground uppercase">
-                3. {t("Cited CallGraph Nodes")} ({citedNodes.length})
+                3. {t("Cited CallGraph Nodes")} ({linkedNodes.length})
               </div>
-              {citedNodes.length === 0 ? (
+              {linkedNodes.length === 0 ? (
                 <p className="text-[11px] text-muted-foreground">
                   {t("No CallGraph nodes linked to this entry yet.")}
                 </p>
               ) : (
                 <div className="flex flex-col gap-1.5">
-                  {citedNodes.map((node) => (
+                  {linkedNodes.map((node) => (
                     <button
                       key={node.id}
                       type="button"
+                      data-linked-node-id={node.id}
                       disabled={!onJumpNode}
                       onClick={() => {
                         if (!onJumpNode) return;
@@ -1032,14 +1080,36 @@ export function ProjectResearch({
                       }}
                       className="flex min-w-0 items-center justify-between gap-2 rounded-md border border-border/60 bg-muted/20 px-2.5 py-1.5 text-left transition-colors hover:border-primary/50 hover:bg-muted/50 disabled:cursor-default"
                     >
-                      <span className="flex min-w-0 items-center gap-1.5">
-                        <WaypointsIcon className="size-3.5 shrink-0 text-indigo-500" />
-                        <span className="min-w-0 truncate font-mono text-[11px] font-medium text-foreground">
-                          {node.semantic_name || node.label || node.name || node.id}
+                      <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                        <span className="flex min-w-0 items-center gap-1.5">
+                          <WaypointsIcon className="size-3.5 shrink-0 text-indigo-500" />
+                          <span className="min-w-0 truncate font-mono text-[11px] font-medium text-foreground">
+                            {node.displayName}
+                          </span>
                         </span>
+                        {node.semantic_name && node.name && node.semantic_name !== node.name && (
+                          <span className="truncate pl-5 font-mono text-[10px] text-muted-foreground">
+                            {node.name}
+                          </span>
+                        )}
                       </span>
-                      <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
-                        {node.address || node.layer || t("Jump")}
+                      <span className="flex shrink-0 flex-wrap items-center justify-end gap-1 font-mono text-[10px] text-muted-foreground">
+                        {node.lang && (
+                          <Badge variant="outline" className="h-4 px-1 text-[9.5px]">
+                            {node.lang}
+                          </Badge>
+                        )}
+                        {node.layer && (
+                          <Badge variant="secondary" className="h-4 px-1 text-[9.5px]">
+                            {node.layer}
+                          </Badge>
+                        )}
+                        {node.dynamic_hits > 0 && (
+                          <Badge className="h-4 bg-emerald-500/15 px-1 text-[9.5px] text-emerald-700 dark:text-emerald-300">
+                            D:{node.dynamic_hits}
+                          </Badge>
+                        )}
+                        <span>{node.addr || t("Jump")}</span>
                       </span>
                     </button>
                   ))}
@@ -1063,30 +1133,49 @@ export function ProjectResearch({
                       <div className="text-[10.5px] font-medium text-muted-foreground">
                         {t("Chronological events")} ({timelineEvents.length})
                       </div>
-                      {timelineEvents.map((ev, idx) => (
-                        <div
-                          key={ev.id || `${ev.seq}-${idx}`}
-                          className="flex min-w-0 items-start gap-2 rounded border border-border/50 bg-muted/20 px-2 py-1.5 text-[11px]"
-                        >
-                          <ClockIcon className="mt-0.5 size-3 shrink-0 text-muted-foreground" />
-                          <div className="min-w-0 flex-1">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="font-mono text-[10px] text-muted-foreground">#{ev.seq}</span>
-                              <Badge variant="outline" className="h-4 px-1 text-[9.5px]">
-                                {ev.kind}
-                              </Badge>
-                              <span className="min-w-0 truncate font-medium text-foreground">
-                                {ev.title || ev.summary || ev.kind}
-                              </span>
-                            </div>
-                            {ev.created_at && (
-                              <div className="font-mono text-[10px] text-muted-foreground">
-                                {formatDateTimeShort(ev.created_at)}
+                      {timelineEvents.map((ev, idx) => {
+                        const rawScope = typeof ev.scope === "string" ? ev.scope.trim().toLowerCase() : "";
+                        const isProjectScope = rawScope === "project";
+                        const isTargetShared = rawScope === "target_shared";
+                        return (
+                          <div
+                            key={ev.id || `${ev.seq}-${idx}`}
+                            data-event-scope={rawScope || undefined}
+                            className="flex min-w-0 items-start gap-2 rounded border border-border/50 bg-muted/20 px-2 py-1.5 text-[11px]"
+                          >
+                            <ClockIcon className="mt-0.5 size-3 shrink-0 text-muted-foreground" />
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="font-mono text-[10px] text-muted-foreground">#{ev.seq}</span>
+                                <Badge variant="outline" className="h-4 px-1 text-[9.5px]">
+                                  {ev.kind}
+                                </Badge>
+                                {(isProjectScope || isTargetShared) && (
+                                  <Badge
+                                    variant="outline"
+                                    className={cn(
+                                      "h-4 px-1 text-[9.5px]",
+                                      isProjectScope
+                                        ? "border-indigo-500/40 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300"
+                                        : "border-slate-500/40 bg-slate-500/10 text-slate-700 dark:text-slate-300",
+                                    )}
+                                  >
+                                    {isProjectScope ? t("Project scope") : t("Target shared")}
+                                  </Badge>
+                                )}
+                                <span className="min-w-0 truncate font-medium text-foreground">
+                                  {ev.title || ev.summary || ev.kind}
+                                </span>
                               </div>
-                            )}
+                              {ev.created_at && (
+                                <div className="font-mono text-[10px] text-muted-foreground">
+                                  {formatDateTimeShort(ev.created_at)}
+                                </div>
+                              )}
+                            </div>
                           </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
                   {revisions.length > 0 && (

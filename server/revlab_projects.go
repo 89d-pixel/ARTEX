@@ -1,12 +1,13 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"net/http"
 	"sort"
 	"strings"
@@ -857,15 +858,16 @@ func (s *Server) revlabGetVersionInheritance(w http.ResponseWriter, r *http.Requ
 }
 
 type revlabInheritanceApplyItemResult struct {
-	ItemID        string `json:"item_id"`
-	ItemType      string `json:"item_type,omitempty"`
-	Bucket        string `json:"bucket,omitempty"`
-	Status        string `json:"status"` // applied | skipped
-	Reason        string `json:"reason,omitempty"`
-	TargetNodeID  string `json:"target_node_id,omitempty"`
-	CreatedID     string `json:"created_id,omitempty"`
-	NeedsReview   bool   `json:"needs_review,omitempty"`
-	LedgerStatus  string `json:"ledger_status,omitempty"`
+	ItemID       string `json:"item_id"`
+	ItemType     string `json:"item_type,omitempty"`
+	Bucket       string `json:"bucket,omitempty"`
+	Status       string `json:"status"` // applied | skipped | failed
+	Reason       string `json:"reason,omitempty"`
+	TargetRef    string `json:"target_ref,omitempty"`
+	TargetNodeID string `json:"target_node_id,omitempty"`
+	CreatedID    string `json:"created_id,omitempty"`
+	NeedsReview  bool   `json:"needs_review,omitempty"`
+	LedgerStatus string `json:"ledger_status,omitempty"`
 }
 
 // POST /api/revlab/projects/{id}/inheritance/apply
@@ -876,10 +878,11 @@ func (s *Server) revlabApplyVersionInheritance(w http.ResponseWriter, r *http.Re
 		return
 	}
 	var req struct {
-		FromTargetID string   `json:"from_target_id"`
-		ToTargetID   string   `json:"to_target_id"`
-		ItemIDs      []string `json:"item_ids"`
-		TargetLineID string   `json:"target_line_id"`
+		FromTargetID   string   `json:"from_target_id"`
+		ToTargetID     string   `json:"to_target_id"`
+		ItemIDs        []string `json:"item_ids"`
+		TargetLineID   string   `json:"target_line_id"`
+		IdempotencyKey string   `json:"idempotency_key"`
 	}
 	dec := json.NewDecoder(io.LimitReader(r.Body, revlabMaxProjectBodyBytes))
 	dec.DisallowUnknownFields()
@@ -901,13 +904,62 @@ func (s *Server) revlabApplyVersionInheritance(w http.ResponseWriter, r *http.Re
 		writeErr(w, http.StatusBadRequest, "from_target_id and to_target_id must be different")
 		return
 	}
+	seenReq := make(map[string]bool, len(req.ItemIDs))
+	items := make([]string, 0, len(req.ItemIDs))
+	for _, raw := range req.ItemIDs {
+		if id := strings.TrimSpace(raw); id != "" && !seenReq[id] {
+			items = append(items, id)
+			seenReq[id] = true
+		}
+	}
+	req.ItemIDs = items
 	if len(req.ItemIDs) == 0 {
 		writeErr(w, http.StatusBadRequest, "item_ids is required")
+		return
+	}
+	idemKey := strings.TrimSpace(firstNonEmpty(req.IdempotencyKey, r.Header.Get("Idempotency-Key")))
+	if len(idemKey) > 128 {
+		writeErr(w, http.StatusBadRequest, "idempotency_key must be at most 128 bytes")
 		return
 	}
 
 	ctx := r.Context()
 	svc := s.revlabSvc()
+
+	// Cache values are a fixed-width request digest followed by the original response.
+	destLineID := strings.TrimSpace(req.TargetLineID)
+	fullIdemKey := ""
+	var digest [sha256.Size]byte
+	if idemKey != "" {
+		fullIdemKey = projectID + "\x00" + fromID + "\x00" + toID + "\x00" + idemKey
+		ids := append([]string(nil), req.ItemIDs...)
+		sort.Strings(ids)
+		canonical, _ := json.Marshal(append([]string{destLineID}, ids...))
+		digest = sha256.Sum256(canonical)
+	}
+	replay := func() bool {
+		if fullIdemKey == "" {
+			return false
+		}
+		svc.inheritanceMu.Lock()
+		cached := svc.inheritanceIdemRes[fullIdemKey]
+		svc.inheritanceMu.Unlock()
+		if len(cached) == 0 {
+			return false
+		}
+		if !bytes.HasPrefix(cached, digest[:]) {
+			writeErr(w, http.StatusConflict, "idempotency_key already used for a different inheritance request")
+			return true
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(cached[sha256.Size:])
+		return true
+	}
+	if replay() {
+		return
+	}
+
 	bundle, err := s.revlabComputeProjectInheritance(ctx, projectID, fromID, toID)
 	if err != nil {
 		writeRevlabAPIErr(w, err)
@@ -915,7 +967,6 @@ func (s *Server) revlabApplyVersionInheritance(w http.ResponseWriter, r *http.Re
 	}
 
 	// Validate explicit target_line_id against strict project_id scope before mutating anything.
-	destLineID := strings.TrimSpace(req.TargetLineID)
 	if destLineID != "" {
 		line, found, err := svc.store.GetResearchLineByScope(ctx, toID, projectID, destLineID)
 		if err != nil {
@@ -947,22 +998,96 @@ func (s *Server) revlabApplyVersionInheritance(w http.ResponseWriter, r *http.Re
 		}
 	}
 
-	// Existing symbol mappings on destination target (to protect human-reviewed symbols).
+	// Lock destination graph & serialize inheritance applies for toID to prevent
+	// duplicate concurrent writes or half-baked partial batches.
+	unlockGraph := revlabLockGraph(toID)
+	defer unlockGraph()
+
+	// Re-check request-level idempotency cache under destination lock.
+	if replay() {
+		return
+	}
+
+	// Existing symbol mappings on destination target (to protect human-reviewed symbols
+	// and support clean rollback + idempotent dedupe).
 	existingToSyms, err := svc.store.ListSymbolMappings(ctx, toID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "load target symbols: "+err.Error())
 		return
 	}
-	protectedSym := make(map[string]bool, len(existingToSyms))
+	existingSymByID := make(map[string]revlabstore.SymbolMappingRecord, len(existingToSyms))
 	for _, sm := range existingToSyms {
-		if sm.Reviewed {
-			protectedSym[sm.SymbolID] = true
+		existingSymByID[callgraph.NormalizeNodeID(sm.SymbolID)] = sm
+	}
+
+	// Existing research entries on destination target in projectID for persistent
+	// item-level idempotency deduplication across retries/restarts.
+	existingToEntries, err := svc.store.ListResearchEntriesByScope(ctx, toID, projectID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "load target research entries: "+err.Error())
+		return
+	}
+	existingInheritedEntry := make(map[string]string) // srcEntryID -> destEntryID
+	for _, e := range existingToEntries {
+		srcEID := revlabMetaString(e.Meta, "inherited_from_entry")
+		if srcEID == "" || revlabMetaString(e.Meta, "inherited_from_target") != fromID ||
+			revlabMetaString(e.Meta, "inheritance_item_id") != "entry:"+srcEID {
+			continue
 		}
+		// Pre-fix ordinary entries may carry client-supplied provenance. Require
+		// the original server revision, not just the mutable metadata or latest review.
+		revs := revlabstore.ReadEntryRevisions(e)
+		if len(revs) > 0 && revs[0].Action == "inherited" &&
+			strings.HasPrefix(revs[0].Note, fmt.Sprintf("inherited from %s entry %s (bucket=", fromID, srcEID)) {
+			existingInheritedEntry[srcEID] = e.ID
+		}
+	}
+
+	// Existing structs on destination target to prevent silent overwrite conflicts.
+	existingToStructsList, err := svc.store.ListStructs(ctx, toID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "load target structs: "+err.Error())
+		return
+	}
+	existingToStructs := make(map[string]revlabstore.StructRecord, len(existingToStructsList))
+	for _, st := range existingToStructsList {
+		existingToStructs[st.ID] = st
 	}
 
 	actor := strings.TrimSpace(s.approver(r))
 	if actor == "" {
 		actor = "operator"
+	}
+
+	// Rollback tracking so any mid-batch failure leaves zero half-baked mutations.
+	var (
+		createdLineID    string
+		createdEntryIDs  []string
+		createdStructIDs []string
+		mutatedSymIDs    []string
+		prevSymSnapshots = make(map[string]revlabstore.SymbolMappingRecord)
+		hadPrevSym       = make(map[string]bool)
+		pendingGraphUpds = make(map[string]callgraph.NodeSemanticInheritanceUpdate)
+		appliedItemRefs  = make(map[string]string) // (proj,from,to,itemID) -> targetRef
+	)
+	rollbackBatch := func() {
+		for i := len(createdEntryIDs) - 1; i >= 0; i-- {
+			_, _ = svc.store.DeleteResearchEntryByScope(ctx, toID, projectID, createdEntryIDs[i])
+		}
+		if createdLineID != "" {
+			_, _ = svc.store.DeleteResearchLineByScope(ctx, toID, projectID, createdLineID)
+		}
+		for i := len(createdStructIDs) - 1; i >= 0; i-- {
+			_, _ = svc.store.DeleteStruct(ctx, toID, createdStructIDs[i])
+		}
+		for i := len(mutatedSymIDs) - 1; i >= 0; i-- {
+			sid := mutatedSymIDs[i]
+			if hadPrevSym[sid] {
+				_, _ = svc.store.UpsertSymbolMapping(ctx, prevSymSnapshots[sid])
+			} else {
+				_, _ = svc.store.DeleteSymbolMapping(ctx, toID, sid)
+			}
+		}
 	}
 
 	ensureDestLine := func() (string, error) {
@@ -995,12 +1120,11 @@ func (s *Server) revlabApplyVersionInheritance(w http.ResponseWriter, r *http.Re
 			return "", err
 		}
 		destLineID = created.ID
+		createdLineID = created.ID
 		return destLineID, nil
 	}
 
-	// Lock destination graph only if we apply semantic_name updates.
 	var toGraph *callgraph.Graph
-	graphDirty := false
 	loadToGraphLocked := func() (*callgraph.Graph, error) {
 		if toGraph != nil {
 			return toGraph, nil
@@ -1013,22 +1137,48 @@ func (s *Server) revlabApplyVersionInheritance(w http.ResponseWriter, r *http.Re
 		return toGraph, nil
 	}
 
-	unlockGraph := revlabLockGraph(toID)
-	defer unlockGraph()
+	itemKey := func(itemID string) string {
+		return projectID + "\x00" + fromID + "\x00" + toID + "\x00" + itemID
+	}
+	lookupAppliedRef := func(itemID string) (string, bool) {
+		svc.inheritanceMu.Lock()
+		ref, ok := svc.inheritanceApplied[itemKey(itemID)]
+		svc.inheritanceMu.Unlock()
+		return ref, ok
+	}
 
-	seenReq := make(map[string]bool, len(req.ItemIDs))
 	results := make([]revlabInheritanceApplyItemResult, 0, len(req.ItemIDs))
 	appliedCount := 0
 	skippedCount := 0
+	failedCount := 0
 	appliedIDs := make([]string, 0, len(req.ItemIDs))
 
-	for _, rawID := range req.ItemIDs {
-		itemID := strings.TrimSpace(rawID)
-		if itemID == "" || seenReq[itemID] {
-			continue
-		}
-		seenReq[itemID] = true
+	failBatch := func(item callgraph.InheritanceItem, targetRef, msg string) {
+		rollbackBatch()
+		failedCount++
+		results = append(results, revlabInheritanceApplyItemResult{
+			ItemID:       item.ID,
+			ItemType:     item.ItemType,
+			Bucket:       string(item.Bucket),
+			Status:       "failed",
+			Reason:       msg,
+			TargetRef:    targetRef,
+			TargetNodeID: item.TargetNodeID,
+		})
+		writeJSON(w, http.StatusInternalServerError, map[string]any{
+			"error":          msg,
+			"rolled_back":    true,
+			"project_id":     projectID,
+			"from_target_id": fromID,
+			"to_target_id":   toID,
+			"applied_count":  0,
+			"skipped_count":  skippedCount,
+			"failed_count":   failedCount,
+			"results":        results,
+		})
+	}
 
+	for _, itemID := range req.ItemIDs {
 		item, ok := itemByID[itemID]
 		if !ok {
 			skippedCount++
@@ -1066,21 +1216,23 @@ func (s *Server) revlabApplyVersionInheritance(w http.ResponseWriter, r *http.Re
 				})
 				continue
 			}
-			if protectedSym[item.TargetNodeID] {
+			normTargetNode := callgraph.NormalizeNodeID(item.TargetNodeID)
+			if prevSym, hasSym := existingSymByID[normTargetNode]; hasSym && prevSym.Reviewed {
 				skippedCount++
 				results = append(results, revlabInheritanceApplyItemResult{
 					ItemID:       item.ID,
 					ItemType:     item.ItemType,
 					Bucket:       string(item.Bucket),
 					Status:       "skipped",
+					TargetRef:    item.TargetNodeID,
 					TargetNodeID: item.TargetNodeID,
-					Reason:       "target node already has a human-reviewed symbol mapping",
+					Reason:       "conflict: target node already has a human-reviewed symbol mapping",
 				})
 				continue
 			}
 			g, err := loadToGraphLocked()
 			if err != nil {
-				writeErr(w, http.StatusInternalServerError, "load target callgraph: "+err.Error())
+				failBatch(item, item.TargetNodeID, "load target callgraph: "+err.Error())
 				return
 			}
 			node, exists := g.Node(item.TargetNodeID)
@@ -1091,31 +1243,34 @@ func (s *Server) revlabApplyVersionInheritance(w http.ResponseWriter, r *http.Re
 					ItemType:     item.ItemType,
 					Bucket:       string(item.Bucket),
 					Status:       "skipped",
+					TargetRef:    item.TargetNodeID,
 					TargetNodeID: item.TargetNodeID,
 					Reason:       "target node not found in destination callgraph",
 				})
 				continue
 			}
-			meta := make(map[string]any, len(node.Meta)+6)
-			if node.Meta != nil {
-				maps.Copy(meta, node.Meta)
+			// Idempotency check: if already inherited with identical provenance & semantic name, skip.
+			if revlabMetaString(node.Meta, "inherited_from_target") == fromID &&
+				revlabMetaString(node.Meta, "inherited_from_node") == item.SourceNodeID &&
+				revlabMetaString(node.Meta, "semantic_name") == item.SemanticName {
+				skippedCount++
+				results = append(results, revlabInheritanceApplyItemResult{
+					ItemID:       item.ID,
+					ItemType:     item.ItemType,
+					Bucket:       string(item.Bucket),
+					Status:       "skipped",
+					TargetRef:    item.TargetNodeID,
+					TargetNodeID: item.TargetNodeID,
+					Reason:       "already inherited (idempotent duplicate)",
+				})
+				continue
 			}
-			meta["semantic_name"] = item.SemanticName
-			meta["inherited_from_target"] = fromID
-			meta["inherited_from_node"] = item.SourceNodeID
-			meta["inheritance_score"] = item.MatchScore
-			if needsReview {
-				// Hard commercial truthfulness rule: NEVER silently mark uncertain
-				// matches as verified/reviewed.
-				meta["needs_review"] = true
-				meta["reviewed"] = false
-			} else {
-				delete(meta, "needs_review")
-			}
-			node.Meta = meta
-			g.Merge([]callgraph.Node{node}, nil)
-			graphDirty = true
 
+			// Snapshot previous symbol mapping for clean rollback if batch fails later.
+			if prevSym, hasSym := existingSymByID[normTargetNode]; hasSym {
+				prevSymSnapshots[normTargetNode] = prevSym
+				hadPrevSym[normTargetNode] = true
+			}
 			if _, err := svc.store.UpsertSymbolMapping(ctx, revlabstore.SymbolMappingRecord{
 				TargetID:     toID,
 				SymbolID:     item.TargetNodeID,
@@ -1125,16 +1280,32 @@ func (s *Server) revlabApplyVersionInheritance(w http.ResponseWriter, r *http.Re
 				Reviewed:     false,
 				Source:       "inherited",
 			}); err != nil {
-				writeErr(w, http.StatusInternalServerError, "persist inherited symbol mapping: "+err.Error())
+				failBatch(item, item.TargetNodeID, "persist inherited symbol mapping: "+err.Error())
 				return
 			}
+			mutatedSymIDs = append(mutatedSymIDs, normTargetNode)
+
+			// Stage explicit single-state-machine callgraph update (P1-05).
+			upd := callgraph.NodeSemanticInheritanceUpdate{
+				SemanticName:        item.SemanticName,
+				InheritedFromTarget: fromID,
+				InheritedFromNode:   item.SourceNodeID,
+				InheritanceScore:    item.MatchScore,
+				Reviewed:            false,
+				NeedsReview:         needsReview,
+			}
+			g.ApplyNodeSemanticInheritance(item.TargetNodeID, upd)
+			pendingGraphUpds[normTargetNode] = upd
+
 			appliedCount++
 			appliedIDs = append(appliedIDs, item.ID)
+			appliedItemRefs[itemKey(item.ID)] = item.TargetNodeID
 			results = append(results, revlabInheritanceApplyItemResult{
 				ItemID:       item.ID,
 				ItemType:     item.ItemType,
 				Bucket:       string(item.Bucket),
 				Status:       "applied",
+				TargetRef:    item.TargetNodeID,
 				TargetNodeID: item.TargetNodeID,
 				NeedsReview:  needsReview,
 			})
@@ -1152,21 +1323,50 @@ func (s *Server) revlabApplyVersionInheritance(w http.ResponseWriter, r *http.Re
 				})
 				continue
 			}
+			// P1-04 defense-in-depth: never promote stale/conflicted source entries.
+			srcStatus := revlabstore.DeriveLedgerStatus(srcEntry)
+			if srcStatus == revlabstore.LedgerStatusStale || srcStatus == revlabstore.LedgerStatusConflicted {
+				skippedCount++
+				results = append(results, revlabInheritanceApplyItemResult{
+					ItemID:   item.ID,
+					ItemType: item.ItemType,
+					Bucket:   string(item.Bucket),
+					Status:   "skipped",
+					Reason:   fmt.Sprintf("source entry status %q cannot be promoted", srcStatus),
+				})
+				continue
+			}
+			// Item-level persistent idempotency dedupe.
+			if prevCreatedID, dup := existingInheritedEntry[srcEntry.ID]; dup {
+				skippedCount++
+				results = append(results, revlabInheritanceApplyItemResult{
+					ItemID:       item.ID,
+					ItemType:     item.ItemType,
+					Bucket:       string(item.Bucket),
+					Status:       "skipped",
+					TargetRef:    prevCreatedID,
+					TargetNodeID: item.TargetNodeID,
+					CreatedID:    prevCreatedID,
+					Reason:       "already inherited (idempotent duplicate)",
+				})
+				continue
+			}
 			lineID, err := ensureDestLine()
 			if err != nil {
-				writeErr(w, http.StatusInternalServerError, "ensure target research line: "+err.Error())
+				failBatch(item, "", "ensure target research line: "+err.Error())
 				return
 			}
 			newStatus := revlabstore.LedgerStatusEvidenced
-			if needsReview {
+			if needsReview || srcStatus == revlabstore.LedgerStatusDraft {
 				newStatus = revlabstore.LedgerStatusDraft
 			}
-			meta := make(map[string]any)
-			if srcEntry.Meta != nil {
-				meta = callgraph.DeepCopyMap(srcEntry.Meta)
+			meta := revlabSanitizeClientEntryMeta(srcEntry.Meta)
+			if meta == nil {
+				meta = make(map[string]any)
 			}
 			meta["inherited_from_target"] = fromID
 			meta["inherited_from_entry"] = srcEntry.ID
+			meta["inheritance_item_id"] = item.ID
 			if item.SourceNodeID != "" {
 				meta["inherited_from_node"] = item.SourceNodeID
 			}
@@ -1175,7 +1375,7 @@ func (s *Server) revlabApplyVersionInheritance(w http.ResponseWriter, r *http.Re
 			}
 			meta["inheritance_score"] = item.MatchScore
 			meta["inheritance_bucket"] = string(item.Bucket)
-			if needsReview {
+			if needsReview || srcStatus == revlabstore.LedgerStatusDraft {
 				meta["needs_review"] = true
 			}
 
@@ -1201,26 +1401,30 @@ func (s *Server) revlabApplyVersionInheritance(w http.ResponseWriter, r *http.Re
 			revlabstore.AppendEntryRevision(&newEntry, revlabstore.ResearchEntryRevision{
 				Action:    "inherited",
 				Actor:     actor,
-				FromState: revlabstore.DeriveLedgerStatus(srcEntry),
+				FromState: srcStatus,
 				ToState:   newStatus,
 				Note:      fmt.Sprintf("inherited from %s entry %s (bucket=%s, score=%.2f)", fromID, srcEntry.ID, item.Bucket, item.MatchScore),
 				Timestamp: time.Now().UTC(),
 			})
 			saved, err := svc.store.UpsertResearchEntryByScope(ctx, projectID, newEntry)
 			if err != nil {
-				writeErr(w, http.StatusInternalServerError, "persist inherited research entry: "+err.Error())
+				failBatch(item, "", "persist inherited research entry: "+err.Error())
 				return
 			}
+			createdEntryIDs = append(createdEntryIDs, saved.ID)
+			existingInheritedEntry[srcEntry.ID] = saved.ID
 			appliedCount++
 			appliedIDs = append(appliedIDs, item.ID)
+			appliedItemRefs[itemKey(item.ID)] = saved.ID
 			results = append(results, revlabInheritanceApplyItemResult{
 				ItemID:       item.ID,
 				ItemType:     item.ItemType,
 				Bucket:       string(item.Bucket),
 				Status:       "applied",
+				TargetRef:    saved.ID,
 				TargetNodeID: item.TargetNodeID,
 				CreatedID:    saved.ID,
-				NeedsReview:  needsReview,
+				NeedsReview:  needsReview || srcStatus == revlabstore.LedgerStatusDraft,
 				LedgerStatus: saved.LedgerStatus,
 			})
 
@@ -1234,6 +1438,25 @@ func (s *Server) revlabApplyVersionInheritance(w http.ResponseWriter, r *http.Re
 					Bucket:   string(item.Bucket),
 					Status:   "skipped",
 					Reason:   "source struct not found",
+				})
+				continue
+			}
+			// P1-06: Do NOT silently overwrite an existing struct with the same ID on toID.
+			if existingSt, exists := existingToStructs[srcStruct.ID]; exists {
+				reason := "conflict: struct with same id already exists on destination target"
+				if prevRef, wasApplied := lookupAppliedRef(item.ID); wasApplied && prevRef == existingSt.ID {
+					reason = "already inherited (idempotent duplicate)"
+				}
+				skippedCount++
+				results = append(results, revlabInheritanceApplyItemResult{
+					ItemID:       item.ID,
+					ItemType:     item.ItemType,
+					Bucket:       string(item.Bucket),
+					Status:       "skipped",
+					TargetRef:    existingSt.ID,
+					TargetNodeID: item.TargetNodeID,
+					CreatedID:    existingSt.ID,
+					Reason:       reason,
 				})
 				continue
 			}
@@ -1265,16 +1488,20 @@ func (s *Server) revlabApplyVersionInheritance(w http.ResponseWriter, r *http.Re
 				Fields:       copiedFields,
 			})
 			if err != nil {
-				writeErr(w, http.StatusInternalServerError, "persist inherited struct: "+err.Error())
+				failBatch(item, srcStruct.ID, "persist inherited struct: "+err.Error())
 				return
 			}
+			createdStructIDs = append(createdStructIDs, saved.ID)
+			existingToStructs[saved.ID] = saved
 			appliedCount++
 			appliedIDs = append(appliedIDs, item.ID)
+			appliedItemRefs[itemKey(item.ID)] = saved.ID
 			results = append(results, revlabInheritanceApplyItemResult{
 				ItemID:       item.ID,
 				ItemType:     item.ItemType,
 				Bucket:       string(item.Bucket),
 				Status:       "applied",
+				TargetRef:    saved.ID,
 				TargetNodeID: item.TargetNodeID,
 				CreatedID:    saved.ID,
 				NeedsReview:  needsReview,
@@ -1292,9 +1519,19 @@ func (s *Server) revlabApplyVersionInheritance(w http.ResponseWriter, r *http.Re
 		}
 	}
 
-	if graphDirty && toGraph != nil {
-		if err := svc.store.SaveCallGraph(ctx, toID, toGraph); err != nil {
-			writeErr(w, http.StatusInternalServerError, "save inherited callgraph: "+err.Error())
+	if len(pendingGraphUpds) > 0 {
+		if err := svc.store.ApplyCallGraphSemanticInheritance(ctx, toID, pendingGraphUpds); err != nil {
+			rollbackBatch()
+			writeJSON(w, http.StatusInternalServerError, map[string]any{
+				"error":          "persist inherited callgraph semantics: " + err.Error(),
+				"rolled_back":    true,
+				"project_id":     projectID,
+				"from_target_id": fromID,
+				"to_target_id":   toID,
+				"applied_count":  0,
+				"skipped_count":  skippedCount,
+				"failed_count":   len(pendingGraphUpds),
+			})
 			return
 		}
 	}
@@ -1304,24 +1541,50 @@ func (s *Server) revlabApplyVersionInheritance(w http.ResponseWriter, r *http.Re
 		LineID:   destLineID,
 		Kind:     "version_inheritance_applied",
 		Title:    fmt.Sprintf("Applied %d inherited research item(s) from %s", appliedCount, fromID),
-		Summary:  fmt.Sprintf("project=%s applied=%d skipped=%d", projectID, appliedCount, skippedCount),
+		Summary:  fmt.Sprintf("project=%s applied=%d skipped=%d failed=%d", projectID, appliedCount, skippedCount, failedCount),
 		Payload: map[string]any{
-			"project_id":     projectID,
-			"from_target_id": fromID,
-			"to_target_id":   toID,
-			"applied_count":  appliedCount,
-			"skipped_count":  skippedCount,
-			"applied_ids":    appliedIDs,
-			"actor":          actor,
+			"project_id":      projectID,
+			"from_target_id":  fromID,
+			"to_target_id":    toID,
+			"applied_count":   appliedCount,
+			"skipped_count":   skippedCount,
+			"failed_count":    failedCount,
+			"applied_ids":     appliedIDs,
+			"idempotency_key": idemKey,
+			"actor":           actor,
 		},
 	})
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	respBody := map[string]any{
 		"project_id":     projectID,
 		"from_target_id": fromID,
 		"to_target_id":   toID,
 		"applied_count":  appliedCount,
 		"skipped_count":  skippedCount,
+		"failed_count":   failedCount,
 		"results":        results,
-	})
+	}
+	if idemKey != "" {
+		respBody["idempotency_key"] = idemKey
+	}
+	rawResp, _ := json.Marshal(respBody)
+
+	svc.inheritanceMu.Lock()
+	if svc.inheritanceApplied == nil {
+		svc.inheritanceApplied = make(map[string]string)
+	}
+	for k, ref := range appliedItemRefs {
+		svc.inheritanceApplied[k] = ref
+	}
+	if fullIdemKey != "" && len(rawResp) > 0 {
+		if svc.inheritanceIdemRes == nil {
+			svc.inheritanceIdemRes = make(map[string][]byte)
+		}
+		svc.inheritanceIdemRes[fullIdemKey] = append(digest[:], rawResp...)
+	}
+	svc.inheritanceMu.Unlock()
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(rawResp)
 }

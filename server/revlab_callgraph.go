@@ -465,6 +465,10 @@ type revlabUpsertRequest struct {
 	Edges   []revlabUpsertEdge      `json:"edges"`
 	Flows   []callgraph.FeatureFlow `json:"flows"`
 	Replace bool                    `json:"replace"`
+
+	// fromAITool is set exclusively by the server's AI tool wrapper
+	// (revlab_callgraph_upsert) and cannot be spoofed via JSON.
+	fromAITool bool
 }
 
 func firstNonEmpty(vals ...string) string {
@@ -560,7 +564,7 @@ func revlabNodeLayerBehavior(n callgraph.Node) (string, string) {
 	return layer, firstNonEmpty(strings.TrimSpace(revlabMetaString(n.Meta, "behavior")), inferred)
 }
 
-func (in revlabUpsertNode) toNode(idx int) (callgraph.Node, error) {
+func (in revlabUpsertNode) toNode(idx int, fromAITool bool) (callgraph.Node, error) {
 	id, err := revlabCleanID(in.ID, "nodes", idx)
 	if err != nil {
 		return callgraph.Node{}, err
@@ -589,26 +593,36 @@ func (in revlabUpsertNode) toNode(idx int) (callgraph.Node, error) {
 	setStr("pseudocode", in.Pseudocode, revlabMaxCodeText)
 	setStr("decompiler", in.Decompiler, 64)
 	setStr("evidence_ref", in.EvidenceRef, revlabMaxShortText)
-	setStr("source", strings.ToLower(strings.TrimSpace(in.Source)), 64)
 	setStr("origin", strings.ToLower(strings.TrimSpace(in.Origin)), 64)
-	if pk := strings.ToLower(strings.TrimSpace(in.ProvenanceKind)); pk != "" {
-		switch pk {
-		case "tool_observed", "ai_inferred", "human_reviewed":
-			n.Meta["provenance_kind"] = pk
+	if fromAITool {
+		// P1-10: AI tool upserts are strictly AI-inferred; an LLM cannot forge
+		// StaticFact, tool_provenance, or human_reviewed merely by sending
+		// string evidence_ref / decompiler / provenance_kind fields.
+		n.Meta["source"] = "ai"
+		n.Meta["provenance_kind"] = "ai_inferred"
+		n.Meta["inferred"] = true
+	} else {
+		setStr("source", strings.ToLower(strings.TrimSpace(in.Source)), 64)
+		if pk := strings.ToLower(strings.TrimSpace(in.ProvenanceKind)); pk != "" {
 			switch pk {
-			case "tool_observed":
-				n.Meta["static_fact"] = true
-			case "ai_inferred":
-				n.Meta["inferred"] = true
-				if _, hasSrc := n.Meta["source"]; !hasSrc {
-					n.Meta["source"] = "ai"
+			case "tool_observed", "ai_inferred", "human_reviewed":
+				n.Meta["provenance_kind"] = pk
+				switch pk {
+				case "tool_observed":
+					n.Meta["tool_provenance"] = "server_tool_observed"
+					n.Meta["static_fact"] = true
+				case "ai_inferred":
+					n.Meta["inferred"] = true
+					if _, hasSrc := n.Meta["source"]; !hasSrc {
+						n.Meta["source"] = "ai"
+					}
+				case "human_reviewed":
+					n.Meta["human_reviewed"] = true
+					n.Meta["symbol_reviewed"] = true
 				}
-			case "human_reviewed":
-				n.Meta["human_reviewed"] = true
-				n.Meta["symbol_reviewed"] = true
+			default:
+				return callgraph.Node{}, revlabErrf(http.StatusBadRequest, "nodes[%d].provenance_kind %q: want tool_observed, ai_inferred, or human_reviewed", idx, in.ProvenanceKind)
 			}
-		default:
-			return callgraph.Node{}, revlabErrf(http.StatusBadRequest, "nodes[%d].provenance_kind %q: want tool_observed, ai_inferred, or human_reviewed", idx, in.ProvenanceKind)
 		}
 	}
 	if in.Label != "" && in.Label != n.Name {
@@ -654,7 +668,7 @@ func (in revlabUpsertNode) toNode(idx int) (callgraph.Node, error) {
 	return n, nil
 }
 
-func (in revlabUpsertEdge) toEdge(idx int) (callgraph.Edge, error) {
+func (in revlabUpsertEdge) toEdge(idx int, fromAITool bool) (callgraph.Edge, error) {
 	src, err := revlabCleanID(firstNonEmpty(in.Source, in.SrcID), "edges", idx)
 	if err != nil {
 		return callgraph.Edge{}, revlabErrf(http.StatusBadRequest, "edges[%d]: source/src_id is required (max %d bytes)", idx, revlabMaxNodeIDLen)
@@ -681,23 +695,31 @@ func (in revlabUpsertEdge) toEdge(idx int) (callgraph.Edge, error) {
 	if ref := strings.TrimSpace(revlabCleanText(in.EvidenceRef, revlabMaxShortText)); ref != "" {
 		setMeta("evidence_ref", ref)
 	}
-	if srcTag := strings.ToLower(strings.TrimSpace(revlabCleanText(in.EdgeSource, 64))); srcTag != "" {
-		setMeta("source", srcTag)
-	}
-	if pk := strings.ToLower(strings.TrimSpace(in.ProvenanceKind)); pk != "" {
-		switch pk {
-		case "tool_observed", "ai_inferred", "human_reviewed":
-			setMeta("provenance_kind", pk)
-			if pk == "tool_observed" {
-				setMeta("static_fact", true)
-			} else if pk == "ai_inferred" {
-				setMeta("inferred", true)
-				if _, ok := meta["source"]; !ok {
-					setMeta("source", "ai")
+	if fromAITool {
+		// P1-10: AI tool edges cannot forge StaticFact via string evidence_ref.
+		setMeta("source", "ai")
+		setMeta("provenance_kind", "ai_inferred")
+		setMeta("inferred", true)
+	} else {
+		if srcTag := strings.ToLower(strings.TrimSpace(revlabCleanText(in.EdgeSource, 64))); srcTag != "" {
+			setMeta("source", srcTag)
+		}
+		if pk := strings.ToLower(strings.TrimSpace(in.ProvenanceKind)); pk != "" {
+			switch pk {
+			case "tool_observed", "ai_inferred", "human_reviewed":
+				setMeta("provenance_kind", pk)
+				if pk == "tool_observed" {
+					setMeta("tool_provenance", "server_tool_observed")
+					setMeta("static_fact", true)
+				} else if pk == "ai_inferred" {
+					setMeta("inferred", true)
+					if _, ok := meta["source"]; !ok {
+						setMeta("source", "ai")
+					}
 				}
+			default:
+				return callgraph.Edge{}, revlabErrf(http.StatusBadRequest, "edges[%d].provenance_kind %q: want tool_observed, ai_inferred, or human_reviewed", idx, in.ProvenanceKind)
 			}
-		default:
-			return callgraph.Edge{}, revlabErrf(http.StatusBadRequest, "edges[%d].provenance_kind %q: want tool_observed, ai_inferred, or human_reviewed", idx, in.ProvenanceKind)
 		}
 	}
 	return callgraph.Edge{
@@ -777,7 +799,7 @@ func (s *Server) revlabUpsertCallGraph(ctx context.Context, targetID string, req
 
 	nodes := make([]callgraph.Node, 0, len(req.Nodes))
 	for i, in := range req.Nodes {
-		n, err := in.toNode(i)
+		n, err := in.toNode(i, req.fromAITool)
 		if err != nil {
 			return nil, err
 		}
@@ -792,7 +814,7 @@ func (s *Server) revlabUpsertCallGraph(ctx context.Context, targetID string, req
 	}
 	edges := make([]callgraph.Edge, 0, len(req.Edges))
 	for i, in := range req.Edges {
-		e, err := in.toEdge(i)
+		e, err := in.toEdge(i, req.fromAITool)
 		if err != nil {
 			return nil, err
 		}
@@ -1040,9 +1062,14 @@ func revlabBuildCallGraphView(g *callgraph.Graph, flows []callgraph.FeatureFlow,
 	if view.Flows == nil {
 		view.Flows = []callgraph.FeatureFlow{}
 	}
-	var dynamicNodes, jniBridges, sinkNodes, dynamicEdges int
+	var dynamicNodes, dynamicVerifiedCount, jniBridges, sinkNodes, dynamicEdges int
 	for _, n := range rawNodes {
-		if f.dynamicOnly && n.HitCount == 0 {
+		isDynVerified := callgraph.IsNodeDynamicVerified(n)
+		// Match total_nodes: coverage describes the snapshot, not the filtered page.
+		if isDynVerified {
+			dynamicVerifiedCount++
+		}
+		if f.dynamicOnly && !isDynVerified {
 			continue
 		}
 		if f.language != "" && f.language != "all" && string(n.Lang) != f.language {
@@ -1056,7 +1083,7 @@ func revlabBuildCallGraphView(g *callgraph.Graph, flows []callgraph.FeatureFlow,
 		}
 		if len(view.Nodes) >= limit {
 			view.Truncated = true
-			break
+			continue
 		}
 		kept[n.ID] = true
 		obj := revlabNodeJSON(n)
@@ -1104,15 +1131,16 @@ func revlabBuildCallGraphView(g *callgraph.Graph, flows []callgraph.FeatureFlow,
 		view.Edges = append(view.Edges, obj)
 	}
 	view.Stats = map[string]any{
-		"total_nodes":    len(rawNodes),
-		"total_edges":    len(rawEdges),
-		"returned_nodes": len(view.Nodes),
-		"returned_edges": len(view.Edges),
-		"dynamic_nodes":  dynamicNodes,
-		"dynamic_edges":  dynamicEdges,
-		"jni_bridges":    jniBridges,
-		"sink_nodes":     sinkNodes,
-		"flows_count":    len(view.Flows),
+		"total_nodes":            len(rawNodes),
+		"total_edges":            len(rawEdges),
+		"returned_nodes":         len(view.Nodes),
+		"returned_edges":         len(view.Edges),
+		"dynamic_nodes":          dynamicNodes,
+		"dynamic_verified_count": dynamicVerifiedCount,
+		"dynamic_edges":          dynamicEdges,
+		"jni_bridges":            jniBridges,
+		"sink_nodes":             sinkNodes,
+		"flows_count":            len(view.Flows),
 	}
 	return view
 }

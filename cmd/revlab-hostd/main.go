@@ -83,6 +83,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("init revlab-hostd: %v", err)
 	}
+	defer srv.Close()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -123,13 +124,23 @@ func main() {
 	select {
 	case <-ctx.Done():
 		log.Printf("[revlab-hostd] shutting down...")
-		shCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = httpSrv.Shutdown(shCtx)
+		shutdownHostdServer(httpSrv, srv, 5*time.Second)
 	case err := <-errCh:
+		srv.Close()
 		if err != nil {
 			log.Fatalf("[revlab-hostd] server error: %v", err)
 		}
+	}
+}
+
+func shutdownHostdServer(httpSrv *http.Server, hostdServer interface{ Close() }, timeout time.Duration) {
+	if httpSrv != nil {
+		shCtx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		_ = httpSrv.Shutdown(shCtx)
+	}
+	if hostdServer != nil {
+		hostdServer.Close()
 	}
 }
 
