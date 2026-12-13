@@ -55,12 +55,16 @@ const (
 // revlabFlowIDPattern keeps flow IDs usable inside entity primary keys and URLs.
 var revlabFlowIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
 
+// revlabCustomSlugRe validates custom edge kinds and research entry kinds.
+var revlabCustomSlugRe = regexp.MustCompile(`^[a-z0-9_]{1,40}$`)
+
 // revlabNodeMetaKeys are the semantic fields stored in Node.Meta and surfaced
 // as top-level keys of every node in the call-graph response.
 var revlabNodeMetaKeys = []string{
 	"semantic_name", "summary", "process_zone",
 	"tags", "pseudocode", "decompiler", "trace_samples", "evidence_links",
 	"class_name", "module_name", "label",
+	"raw_layer", "provenance_kind", "evidence_ref", "source",
 }
 
 // revlabGraphLocks serializes load→merge→save per target inside this process.
@@ -157,7 +161,10 @@ func revlabSubgraphFilterFromQuery(r *http.Request) (callgraph.SubgraphFilter, b
 		}
 		sf.IncludeContextHops = v
 	}
-	active := sf.TaskID > 0 || sf.IntentID > 0 || len(sf.ProtectionCategories) > 0
+	if raw := strings.TrimSpace(q.Get("hide_noise")); raw != "" {
+		sf.HideNoise = strings.EqualFold(raw, "true") || raw == "1"
+	}
+	active := sf.TaskID > 0 || sf.IntentID > 0 || len(sf.ProtectionCategories) > 0 || sf.HideNoise
 	return sf, active, nil
 }
 
@@ -432,17 +439,24 @@ type revlabUpsertNode struct {
 	TraceSamples   json.RawMessage `json:"trace_samples"`
 	EvidenceLinks  json.RawMessage `json:"evidence_links"`
 	HitCount       int64           `json:"hit_count"`
+	ProvenanceKind string          `json:"provenance_kind,omitempty"` // tool_observed | ai_inferred | human_reviewed
+	EvidenceRef    string          `json:"evidence_ref,omitempty"`
+	Source         string          `json:"source,omitempty"`
+	Origin         string          `json:"origin,omitempty"`
 }
 
 type revlabUpsertEdge struct {
-	Source     string `json:"source"`
-	SrcID      string `json:"src_id"`
-	Target     string `json:"target"`
-	DstID      string `json:"dst_id"`
-	Kind       string `json:"kind"`
-	Label      string `json:"label"`
-	HitCount   int64  `json:"hit_count"`
-	SampleArgs string `json:"sample_args"`
+	Source         string `json:"source"`
+	SrcID          string `json:"src_id"`
+	Target         string `json:"target"`
+	DstID          string `json:"dst_id"`
+	Kind           string `json:"kind"`
+	Label          string `json:"label"`
+	HitCount       int64  `json:"hit_count"`
+	SampleArgs     string `json:"sample_args"`
+	ProvenanceKind string `json:"provenance_kind,omitempty"`
+	EvidenceRef    string `json:"evidence_ref,omitempty"`
+	EdgeSource     string `json:"edge_source,omitempty"`
 }
 
 type revlabUpsertRequest struct {
@@ -574,6 +588,29 @@ func (in revlabUpsertNode) toNode(idx int) (callgraph.Node, error) {
 	setStr("process_zone", in.ProcessZone, 128)
 	setStr("pseudocode", in.Pseudocode, revlabMaxCodeText)
 	setStr("decompiler", in.Decompiler, 64)
+	setStr("evidence_ref", in.EvidenceRef, revlabMaxShortText)
+	setStr("source", strings.ToLower(strings.TrimSpace(in.Source)), 64)
+	setStr("origin", strings.ToLower(strings.TrimSpace(in.Origin)), 64)
+	if pk := strings.ToLower(strings.TrimSpace(in.ProvenanceKind)); pk != "" {
+		switch pk {
+		case "tool_observed", "ai_inferred", "human_reviewed":
+			n.Meta["provenance_kind"] = pk
+			switch pk {
+			case "tool_observed":
+				n.Meta["static_fact"] = true
+			case "ai_inferred":
+				n.Meta["inferred"] = true
+				if _, hasSrc := n.Meta["source"]; !hasSrc {
+					n.Meta["source"] = "ai"
+				}
+			case "human_reviewed":
+				n.Meta["human_reviewed"] = true
+				n.Meta["symbol_reviewed"] = true
+			}
+		default:
+			return callgraph.Node{}, revlabErrf(http.StatusBadRequest, "nodes[%d].provenance_kind %q: want tool_observed, ai_inferred, or human_reviewed", idx, in.ProvenanceKind)
+		}
+	}
 	if in.Label != "" && in.Label != n.Name {
 		setStr("label", in.Label, revlabMaxShortText)
 	}
@@ -630,9 +667,38 @@ func (in revlabUpsertEdge) toEdge(idx int) (callgraph.Edge, error) {
 	if kind == "" {
 		kind = callgraph.EdgeStatic
 	}
-	if !kind.Valid() {
+	if !kind.Valid() && !revlabCustomSlugRe.MatchString(string(kind)) {
 		return callgraph.Edge{}, revlabErrf(http.StatusBadRequest,
-			"edges[%d]: unknown kind %q (want static|jni|reflect|dynamic|vm_handler|deobf_recovered|ipc|hook|mem_rw|syscall|network|data_flow)", idx, in.Kind)
+			"edges[%d]: invalid kind %q (want built-in edge kind or custom slug matching ^[a-z0-9_]{1,40}$)", idx, in.Kind)
+	}
+	var meta map[string]any
+	setMeta := func(k string, v any) {
+		if meta == nil {
+			meta = make(map[string]any)
+		}
+		meta[k] = v
+	}
+	if ref := strings.TrimSpace(revlabCleanText(in.EvidenceRef, revlabMaxShortText)); ref != "" {
+		setMeta("evidence_ref", ref)
+	}
+	if srcTag := strings.ToLower(strings.TrimSpace(revlabCleanText(in.EdgeSource, 64))); srcTag != "" {
+		setMeta("source", srcTag)
+	}
+	if pk := strings.ToLower(strings.TrimSpace(in.ProvenanceKind)); pk != "" {
+		switch pk {
+		case "tool_observed", "ai_inferred", "human_reviewed":
+			setMeta("provenance_kind", pk)
+			if pk == "tool_observed" {
+				setMeta("static_fact", true)
+			} else if pk == "ai_inferred" {
+				setMeta("inferred", true)
+				if _, ok := meta["source"]; !ok {
+					setMeta("source", "ai")
+				}
+			}
+		default:
+			return callgraph.Edge{}, revlabErrf(http.StatusBadRequest, "edges[%d].provenance_kind %q: want tool_observed, ai_inferred, or human_reviewed", idx, in.ProvenanceKind)
+		}
 	}
 	return callgraph.Edge{
 		SrcID:      src,
@@ -640,6 +706,7 @@ func (in revlabUpsertEdge) toEdge(idx int) (callgraph.Edge, error) {
 		Kind:       kind,
 		HitCount:   max(0, min(in.HitCount, callgraph.MaxHitCount)),
 		SampleArgs: revlabCleanText(in.SampleArgs, callgraph.MaxHitSampleArgsLen),
+		Meta:       meta,
 	}, nil
 }
 
@@ -783,7 +850,8 @@ func (s *Server) revlabUpsertCallGraph(ctx context.Context, targetID string, req
 	}
 	res.NodesAdded, res.EdgesAdded = g.Merge(nodes, edges)
 	// Resolve aliases after merging so inferred behavior never replaces an
-	// explicit annotation from storage or another update in the same batch.
+	// explicit annotation from storage or another update in the same batch,
+	// while preserving the original custom layer in Meta["raw_layer"].
 	for _, update := range nodes {
 		n, _ := g.Node(update.ID)
 		raw := revlabMetaString(n.Meta, "layer")
@@ -795,6 +863,9 @@ func (s *Server) revlabUpsertCallGraph(ctx context.Context, targetID string, req
 			continue
 		}
 		meta := map[string]any{"layer": layer}
+		if strings.TrimSpace(revlabMetaString(n.Meta, "raw_layer")) == "" {
+			meta["raw_layer"] = raw
+		}
 		if inferred != "" && strings.TrimSpace(revlabMetaString(n.Meta, "behavior")) == "" {
 			meta["behavior"] = inferred
 		}
@@ -914,6 +985,7 @@ func revlabNodeJSON(n callgraph.Node) map[string]any {
 		"is_entry":      revlabMetaBool(n.Meta, "is_entry"),
 		"is_obfuscated": revlabMetaBool(n.Meta, "is_obfuscated"),
 		"layer":         layer,
+		"origin":        callgraph.ClassifyNodeOrigin(&n),
 	}
 	if behavior != "" {
 		obj["behavior"] = behavior
@@ -1265,16 +1337,31 @@ func (s *Server) revlabAnalyzeStatic(ctx context.Context, targetID string, repla
 		metaCopy["static_indicators"] = append([]string(nil), res.Indicators...)
 		target.ObfuscationTags = revlabMergeUniqueStrings(target.ObfuscationTags, res.Indicators)
 		for _, ind := range res.Indicators {
-			low := strings.ToLower(ind)
-			if strings.HasPrefix(low, "packer:") || strings.Contains(low, "packed") {
+			low := strings.ToLower(strings.TrimSpace(ind))
+			// Only mark IsPacked from genuine explicit packer/encryption signatures,
+			// never from weak single tokens like "packed" in URLs or entropy hints.
+			if strings.HasPrefix(low, "packer:") {
+				suffix := strings.TrimSpace(strings.TrimPrefix(low, "packer:"))
+				if suffix != "" && suffix != "none" && suffix != "false" && suffix != "unpacked" {
+					target.IsPacked = true
+				}
+			} else if low == "encrypted:fairplay" {
 				target.IsPacked = true
 			}
-			if strings.Contains(low, "ollvm") || strings.Contains(low, "obfus") || strings.Contains(low, "vmp") {
+			if strings.HasPrefix(low, "obf:") || strings.HasPrefix(low, "obfuscator:") || strings.Contains(low, "ollvm") {
 				target.IsObfuscated = true
 			}
 		}
 	} else {
 		metaCopy["static_indicators"] = []string{}
+	}
+	if revlabMetaString(metaCopy, "arch") == "" && res.Graph != nil {
+		for _, n := range res.Graph.Nodes() {
+			if arch := strings.TrimSpace(revlabMetaString(n.Meta, "arch")); arch != "" {
+				metaCopy["arch"] = arch
+				break
+			}
+		}
 	}
 	if len(res.Modules) > 0 {
 		metaCopy["static_modules"] = append([]string(nil), res.Modules...)

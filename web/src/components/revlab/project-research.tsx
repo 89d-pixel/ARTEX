@@ -87,8 +87,17 @@ const KIND_STYLE: Record<RevlabResearchKind, { icon: LucideIcon; tone: string; d
   },
 };
 
-function kindMeta(kind: RevlabResearchKind): { label: string; hint: string; icon: LucideIcon; tone: string; dot: string } {
-  const base = KIND_STYLE[kind];
+function humanizeResearchKind(raw: string): string {
+  const cleaned = raw.trim().replace(/[_-]+/g, " ");
+  if (!cleaned) return t("Note");
+  return cleaned
+    .split(/\s+/)
+    .map((p) => p[0].toUpperCase() + p.slice(1))
+    .join(" ");
+}
+
+function kindMeta(kind: RevlabResearchKind | string): { label: string; hint: string; icon: LucideIcon; tone: string; dot: string } {
+  const base = KIND_STYLE[kind as RevlabResearchKind];
   switch (kind) {
     case "fact":
       return { ...base, label: t("Fact"), hint: t("Verified observation or finding; attach evidence paths when possible") };
@@ -100,6 +109,14 @@ function kindMeta(kind: RevlabResearchKind): { label: string; hint: string; icon
       return { ...base, label: t("To-do"), hint: t("Next verification step (can be passed directly to an AI task)") };
     case "checkpoint":
       return { ...base, label: t("Checkpoint"), hint: t("Milestone conclusion or cross-validated result") };
+    default:
+      return {
+        icon: NotebookPenIcon,
+        tone: "border-border bg-muted/60 text-foreground",
+        dot: "bg-slate-500",
+        label: humanizeResearchKind(String(kind ?? "")),
+        hint: t("Custom research record"),
+      };
   }
 }
 
@@ -189,7 +206,7 @@ export function ProjectResearch({
   const [sideTab, setSideTab] = React.useState<"detail" | "files">("detail");
   const [compactComposerOpen, setCompactComposerOpen] = React.useState(false);
   const [compactFilesOpen, setCompactFilesOpen] = React.useState(false);
-  const [kindFilter, setKindFilter] = React.useState<RevlabResearchKind | "all">("all");
+  const [kindFilter, setKindFilter] = React.useState<string>("all");
   const [order, setOrder] = React.useState<"desc" | "asc">("desc");
   const [search, setSearch] = React.useState("");
 
@@ -592,17 +609,31 @@ export function ProjectResearch({
     return groups;
   }, [filteredEntries]);
 
-  const kindCounts = React.useMemo(() => {
-    const counts: Record<RevlabResearchKind, number> = {
-      fact: 0,
-      hypothesis: 0,
-      conflict: 0,
-      todo: 0,
-      checkpoint: 0,
-    };
-    for (const e of activeLine?.entries ?? []) counts[e.kind] += 1;
-    return counts;
+  const { kindCounts, presentFilterKinds } = React.useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const e of activeLine?.entries ?? []) {
+      const k = String(e.kind ?? "").trim() || "fact";
+      counts[k] = (counts[k] ?? 0) + 1;
+    }
+    const ordered: string[] = [];
+    const seen = new Set<string>();
+    for (const k of KIND_ORDER) {
+      if ((counts[k] ?? 0) > 0) {
+        ordered.push(k);
+        seen.add(k);
+      }
+    }
+    const extra = Object.keys(counts)
+      .filter((k) => !seen.has(k) && (counts[k] ?? 0) > 0)
+      .sort((a, b) => a.localeCompare(b));
+    return { kindCounts: counts, presentFilterKinds: [...ordered, ...extra] };
   }, [activeLine]);
+
+  React.useEffect(() => {
+    if (kindFilter !== "all" && !(kindCounts[kindFilter] > 0)) {
+      setKindFilter("all");
+    }
+  }, [kindFilter, kindCounts]);
 
   if (loading && !workspace) {
     return (
@@ -743,7 +774,7 @@ export function ProjectResearch({
               >
                 {t("All")} <span className="tabular-nums">{activeLine.entries.length}</span>
               </button>
-              {KIND_ORDER.map((kind) => {
+              {presentFilterKinds.map((kind) => {
                 const km = kindMeta(kind);
                 return (
                   <button
@@ -759,7 +790,7 @@ export function ProjectResearch({
                   >
                     <span className={cn("size-1.5 rounded-full", km.dot)} />
                     {km.label}
-                    <span className="tabular-nums">{kindCounts[kind]}</span>
+                    <span className="tabular-nums">{kindCounts[kind] ?? 0}</span>
                   </button>
                 );
               })}
@@ -1371,7 +1402,7 @@ export function ProjectResearch({
                 >
                   {t("All")} <span className="tabular-nums">{activeLine.entries.length}</span>
                 </button>
-                {KIND_ORDER.map((kind) => {
+                {presentFilterKinds.map((kind) => {
                   const km = kindMeta(kind);
                   return (
                     <button
@@ -1387,7 +1418,7 @@ export function ProjectResearch({
                     >
                       <span className={cn("size-1.5 rounded-full", km.dot)} />
                       {km.label}
-                      <span className="tabular-nums">{kindCounts[kind]}</span>
+                      <span className="tabular-nums">{kindCounts[kind] ?? 0}</span>
                     </button>
                   );
                 })}

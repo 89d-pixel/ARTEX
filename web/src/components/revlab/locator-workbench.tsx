@@ -31,6 +31,7 @@ import {
   locateWatchpointHits,
   runDynamicTrace,
 } from "./api";
+import { isAndroidTarget } from "./device-meta";
 import type {
   RevlabAdapterImportResult,
   RevlabBridgeSyncPreview,
@@ -95,7 +96,58 @@ function parseDiffHits(txt: string, recordedCounts?: Map<string, number>): Array
   }));
 }
 
+function defaultDumpFormatForTarget(target: RevlabTarget): string {
+  const kind = String(target.kind ?? "").toLowerCase();
+  const plat = String(target.platform ?? "").toLowerCase();
+  if (kind === "pe" || kind === "dll" || plat === "windows") return "pe";
+  if (kind === "ipa" || kind === "macho" || kind === "dylib" || plat === "ios" || plat === "macos") return "macho";
+  if (kind === "elf" || kind === "shared_object" || plat === "linux" || plat === "native") return "elf";
+  return "dex";
+}
+
+function defaultPlaceholdersForTarget(target: RevlabTarget): {
+  baselineNode: string;
+  triggeredNodes: string;
+  dumpLabel: string;
+  modulePlaceholder: string;
+} {
+  const kind = String(target.kind ?? "").toLowerCase();
+  const plat = String(target.platform ?? "").toLowerCase();
+  if (kind === "pe" || kind === "dll" || plat === "windows") {
+    return {
+      baselineNode: "pe:target.exe!sub_140001000",
+      triggeredNodes: "pe:target.exe!sub_140001000\npe:module.dll!handle_action",
+      dumpLabel: "unpacked.exe",
+      modulePlaceholder: t("Module (.exe / .dll / .sys)"),
+    };
+  }
+  if (kind === "ipa" || kind === "macho" || kind === "dylib" || plat === "ios" || plat === "macos") {
+    return {
+      baselineNode: "objc:AppController.onAction",
+      triggeredNodes: "objc:AppController.onAction\nnative:AppBinary!handle_action",
+      dumpLabel: "decrypted.macho",
+      modulePlaceholder: t("Module (.dylib / Mach-O)"),
+    };
+  }
+  if (kind === "elf" || kind === "shared_object" || plat === "linux" || plat === "native") {
+    return {
+      baselineNode: "native:libtarget.so!dispatch_event",
+      triggeredNodes: "native:libtarget.so!dispatch_event\nnative:libtarget.so!handle_action",
+      dumpLabel: "dumped.elf",
+      modulePlaceholder: t("Module (.so / ELF)"),
+    };
+  }
+  return {
+    baselineNode: "java:com.example.App.onClick",
+    triggeredNodes: "java:com.example.App.onClick\nnative:libtarget.so!handle_action",
+    dumpLabel: "decrypted.dex",
+    modulePlaceholder: t("Module (.so / .dex)"),
+  };
+}
+
 export function LocatorWorkbench({ target, onJumpNode, onGraphMutated }: LocatorWorkbenchProps) {
+  const isAndroid = isAndroidTarget(target);
+  const placeholders = React.useMemo(() => defaultPlaceholdersForTarget(target), [target]);
   const [mode, setMode] = React.useState<LocatorMode>("diff");
   const [watchSubMode, setWatchSubMode] = React.useState<"watchpoint" | "dump">("watchpoint");
   const [bridgeSubMode, setBridgeSubMode] = React.useState<"bridge" | "adapters">("bridge");
@@ -110,6 +162,8 @@ export function LocatorWorkbench({ target, onJumpNode, onGraphMutated }: Locator
 
   // Packet Backtrace state
   const [pktId, setPktId] = React.useState("");
+  const [pktDirection, setPktDirection] = React.useState<"outbound" | "inbound">("outbound");
+  const [pktProtocol, setPktProtocol] = React.useState("tcp");
   const [pktEndpoint, setPktEndpoint] = React.useState("");
   const [pktFrames, setPktFrames] = React.useState("");
   const [packetResult, setPacketResult] = React.useState<{ matched_node_ids: string[]; added_edges: number } | null>(
@@ -119,6 +173,7 @@ export function LocatorWorkbench({ target, onJumpNode, onGraphMutated }: Locator
   // Watchpoint & Runtime Dump Re-Ingestion state
   const [wpAddr, setWpAddr] = React.useState("");
   const [wpAccess, setWpAccess] = React.useState<"read" | "write" | "exec">("write");
+  const [wpSize, setWpSize] = React.useState<number>(4);
   const [wpFunc, setWpFunc] = React.useState("");
   const [wpModule, setWpModule] = React.useState("");
   const [watchpointResult, setWatchpointResult] = React.useState<{
@@ -127,7 +182,7 @@ export function LocatorWorkbench({ target, onJumpNode, onGraphMutated }: Locator
   } | null>(null);
 
   const [dumpLabel, setDumpLabel] = React.useState("");
-  const [dumpFormat, setDumpFormat] = React.useState("dex");
+  const [dumpFormat, setDumpFormat] = React.useState(() => defaultDumpFormatForTarget(target));
   const [dumpBase64, setDumpBase64] = React.useState("");
   const [dumpResult, setDumpResult] = React.useState<{
     added_nodes: number;
@@ -179,15 +234,17 @@ export function LocatorWorkbench({ target, onJumpNode, onGraphMutated }: Locator
     setWpModule("");
     setWatchpointResult(null);
     setDumpLabel("");
+    setDumpFormat(defaultDumpFormatForTarget(target));
     setDumpBase64("");
     setDumpResult(null);
     setAdapterJson("");
     setAdapterResult(null);
+    setBridgeTool((prev) => (!isAndroidTarget(target) && prev === "jadx" ? "ida" : prev));
     setBridgeScript("");
     setBridgeBundleText("");
     setBridgePreview(null);
     setBusy(false);
-  }, [target.id]);
+  }, [target.id, target.kind, target.platform]);
 
   const recordDiffPhase = async (phase: "baseline" | "triggered") => {
     const reqTargetId = target.id;
@@ -319,8 +376,8 @@ export function LocatorWorkbench({ target, onJumpNode, onGraphMutated }: Locator
         .filter(Boolean);
       const res = await locatePacketBacktrace(reqTargetId, {
         packet_id: pktId.trim() || "pkt-1",
-        direction: "outbound",
-        protocol: "tcp",
+        direction: pktDirection,
+        protocol: pktProtocol,
         endpoint: pktEndpoint.trim(),
         stack_frames: frames,
       });
@@ -353,7 +410,7 @@ export function LocatorWorkbench({ target, onJumpNode, onGraphMutated }: Locator
         {
           address: wpAddr.trim(),
           access: wpAccess,
-          size: 4,
+          size: wpSize,
           function_name: wpFunc.trim(),
           module: wpModule.trim(),
         },
@@ -558,7 +615,7 @@ export function LocatorWorkbench({ target, onJumpNode, onGraphMutated }: Locator
                 rows={3}
                 value={baselineText}
                 onChange={(e) => setBaselineText(e.target.value)}
-                placeholder="java:com.example.App.onClick"
+                placeholder={placeholders.baselineNode}
                 className="w-full min-w-0 font-mono text-xs"
               />
             </div>
@@ -568,7 +625,7 @@ export function LocatorWorkbench({ target, onJumpNode, onGraphMutated }: Locator
                 rows={4}
                 value={triggeredText}
                 onChange={(e) => setTriggeredText(e.target.value)}
-                placeholder={"java:com.example.App.onClick\nnative:libtarget.so!handle_action"}
+                placeholder={placeholders.triggeredNodes}
                 className="w-full min-w-0 font-mono text-xs"
               />
             </div>
@@ -648,6 +705,29 @@ export function LocatorWorkbench({ target, onJumpNode, onGraphMutated }: Locator
                 placeholder="host:port"
                 className="h-8 w-full min-w-0 text-xs"
               />
+              <select
+                aria-label={t("Direction")}
+                value={pktDirection}
+                onChange={(e) => setPktDirection(e.target.value as "outbound" | "inbound")}
+                className="h-8 w-full min-w-0 rounded-md border border-input bg-background px-2 text-xs"
+              >
+                <option value="outbound">{t("Outbound (send)")}</option>
+                <option value="inbound">{t("Inbound (recv)")}</option>
+              </select>
+              <select
+                aria-label={t("Protocol")}
+                value={pktProtocol}
+                onChange={(e) => setPktProtocol(e.target.value)}
+                className="h-8 w-full min-w-0 rounded-md border border-input bg-background px-2 text-xs"
+              >
+                <option value="tcp">TCP</option>
+                <option value="udp">UDP</option>
+                <option value="http">HTTP</option>
+                <option value="https">HTTPS / TLS</option>
+                <option value="ws">WebSocket</option>
+                <option value="quic">QUIC</option>
+                <option value="rpc">RPC</option>
+              </select>
             </div>
             <Textarea
               rows={5}
@@ -730,7 +810,7 @@ export function LocatorWorkbench({ target, onJumpNode, onGraphMutated }: Locator
 
             {watchSubMode === "watchpoint" ? (
               <div className="min-w-0 space-y-2.5">
-                <div className="grid min-w-0 grid-cols-1 gap-2 sm:grid-cols-2">
+                <div className="grid min-w-0 grid-cols-1 gap-2 sm:grid-cols-3">
                   <Input
                     value={wpAddr}
                     onChange={(e) => setWpAddr(e.target.value)}
@@ -738,6 +818,7 @@ export function LocatorWorkbench({ target, onJumpNode, onGraphMutated }: Locator
                     className="h-8 w-full min-w-0 font-mono text-xs"
                   />
                   <select
+                    aria-label={t("Access mode")}
                     value={wpAccess}
                     onChange={(e) => setWpAccess(e.target.value as "read" | "write" | "exec")}
                     className="h-8 w-full min-w-0 rounded-md border border-input bg-background px-2 text-xs"
@@ -746,6 +827,20 @@ export function LocatorWorkbench({ target, onJumpNode, onGraphMutated }: Locator
                     <option value="read">read</option>
                     <option value="exec">exec</option>
                   </select>
+                  <select
+                    aria-label={t("Watchpoint size")}
+                    value={String(wpSize)}
+                    onChange={(e) => setWpSize(Number(e.target.value) || 4)}
+                    className="h-8 w-full min-w-0 rounded-md border border-input bg-background px-2 font-mono text-xs"
+                  >
+                    {[1, 2, 4, 8, 16].map((sz) => (
+                      <option key={sz} value={String(sz)}>
+                        {sz} B
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="grid min-w-0 grid-cols-1 gap-2 sm:grid-cols-2">
                   <Input
                     value={wpFunc}
                     onChange={(e) => setWpFunc(e.target.value)}
@@ -755,7 +850,7 @@ export function LocatorWorkbench({ target, onJumpNode, onGraphMutated }: Locator
                   <Input
                     value={wpModule}
                     onChange={(e) => setWpModule(e.target.value)}
-                    placeholder={t("Module (.so / dll)")}
+                    placeholder={placeholders.modulePlaceholder}
                     className="h-8 w-full min-w-0 text-xs"
                   />
                 </div>
@@ -766,13 +861,13 @@ export function LocatorWorkbench({ target, onJumpNode, onGraphMutated }: Locator
             ) : (
               <div className="min-w-0 space-y-2.5">
                 <div className="font-medium">
-                  {t("Dynamic-to-Static Snapshot Re-Ingestion (Unpacked DEX / SO / Metadata)")}
+                  {t("Dynamic-to-Static Snapshot Re-Ingestion (Unpacked Binary / Runtime Dump)")}
                 </div>
                 <div className="grid min-w-0 grid-cols-1 gap-2 sm:grid-cols-3">
                   <Input
                     value={dumpLabel}
                     onChange={(e) => setDumpLabel(e.target.value)}
-                    placeholder="decrypted.dex"
+                    placeholder={placeholders.dumpLabel}
                     className="h-8 w-full min-w-0 text-xs"
                   />
                   <select
@@ -886,7 +981,9 @@ export function LocatorWorkbench({ target, onJumpNode, onGraphMutated }: Locator
                   bridgeSubMode === "bridge" ? "bg-background text-foreground shadow-xs" : "text-muted-foreground",
                 )}
               >
-                {t("External Tool Bridge (IDA / Ghidra / JADX)")}
+                {isAndroid
+                  ? t("External Tool Bridge (IDA / Ghidra / JADX)")
+                  : t("External Tool Bridge (IDA / Ghidra)")}
               </button>
               <button
                 type="button"
@@ -903,7 +1000,11 @@ export function LocatorWorkbench({ target, onJumpNode, onGraphMutated }: Locator
             {bridgeSubMode === "bridge" ? (
               <div className="min-w-0 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="font-medium">{t("External Tool Bridge (IDA / Ghidra / JADX)")}</span>
+                  <span className="font-medium">
+                    {isAndroid
+                      ? t("External Tool Bridge (IDA / Ghidra / JADX)")
+                      : t("External Tool Bridge (IDA / Ghidra)")}
+                  </span>
                   <select
                     value={bridgeTool}
                     onChange={(e) => setBridgeTool(e.target.value as "ida" | "ghidra" | "jadx")}
@@ -911,7 +1012,7 @@ export function LocatorWorkbench({ target, onJumpNode, onGraphMutated }: Locator
                   >
                     <option value="ida">IDA Pro</option>
                     <option value="ghidra">Ghidra</option>
-                    <option value="jadx">JADX</option>
+                    {isAndroid && <option value="jadx">JADX</option>}
                   </select>
                 </div>
                 <div className="flex flex-wrap gap-1.5">
@@ -982,7 +1083,9 @@ export function LocatorWorkbench({ target, onJumpNode, onGraphMutated }: Locator
             <div className="flex items-center justify-between gap-2">
               <span className="font-medium">
                 {bridgeSubMode === "bridge"
-                  ? t("External Tool Bridge (IDA / Ghidra / JADX)")
+                  ? isAndroid
+                    ? t("External Tool Bridge (IDA / Ghidra / JADX)")
+                    : t("External Tool Bridge (IDA / Ghidra)")
                   : t("Game & Script Runtime Adapters")}
               </span>
               {bridgeSubMode === "bridge" && bridgeScript && (

@@ -6,10 +6,12 @@ import Link from "next/link";
 
 import {
   ActivityIcon,
+  AlertTriangleIcon,
   ArrowRightIcon,
   BinaryIcon,
   CheckIcon,
   CircleDashedIcon,
+  CircleDotIcon,
   Code2Icon,
   FileTextIcon,
   GitBranchIcon,
@@ -17,6 +19,7 @@ import {
   type LucideIcon,
   MonitorPlayIcon,
   PackageCheckIcon,
+  RefreshCwIcon,
   SparklesIcon,
   WaypointsIcon,
 } from "lucide-react";
@@ -24,16 +27,24 @@ import {
 import { t } from "@/i18n";
 import { cn } from "@/lib/utils";
 
+import { isAndroidTarget, isMobileTarget } from "./device-meta";
 import type { LaunchTaskRequest } from "./launch-task-dialog";
 import { isRunningTaskStatus } from "./project-list";
-import type { RevlabDevice, RevlabHost, RevlabProjectTask, RevlabResearchWorkspace, RevlabTarget } from "./types";
+import type {
+  RevlabDevice,
+  RevlabHost,
+  RevlabProjectTask,
+  RevlabProtectionPostureSummary,
+  RevlabResearchWorkspace,
+  RevlabTarget,
+} from "./types";
 
 export type WorkflowSub = "overview" | "code" | "graph" | "screen" | "research" | "tasks" | "report";
 
 /**
  * Signals that only the call graph knows. The page fetches them once per relevant
  * change (project switch, task start/finish, node count change) — never on a timer —
- * so undefined means "not loaded yet", not "zero".
+ * so undefined means "not loaded yet", and error means "fetch failed (retryable)", NEVER "zero".
  */
 export interface WorkflowGraphSignals {
   /** Call-graph methods with hit_count > 0 (Frida / trace write-back). */
@@ -44,16 +55,22 @@ export interface WorkflowGraphSignals {
   crossFlowCount?: number;
   /** Dynamically hit nodes that also carry a semantic (human / AI) name. */
   mappedSymbolCount?: number;
+  /** Protection posture summary if available. */
+  protectionSummary?: RevlabProtectionPostureSummary | null;
   loading?: boolean;
+  /** Non-null when signal fetch failed; never treat as 0. */
+  error?: string | null;
+  onRetry?: () => void;
 }
 
-export type StageState = "done" | "active" | "pending";
+export type StageState = "not_started" | "in_progress" | "partial" | "verified" | "error";
 type StageId = "ingest" | "static" | "dynamic" | "cross" | "report";
 type TaskLane = "static" | "dynamic" | "hybrid";
 
 interface StageAction {
   label: string;
   run: () => void;
+  variant?: "primary" | "retry";
 }
 
 interface Stage {
@@ -63,7 +80,7 @@ interface Stage {
   icon: LucideIcon;
   state: StageState;
   detail: string;
-  /** Amber text for "done but something needs attention" (e.g. sample in, no device). */
+  /** Amber text for "something needs attention" (e.g. mobile sample in, no device). */
   warn?: boolean;
   sub: WorkflowSub;
   action?: StageAction;
@@ -113,27 +130,29 @@ function firstNonEmpty(...values: (string | undefined)[]): string | undefined {
   return values.find((v) => v?.trim());
 }
 
-function stageState(running: boolean, done: boolean): StageState {
-  if (running) return "active";
-  return done ? "done" : "pending";
-}
-
-function environmentText(boundDevice: RevlabDevice | undefined, onlineHosts: number): string {
-  if (boundDevice) return boundDevice.online ? t("Device bound") : t("Bound device offline");
+function environmentText(boundDevice: RevlabDevice | undefined, onlineHosts: number, mobile: boolean): string {
+  if (mobile) {
+    if (boundDevice) return boundDevice.online ? t("Device bound") : t("Bound device offline");
+    return onlineHosts > 0
+      ? t("Hosts online: {count} · No device bound", { count: onlineHosts })
+      : t("No host connected");
+  }
   return onlineHosts > 0
-    ? t("Hosts online: {count} · No device bound", { count: onlineHosts })
+    ? t("Hosts online: {count} · Host toolchain ready", { count: onlineHosts })
     : t("No host connected");
 }
 
 interface Derived {
   stages: Stage[];
-  headline: { text: string; tone: "active" | "done" | "idle" };
+  headline: { text: string; tone: "active" | "verified" | "partial" | "error" | "idle" };
   runningCount: number;
   firstRunningId?: string;
 }
 
 function deriveWorkflow(props: WorkflowPipelineProps): Derived {
   const { project, boundDevice, hosts, tasks, research, graph, onLaunchTask } = props;
+  const mobile = isMobileTarget(project);
+  const android = isAndroidTarget(project);
 
   // ---- running AI tasks by lane ----
   const runningTasks = tasks.filter((task) => isRunningTaskStatus(task.status) && !task.paused);
@@ -145,14 +164,18 @@ function deriveWorkflow(props: WorkflowPipelineProps): Derived {
   const runningCount = runningTasks.length || (serverOnlyRunning ? 1 : 0);
   const firstRunningId = runningTasks[0]?.id ?? (serverOnlyRunning ? project.active_task_id : undefined);
 
-  // ---- static / dynamic facts ----
+  // ---- static / dynamic facts (NEVER treat fetch failure as 0) ----
   const nodeCount = project.node_count ?? 0;
   const edgeCount = project.edge_count ?? 0;
   const flowCount = project.flow_count ?? 0;
   const hasStatic = nodeCount > 0;
-  const dynamicHits = graph?.dynamicHitCount ?? 0;
-  const hasDynamic = dynamicHits > 0;
-  const dynamicHitsText = `${dynamicHits}${graph?.dynamicHitTruncated ? "+" : ""}`;
+  const graphError = graph?.error ?? null;
+  const dynamicHits = graph?.dynamicHitCount;
+  const hasDynamic = typeof dynamicHits === "number" && dynamicHits > 0;
+  const dynamicHitsText =
+    typeof dynamicHits === "number" ? `${dynamicHits}${graph?.dynamicHitTruncated ? "+" : ""}` : "—";
+  const crossFlows = graph?.crossFlowCount ?? 0;
+  const mapped = graph?.mappedSymbolCount ?? 0;
 
   const staticRunning = lanes.has("static");
   const dynamicRunning = lanes.has("dynamic");
@@ -161,51 +184,65 @@ function deriveWorkflow(props: WorkflowPipelineProps): Derived {
 
   // ---- research ----
   const lineCount = research ? research.lines.length : (project.research_line_count ?? 0);
-  const entryCount = research
-    ? research.lines.reduce((sum, line) => sum + line.entries.length, 0)
-    : (project.research_entry_count ?? 0);
+  const allEntries = research ? research.lines.flatMap((l) => l.entries) : [];
+  const entryCount = research ? allEntries.length : (project.research_entry_count ?? 0);
   const checkpointCount = research
-    ? research.lines.reduce((sum, line) => sum + line.entries.filter((e) => e.kind === "checkpoint").length, 0)
+    ? allEntries.filter((e) => e.kind === "checkpoint").length
     : (project.research_checkpoint_count ?? 0);
+  const factCount = research ? allEntries.filter((e) => e.kind === "fact").length : 0;
+  const conflictCount = research ? allEntries.filter((e) => e.kind === "conflict").length : 0;
   const goal = firstNonEmpty(research?.research_goal, project.research_goal);
 
   const launch = (template: LaunchTaskRequest["template"], researchGoal?: string) =>
     onLaunchTask?.({ target: project, researchGoal: researchGoal ?? goal, template });
 
-  // ---- stage 1 ----
+  // ---- stage 1: intake & environment ----
   const onlineHosts = hosts.filter((h) => h.online).length;
   const hasSample = [project.sha256, project.rel_path, project.filename].some(Boolean);
+  const envReady = mobile ? Boolean(boundDevice?.online) : onlineHosts > 0;
+  const ingestState: StageState = !hasSample ? "not_started" : envReady ? "verified" : "partial";
   const ingest: Stage = {
     id: "ingest",
     index: 1,
     title: t("Sample intake and environment readiness"),
     icon: PackageCheckIcon,
-    state: stageState(false, hasSample),
+    state: ingestState,
     detail: hasSample
-      ? t("Sample imported · {environment}", { environment: environmentText(boundDevice, onlineHosts) })
+      ? t("Sample imported · {environment}", { environment: environmentText(boundDevice, onlineHosts, mobile) })
       : t("Waiting for sample upload"),
-    warn: hasSample && !boundDevice?.online,
-    sub: boundDevice ? "screen" : "overview",
+    warn: hasSample && mobile && !boundDevice?.online,
+    sub: mobile && boundDevice ? "screen" : "overview",
   };
 
-  // ---- stage 2 ----
+  // ---- stage 2: static analysis (indexed != verified!) ----
+  const staticVerified = hasStatic && (flowCount > 0 || crossFlows > 0 || mapped > 0);
+  const staticState: StageState = staticRunning
+    ? "in_progress"
+    : staticVerified
+      ? "verified"
+      : hasStatic
+        ? "partial"
+        : "not_started";
   let staticDetail = t("Not started · No static model yet");
-  if (staticRunning)
+  if (staticRunning) {
     staticDetail = hasStatic
       ? t("Running static analysis… Nodes so far: {count}", { count: nodeCount })
       : t("Running static analysis…");
-  else if (hasStatic)
-    staticDetail = t("Completed · Nodes: {nodes} / Flows: {flows} · Call edges: {edges}", {
+  } else if (staticVerified) {
+    staticDetail = t("Indexed {nodes} nodes · {flows} flows · {edges} edges", {
       nodes: nodeCount,
       flows: flowCount,
       edges: edgeCount,
     });
+  } else if (hasStatic) {
+    staticDetail = t("Indexed {nodes} nodes · awaiting cross-validation", { nodes: nodeCount });
+  }
   const staticStage: Stage = {
     id: "static",
     index: 2,
     title: t("Static analysis"),
     icon: BinaryIcon,
-    state: stageState(staticRunning, hasStatic),
+    state: staticState,
     detail: staticDetail,
     sub: hasStatic ? "graph" : "code",
     action:
@@ -214,94 +251,154 @@ function deriveWorkflow(props: WorkflowPipelineProps): Derived {
         : undefined,
   };
 
-  // ---- stage 3 ----
+  // ---- stage 3: dynamic analysis / emulation (platform-aware, error-honest) ----
   const deviceOnline = Boolean(boundDevice?.online);
-  const dynamicLoading = graph?.loading && graph.dynamicHitCount === undefined;
-  let dynamicDetail = deviceOnline
-    ? t("Awaiting capture · Click to open")
-    : t("Awaiting capture · Bind an online device first");
-  if (dynamicRunning)
+  const dynamicEnvReady = mobile ? deviceOnline : onlineHosts > 0;
+  const dynamicLoading = Boolean(graph?.loading && graph.dynamicHitCount === undefined && !graphError);
+  const dynamicVerified = hasDynamic && (crossFlows > 0 || mapped > 0);
+  const dynamicState: StageState = graphError
+    ? "error"
+    : dynamicRunning
+      ? "in_progress"
+      : dynamicVerified
+        ? "verified"
+        : hasDynamic
+          ? "partial"
+          : "not_started";
+  let dynamicDetail = mobile
+    ? deviceOnline
+      ? t("Awaiting capture · Click to open")
+      : t("Awaiting capture · Bind an online device first")
+    : onlineHosts > 0
+      ? t("Awaiting dynamic trace or emulation · Host ready")
+      : t("Awaiting dynamic trace or emulation · Connect a host daemon first");
+  if (graphError) {
+    dynamicDetail = t("Failed to read graph signals (retryable)");
+  } else if (dynamicRunning) {
     dynamicDetail = hasDynamic
       ? t("Running dynamic analysis… Hits: {count}", { count: dynamicHitsText })
       : t("Running dynamic analysis…");
-  else if (dynamicLoading) dynamicDetail = t("Counting runtime hits…");
-  else if (hasDynamic) dynamicDetail = t("Completed · Runtime hits: {count}", { count: dynamicHitsText });
+  } else if (dynamicLoading) {
+    dynamicDetail = t("Counting runtime hits…");
+  } else if (dynamicVerified) {
+    dynamicDetail = t("Verified · {count} runtime hits correlated", { count: dynamicHitsText });
+  } else if (hasDynamic) {
+    dynamicDetail = t("Captured {count} runtime hits · awaiting correlation", { count: dynamicHitsText });
+  }
   const dynamicStage: Stage = {
     id: "dynamic",
     index: 3,
-    title: t("Dynamic analysis"),
+    title: mobile ? t("Dynamic analysis") : t("Dynamic trace & emulation"),
     icon: ActivityIcon,
-    state: stageState(dynamicRunning, hasDynamic),
+    state: dynamicState,
     detail: dynamicDetail,
-    warn: !dynamicRunning && !hasDynamic && !deviceOnline,
-    // The Frida trace button lives in the call graph; without a device the screen tab is where binding happens.
-    sub: deviceOnline ? "graph" : "screen",
+    warn: !graphError && !dynamicRunning && !hasDynamic && !dynamicEnvReady,
+    sub: mobile ? (deviceOnline ? "graph" : "screen") : "graph",
     action:
-      !dynamicRunning && !hasDynamic && hasStatic && deviceOnline && onLaunchTask
-        ? { label: t("Start runtime hooking"), run: () => launch("protocol_crypto") }
-        : undefined,
+      graphError && graph?.onRetry
+        ? { label: t("Retry"), run: graph.onRetry, variant: "retry" }
+        : !graphError && !dynamicRunning && !hasDynamic && hasStatic && dynamicEnvReady && onLaunchTask
+          ? {
+              label: mobile ? t("Start runtime hooking") : t("Start dynamic trace"),
+              run: () => launch(mobile ? "protocol_crypto" : "native_deep"),
+            }
+          : undefined,
   };
 
-  // ---- stage 4 ----
-  const crossDone = hasStatic && hasDynamic;
-  const crossFlows = graph?.crossFlowCount ?? 0;
-  const mapped = graph?.mappedSymbolCount ?? 0;
+  // ---- stage 4: static & dynamic cross-validation (platform-neutral wording) ----
+  const crossReady = hasStatic && hasDynamic;
+  const crossVerified = crossReady && (crossFlows > 0 || mapped > 0);
+  const crossState: StageState = graphError
+    ? "error"
+    : hybridRunning
+      ? "in_progress"
+      : crossVerified
+        ? "verified"
+        : crossReady
+          ? "partial"
+          : "not_started";
   const mappedSuffix = mapped > 0 ? ` · ${t("Symbol mappings: {count}", { count: mapped })}` : "";
   let crossDetail = hasStatic
     ? t("Waiting for runtime hits to cross-validate")
     : t("Static model and runtime hits required");
-  if (hybridRunning) crossDetail = t("Correlating static and dynamic analysis…");
-  else if (crossDone && crossFlows > 0)
-    crossDetail = `${t("Cross-validated")} · ${t("Cross-layer flows: {count}", { count: crossFlows })}${mappedSuffix}`;
-  else if (crossDone)
+  if (graphError) {
+    crossDetail = t("Failed to read graph signals (retryable)");
+  } else if (hybridRunning) {
+    crossDetail = t("Correlating static and dynamic analysis…");
+  } else if (crossVerified && crossFlows > 0) {
+    crossDetail = `${t("Cross-validated")} · ${t("Cross-validated flows: {count}", { count: crossFlows })}${mappedSuffix}`;
+  } else if (crossVerified) {
+    crossDetail = `${t("Cross-validated")}${mappedSuffix}`;
+  } else if (crossReady) {
     crossDetail = `${t("Static and dynamic results ready · Awaiting flow correlation")}${mappedSuffix}`;
-  const crossGoal = `动静态交叉验证：把调用图中被动态命中的方法关联到静态功能链路，补全跨层（Java/JNI/Native）链路与符号语义。${goal ? `\n研究目标：${goal}` : ""}`;
+  }
+  const layerHint = android
+    ? t("Java/JNI/Native cross-layer chains")
+    : t("static and runtime call chains");
+  const crossGoal = `${t("Static and dynamic cross-validation")}: ${t("Correlate dynamically hit methods with static call chains and complete {scope} and symbol semantics.", { scope: layerHint })}${goal ? `\n${t("Research Goal")}: ${goal}` : ""}`;
   const crossStage: Stage = {
     id: "cross",
     index: 4,
-    title: t("Static and dynamic analysis correlation"),
+    title: t("Static & dynamic cross-validation"),
     icon: GitMergeIcon,
-    state: stageState(hybridRunning, crossDone),
+    state: crossState,
     detail: crossDetail,
     sub: "graph",
     action:
-      crossDone && !hybridRunning && crossFlows === 0 && onLaunchTask
-        ? { label: t("Start cross-validation"), run: () => launch("custom", crossGoal) }
-        : undefined,
+      graphError && graph?.onRetry
+        ? { label: t("Retry"), run: graph.onRetry, variant: "retry" }
+        : crossReady && !hybridRunning && !crossVerified && onLaunchTask
+          ? { label: t("Start cross-validation"), run: () => launch("custom", crossGoal) }
+          : undefined,
   };
 
-  // ---- stage 5 ----
+  // ---- stage 5: evidence & report (entryCount > 0 is partial, NOT done!) ----
   const hasEvidence = entryCount > 0;
+  const reportVerified = checkpointCount > 0 && conflictCount === 0;
+  const reportState: StageState = reportVerified ? "verified" : hasEvidence ? "partial" : "not_started";
   const checkpointSuffix = checkpointCount > 0 ? ` · ${t("Checkpoints: {count}", { count: checkpointCount })}` : "";
+  const conflictSuffix = conflictCount > 0 ? ` · ${t("Open conflicts: {count}", { count: conflictCount })}` : "";
+  const reportDetail = reportVerified
+    ? `${t("Verified conclusions: {checkpoints} checkpoints · {entries} evidence items", { checkpoints: checkpointCount, entries: entryCount })}`
+    : hasEvidence
+      ? `${t("Recorded {entries} items · {lines} threads", { entries: entryCount, lines: lineCount })}${factCount > 0 ? ` · ${t("{count} facts", { count: factCount })}` : ""}${checkpointSuffix}${conflictSuffix}`
+      : t("No evidence yet · Click to add research notes");
   const reportStage: Stage = {
     id: "report",
     index: 5,
     title: t("Evidence and consolidated report"),
     icon: FileTextIcon,
-    state: stageState(false, hasEvidence),
-    detail: hasEvidence
-      ? `${t("Evidence items: {entries} · Research threads: {lines}", { entries: entryCount, lines: lineCount })}${checkpointSuffix}`
-      : t("No evidence yet · Click to add research notes"),
-    sub: hasEvidence ? "report" : "research",
+    state: reportState,
+    detail: reportDetail,
+    warn: conflictCount > 0,
+    sub: reportVerified ? "report" : "research",
   };
 
-  // ---- headline: what the operator is doing right now ----
+  // ---- headline: honest current posture ----
   let headline: Derived["headline"];
-  if (hybridRunning) headline = { text: t("Correlating static and dynamic analysis"), tone: "active" };
-  else if (dynamicRunning) headline = { text: t("Running dynamic analysis"), tone: "active" };
-  else if (staticRunning) headline = { text: t("Running static analysis"), tone: "active" };
-  else if (crossDone)
-    headline = {
-      text:
-        entryCount > 0
-          ? t("Static and dynamic analysis correlation complete")
-          : t("Static and dynamic analysis correlation complete, awaiting evidence"),
-      tone: "done",
-    };
-  else if (hasStatic) headline = { text: t("Static model ready, awaiting runtime sampling"), tone: "done" };
-  else if (hasDynamic) headline = { text: t("Runtime hits captured, awaiting static model"), tone: "done" };
-  else if (hasSample) headline = { text: t("Sample ready, waiting for static analysis to start"), tone: "idle" };
-  else headline = { text: t("Waiting for sample upload"), tone: "idle" };
+  if (graphError) {
+    headline = { text: t("Graph signal read failed — retry to verify progress"), tone: "error" };
+  } else if (hybridRunning) {
+    headline = { text: t("Correlating static and dynamic analysis"), tone: "active" };
+  } else if (dynamicRunning) {
+    headline = { text: t("Running dynamic analysis"), tone: "active" };
+  } else if (staticRunning) {
+    headline = { text: t("Running static analysis"), tone: "active" };
+  } else if (crossVerified && reportVerified) {
+    headline = { text: t("Cross-validated and ready for formal delivery"), tone: "verified" };
+  } else if (crossVerified) {
+    headline = { text: t("Cross-validated · awaiting verified checkpoints"), tone: "partial" };
+  } else if (crossReady) {
+    headline = { text: t("Static & dynamic data ready · awaiting correlation"), tone: "partial" };
+  } else if (hasStatic) {
+    headline = { text: t("Static model indexed · awaiting runtime verification"), tone: "partial" };
+  } else if (hasDynamic) {
+    headline = { text: t("Runtime hits captured · awaiting static model"), tone: "partial" };
+  } else if (hasSample) {
+    headline = { text: t("Sample ready, waiting for static analysis to start"), tone: "idle" };
+  } else {
+    headline = { text: t("Waiting for sample upload"), tone: "idle" };
+  }
 
   return {
     stages: [ingest, staticStage, dynamicStage, crossStage, reportStage],
@@ -311,35 +408,66 @@ function deriveWorkflow(props: WorkflowPipelineProps): Derived {
   };
 }
 
-const QUICK_LINKS: { sub: WorkflowSub; label: string; icon: LucideIcon }[] = [
-  { sub: "code", label: t("Code"), icon: Code2Icon },
-  { sub: "graph", label: t("Call graph"), icon: WaypointsIcon },
-  { sub: "screen", label: t("Screen mirroring"), icon: MonitorPlayIcon },
-  { sub: "research", label: t("Research"), icon: GitBranchIcon },
-  { sub: "report", label: t("Report"), icon: FileTextIcon },
-];
+function quickLinks(mobile: boolean): { sub: WorkflowSub; label: string; icon: LucideIcon }[] {
+  const list: { sub: WorkflowSub; label: string; icon: LucideIcon }[] = [
+    { sub: "code", label: t("Code"), icon: Code2Icon },
+    { sub: "graph", label: t("Call graph"), icon: WaypointsIcon },
+  ];
+  if (mobile) {
+    list.push({ sub: "screen", label: t("Screen mirroring"), icon: MonitorPlayIcon });
+  }
+  list.push(
+    { sub: "research", label: t("Research"), icon: GitBranchIcon },
+    { sub: "report", label: t("Report"), icon: FileTextIcon },
+  );
+  return list;
+}
 
-const STATE_LABEL: Record<StageState, string> = {
-  done: t("Completed"),
-  active: t("Analyzing"),
-  pending: t("Awaiting execution"),
-};
+function stateLabel(state: StageState): string {
+  switch (state) {
+    case "verified":
+      return t("Verified");
+    case "in_progress":
+      return t("In progress");
+    case "partial":
+      return t("Partial");
+    case "error":
+      return t("Read failed");
+    case "not_started":
+    default:
+      return t("Not started");
+  }
+}
 
 function StageMarker({ state, index }: { state: StageState; index: number }) {
-  if (state === "done") {
+  if (state === "verified") {
     return (
       <span className="flex size-7 shrink-0 items-center justify-center rounded-full bg-emerald-500 text-white shadow-sm">
         <CheckIcon className="size-4" strokeWidth={3} />
       </span>
     );
   }
-  if (state === "active") {
+  if (state === "in_progress") {
     return (
       <span className="relative flex size-7 shrink-0 items-center justify-center">
         <span className="absolute inline-flex size-full animate-ping rounded-full bg-sky-400/60" />
         <span className="relative flex size-7 items-center justify-center rounded-full bg-sky-500 text-xs font-semibold text-white">
           {index}
         </span>
+      </span>
+    );
+  }
+  if (state === "partial") {
+    return (
+      <span className="flex size-7 shrink-0 items-center justify-center rounded-full border border-amber-500/60 bg-amber-500/15 text-xs font-semibold text-amber-700 dark:text-amber-300">
+        {index}
+      </span>
+    );
+  }
+  if (state === "error") {
+    return (
+      <span className="flex size-7 shrink-0 items-center justify-center rounded-full bg-red-500/15 text-red-600 ring-1 ring-red-500/40 dark:text-red-400">
+        <AlertTriangleIcon className="size-3.5" />
       </span>
     );
   }
@@ -352,21 +480,24 @@ function StageMarker({ state, index }: { state: StageState; index: number }) {
 
 function StageCard({ stage, onOpenSub }: { stage: Stage; onOpenSub: (sub: WorkflowSub) => void }) {
   const Icon = stage.icon;
+  const label = stateLabel(stage.state);
   return (
     <div
       className={cn(
         "group flex h-full flex-col rounded-lg border transition-colors",
-        stage.state === "done" && "border-emerald-500/30 bg-emerald-500/[0.04] dark:bg-emerald-500/[0.06]",
-        stage.state === "active" &&
+        stage.state === "verified" && "border-emerald-500/30 bg-emerald-500/[0.04] dark:bg-emerald-500/[0.06]",
+        stage.state === "in_progress" &&
           "border-sky-500/50 bg-sky-500/[0.06] shadow-[0_0_0_1px_rgba(14,165,233,0.15)] dark:bg-sky-500/10",
-        stage.state === "pending" && "border-dashed bg-muted/20",
+        stage.state === "partial" && "border-amber-500/35 bg-amber-500/[0.04] dark:bg-amber-500/[0.06]",
+        stage.state === "error" && "border-red-500/40 bg-red-500/[0.05] dark:bg-red-500/[0.08]",
+        stage.state === "not_started" && "border-dashed bg-muted/20",
       )}
     >
       <button
         type="button"
         onClick={() => onOpenSub(stage.sub)}
         className="flex flex-1 items-start gap-2.5 rounded-lg p-3 text-left outline-none focus-visible:ring-2 focus-visible:ring-sky-500/50"
-        aria-label={`${stage.title}：${STATE_LABEL[stage.state]}，${stage.detail}`}
+        aria-label={`${stage.title}: ${label}, ${stage.detail}`}
       >
         <StageMarker state={stage.state} index={stage.index} />
         <span className="flex min-w-0 flex-1 flex-col gap-1">
@@ -374,13 +505,18 @@ function StageCard({ stage, onOpenSub }: { stage: Stage; onOpenSub: (sub: Workfl
             <Icon
               className={cn(
                 "size-3.5 shrink-0",
-                stage.state === "done" && "text-emerald-600 dark:text-emerald-400",
-                stage.state === "active" && "text-sky-600 dark:text-sky-400",
-                stage.state === "pending" && "text-muted-foreground",
+                stage.state === "verified" && "text-emerald-600 dark:text-emerald-400",
+                stage.state === "in_progress" && "text-sky-600 dark:text-sky-400",
+                stage.state === "partial" && "text-amber-600 dark:text-amber-400",
+                stage.state === "error" && "text-red-600 dark:text-red-400",
+                stage.state === "not_started" && "text-muted-foreground",
               )}
             />
             <span
-              className={cn("truncate text-[13px] font-semibold", stage.state === "pending" && "text-muted-foreground")}
+              className={cn(
+                "truncate text-[13px] font-semibold",
+                stage.state === "not_started" && "text-muted-foreground",
+              )}
             >
               {stage.title}
             </span>
@@ -388,18 +524,25 @@ function StageCard({ stage, onOpenSub }: { stage: Stage; onOpenSub: (sub: Workfl
           <span
             className={cn(
               "w-fit rounded-full px-1.5 py-px text-[10px] font-medium",
-              stage.state === "done" && "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
-              stage.state === "active" && "bg-sky-500/15 text-sky-700 dark:text-sky-300",
-              stage.state === "pending" && "bg-muted text-muted-foreground",
+              stage.state === "verified" && "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
+              stage.state === "in_progress" && "bg-sky-500/15 text-sky-700 dark:text-sky-300",
+              stage.state === "partial" && "bg-amber-500/15 text-amber-700 dark:text-amber-300",
+              stage.state === "error" && "bg-red-500/15 text-red-700 dark:text-red-300",
+              stage.state === "not_started" && "bg-muted text-muted-foreground",
             )}
           >
-            {STATE_LABEL[stage.state]}
+            {label}
           </span>
           <span
             className={cn(
               "text-[11.5px] leading-snug",
-              stage.warn ? "text-amber-700 dark:text-amber-300" : "text-muted-foreground",
-              stage.state === "active" && "text-sky-700 dark:text-sky-300",
+              stage.state === "error"
+                ? "text-red-700 dark:text-red-300"
+                : stage.warn
+                  ? "text-amber-700 dark:text-amber-300"
+                  : stage.state === "in_progress"
+                    ? "text-sky-700 dark:text-sky-300"
+                    : "text-muted-foreground",
             )}
           >
             {stage.detail}
@@ -412,9 +555,18 @@ function StageCard({ stage, onOpenSub }: { stage: Stage; onOpenSub: (sub: Workfl
           <button
             type="button"
             onClick={stage.action.run}
-            className="inline-flex h-7 w-full items-center justify-center gap-1 rounded-md bg-indigo-600 px-2 text-xs font-medium text-white transition-colors hover:bg-indigo-600/90"
+            className={cn(
+              "inline-flex h-7 w-full items-center justify-center gap-1 rounded-md px-2 text-xs font-medium transition-colors",
+              stage.action.variant === "retry"
+                ? "border border-red-500/40 bg-red-500/10 text-red-700 hover:bg-red-500/15 dark:text-red-300"
+                : "bg-indigo-600 text-white hover:bg-indigo-600/90",
+            )}
           >
-            <SparklesIcon className="size-3" />
+            {stage.action.variant === "retry" ? (
+              <RefreshCwIcon className="size-3" />
+            ) : (
+              <SparklesIcon className="size-3" />
+            )}
             {stage.action.label}
           </button>
         </div>
@@ -424,10 +576,9 @@ function StageCard({ stage, onOpenSub }: { stage: Stage; onOpenSub: (sub: Workfl
 }
 
 function Connector({ from, to }: { from: StageState; to: StageState }) {
-  // Solid green once both ends have progressed; a fading half-line while the next step is still pending.
   let lineClass = "bg-border";
-  if (from === "done" && to !== "pending") lineClass = "bg-emerald-500/70";
-  else if (from !== "pending") lineClass = "bg-gradient-to-r from-emerald-500/60 to-border";
+  if (from === "verified" && to !== "not_started") lineClass = "bg-emerald-500/70";
+  else if (from === "verified" || from === "partial") lineClass = "bg-gradient-to-r from-amber-500/50 to-border";
   return (
     <li aria-hidden className="hidden w-4 shrink-0 items-center lg:flex xl:w-6">
       <div className={cn("h-0.5 w-full rounded-full", lineClass)} />
@@ -444,14 +595,18 @@ function HeadlineIcon({ tone }: { tone: Derived["headline"]["tone"] }) {
       </span>
     );
   }
-  if (tone === "done") return <CheckIcon className="size-4" strokeWidth={3} />;
+  if (tone === "verified") return <CheckIcon className="size-4" strokeWidth={3} />;
+  if (tone === "partial") return <CircleDotIcon className="size-4" />;
+  if (tone === "error") return <AlertTriangleIcon className="size-4" />;
   return <CircleDashedIcon className="size-4" />;
 }
 
 export function WorkflowPipeline(props: WorkflowPipelineProps) {
-  const { onOpenSub } = props;
+  const { onOpenSub, project } = props;
   const { stages, headline, runningCount, firstRunningId } = deriveWorkflow(props);
-  const doneCount = stages.filter((s) => s.state === "done").length;
+  const verifiedCount = stages.filter((s) => s.state === "verified").length;
+  const partialCount = stages.filter((s) => s.state === "partial" || s.state === "in_progress").length;
+  const links = quickLinks(isMobileTarget(project));
 
   return (
     <section className="rounded-xl border bg-card p-4" aria-label={t("Task pipeline")}>
@@ -461,8 +616,10 @@ export function WorkflowPipeline(props: WorkflowPipelineProps) {
             className={cn(
               "inline-flex h-8 items-center gap-2 rounded-full border px-3 text-sm font-semibold",
               headline.tone === "active" && "border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300",
-              headline.tone === "done" &&
+              headline.tone === "verified" &&
                 "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+              headline.tone === "partial" && "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+              headline.tone === "error" && "border-red-500/40 bg-red-500/10 text-red-700 dark:text-red-300",
               headline.tone === "idle" && "bg-muted/40 text-muted-foreground",
             )}
             aria-live="polite"
@@ -471,7 +628,13 @@ export function WorkflowPipeline(props: WorkflowPipelineProps) {
             {headline.text}
           </span>
           <span className="text-xs text-muted-foreground tabular-nums">
-            {t("Task pipeline · {done}/{total} completed", { done: doneCount, total: 5 })}
+            {partialCount > 0
+              ? t("{verified}/{total} verified · {partial} in progress/partial", {
+                  verified: verifiedCount,
+                  total: 5,
+                  partial: partialCount,
+                })
+              : t("{verified}/{total} verified", { verified: verifiedCount, total: 5 })}
           </span>
         </div>
 
@@ -494,7 +657,7 @@ export function WorkflowPipeline(props: WorkflowPipelineProps) {
             {t("AI tasks")}
           </button>
           <span className="mx-0.5 hidden h-4 w-px bg-border sm:inline-block" />
-          {QUICK_LINKS.map(({ sub, label, icon: Icon }) => (
+          {links.map(({ sub, label, icon: Icon }) => (
             <button
               key={sub}
               type="button"
@@ -514,12 +677,12 @@ export function WorkflowPipeline(props: WorkflowPipelineProps) {
         role="progressbar"
         aria-valuemin={0}
         aria-valuemax={5}
-        aria-valuenow={doneCount}
-        aria-label={t("Stage completion")}
+        aria-valuenow={verifiedCount}
+        aria-label={t("Stage verification progress")}
       >
         <div
           className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-sky-500 transition-[width] duration-500"
-          style={{ width: `${(doneCount / 5) * 100}%` }}
+          style={{ width: `${((verifiedCount + partialCount * 0.4) / 5) * 100}%` }}
         />
       </div>
 

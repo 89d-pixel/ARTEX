@@ -59,17 +59,79 @@ export interface NodeAIWorkbenchProps {
   onLaunchNodeAITask?: (prompt: string, title: string) => void;
 }
 
-const NODE_ACTIONS = [
-  { id: "explain", label: "Deep explain" },
-  { id: "rename", label: "Propose rename" },
-  { id: "expand", label: "Expand & resolve gap" },
-  { id: "protection", label: "Protection audit" },
-  { id: "verify", label: "Verification matrix" },
-] as const;
+interface NodeActionDef {
+  id: string;
+  label: string;
+  recommended?: boolean;
+}
+
+function buildAdaptiveNodeActions(node: CallGraphNode, evidence?: RevlabEvidenceFlags, lens?: RevlabTopicLens): NodeActionDef[] {
+  const actions: NodeActionDef[] = [];
+  const lang = String(node.language ?? "").toLowerCase();
+  const beh = String(node.behavior ?? "").toLowerCase();
+  const isNative = lang === "native" || lang === "pe_native" || lang === "asm" || lang === "rust" || lang === "go";
+
+  if (node.is_obfuscated) {
+    actions.push({ id: "deobfuscate", label: "Deobfuscate & recover CFG", recommended: true });
+  }
+  if (beh === "crypto" || beh === "network") {
+    actions.push({ id: "protocol", label: "Recover crypto / protocol schema", recommended: true });
+  }
+  if (isNative && (beh === "memory" || beh === "kernel_driver" || !beh)) {
+    actions.push({ id: "native_struct", label: "Infer native structs & calling convention", recommended: isNative && beh === "memory" });
+  }
+  if (lens === "protection-map" || beh === "hook" || beh === "process") {
+    actions.push({ id: "protection", label: "Protection audit", recommended: true });
+  }
+
+  const base: NodeActionDef[] = [
+    { id: "explain", label: "Deep explain" },
+    { id: "rename", label: "Propose rename" },
+    { id: "expand", label: "Expand & resolve gap", recommended: Boolean(evidence?.inferred || evidence?.conflict) },
+    { id: "protection", label: "Protection audit" },
+    { id: "verify", label: "Verification matrix" },
+  ];
+
+  const seen = new Set(actions.map((a) => a.id));
+  for (const item of base) {
+    if (!seen.has(item.id)) {
+      actions.push(item);
+      seen.add(item.id);
+    }
+  }
+  return actions;
+}
 
 function actionDisplayLabel(actionId: string): string {
-  const found = NODE_ACTIONS.find((a) => a.id === actionId);
-  return found ? t(found.label) : actionId;
+  switch (actionId) {
+    case "deobfuscate":
+      return t("Deobfuscate & recover CFG");
+    case "protocol":
+      return t("Recover crypto / protocol schema");
+    case "native_struct":
+      return t("Infer native structs & calling convention");
+    case "explain":
+      return t("Deep explain");
+    case "rename":
+      return t("Propose rename");
+    case "expand":
+      return t("Expand & resolve gap");
+    case "protection":
+      return t("Protection audit");
+    case "verify":
+      return t("Verification matrix");
+    default:
+      return actionId;
+  }
+}
+
+type VerificationModeGroup = "offline_boundary" | "differential_replay" | "controlled_probe";
+
+function resolveVerificationGroup(mode?: string): VerificationModeGroup {
+  const m = String(mode ?? "").toLowerCase();
+  if (m === "emulate_boundary" || m === "offline_boundary") return "offline_boundary";
+  if (m.startsWith("controlled_")) return "controlled_probe";
+  return "differential_replay";
 }
 
 function egressModeLabel(mode?: string): string {
@@ -163,6 +225,10 @@ export function NodeAIWorkbench({
   onResearchMutated,
   onLaunchNodeAITask,
 }: NodeAIWorkbenchProps) {
+  const nodeActions = React.useMemo(
+    () => buildAdaptiveNodeActions(node, evidence, lens),
+    [node, evidence, lens],
+  );
   const [selectedAction, setSelectedAction] = React.useState<string>("explain");
   const [promptInput, setPromptInput] = React.useState("");
   const [renameDraft, setRenameDraft] = React.useState("");
@@ -174,11 +240,18 @@ export function NodeAIWorkbench({
   const [plans, setPlans] = React.useState<RevlabVerificationPlan[]>([]);
   const [planLoading, setPlanLoading] = React.useState(false);
   const [planTitle, setPlanTitle] = React.useState("");
-  const [planMode, setPlanMode] = React.useState<"read_only" | "controlled_test">("read_only");
-  const [planKind, setPlanKind] = React.useState<RevlabVerificationPlanMode>("differential_readonly");
+  const [planKind, setPlanKind] = React.useState<RevlabVerificationPlanMode>(() => {
+    const lang = String(node.language ?? "").toLowerCase();
+    return lang === "native" || lang === "pe_native" || lang === "asm" ? "emulate_boundary" : "differential_readonly";
+  });
   const [approvalNote, setApprovalNote] = React.useState("");
   const [trialServerStatus, setTrialServerStatus] = React.useState("403");
   const [trialServerRejected, setTrialServerRejected] = React.useState(true);
+  const [trialInputHex, setTrialInputHex] = React.useState("");
+  const [trialArch, setTrialArch] = React.useState(target.arch || "arm64");
+  const [trialExpectedOutput, setTrialExpectedOutput] = React.useState("");
+  const [trialBaselineObs, setTrialBaselineObs] = React.useState("");
+  const [trialMutatedObs, setTrialMutatedObs] = React.useState("");
   const [trialStackMatched, setTrialStackMatched] = React.useState(true);
   const [trialCrashDetected, setTrialCrashDetected] = React.useState(false);
   const [trialProtectionTriggered, setTrialProtectionTriggered] = React.useState(false);
@@ -413,16 +486,29 @@ export function NodeAIWorkbench({
   const handleCreatePlan = async () => {
     setBusy(true);
     try {
+      const group = resolveVerificationGroup(planKind);
+      const matrix =
+        group === "offline_boundary"
+          ? [
+              { case_id: "normal_input", description: "Baseline valid input emulation", arch: trialArch || target.arch || "arm64" },
+              { case_id: "boundary_input", description: "Boundary / malformed hex input emulation", input_hex: trialInputHex.trim() || undefined },
+            ]
+          : group === "differential_replay"
+            ? [
+                { case_id: "baseline", description: "Baseline read-only execution" },
+                { case_id: "mutated_replay", description: "Mutated input differential replay comparison" },
+              ]
+            : [
+                { case_id: "baseline", description: "Normal baseline observation" },
+                { case_id: "boundary", description: "Controlled authority probe & rollback verification" },
+              ];
       await createVerificationPlan(target.id, {
         line_id: activeLine?.id,
         node_id: node.id,
-        title: planTitle.trim() || `${nodeDisplayName} verification`,
+        title: planTitle.trim() || `${nodeDisplayName} ${t("verification")}`,
         mode: planKind,
         test_kind: planKind,
-        test_matrix: [
-          { case_id: "baseline", description: "Normal baseline observation" },
-          { case_id: "boundary", description: "Boundary/authority validation trial" },
-        ],
+        test_matrix: matrix,
       });
       await refreshPlans();
       toast.success(t("Created verification plan"));
@@ -470,23 +556,49 @@ export function NodeAIWorkbench({
   const handleRunCustomTrial = async (plan: RevlabVerificationPlan) => {
     setBusy(true);
     try {
+      const group = resolveVerificationGroup(plan.mode);
       const parsedCode = Number.parseInt(trialServerStatus, 10);
       const code = Number.isFinite(parsedCode) ? parsedCode : 200;
-      const isControlled = (plan.mode || "").startsWith("controlled_");
+      const trialInput: Record<string, unknown> | undefined =
+        group === "offline_boundary"
+          ? {
+              arch: trialArch.trim() || target.arch || "arm64",
+              ...(trialInputHex.trim() ? { input_hex: trialInputHex.trim() } : {}),
+              ...(trialExpectedOutput.trim() ? { expected_output: trialExpectedOutput.trim() } : {}),
+            }
+          : group === "differential_replay"
+            ? {
+                ...(trialBaselineObs.trim() ? { baseline: trialBaselineObs.trim() } : {}),
+                ...(trialMutatedObs.trim() ? { mutated: trialMutatedObs.trim() } : {}),
+              }
+            : undefined;
+      const defaultNote =
+        group === "offline_boundary"
+          ? `Offline boundary emulation (${trialArch || "arm64"})${trialExpectedOutput.trim() ? ` -> ${trialExpectedOutput.trim()}` : ""}`
+          : group === "differential_replay"
+            ? `Differential replay: baseline=[${trialBaselineObs.trim() || "ok"}] vs mutated=[${trialMutatedObs.trim() || "observed"}]`
+            : "Operator-recorded controlled authority probe trial";
+
       await runVerificationPlan(target.id, plan.id, {
-        restore_verified: trialRestoredOk,
+        restore_verified: group === "controlled_probe" ? trialRestoredOk : true,
         trials: [
           {
             case_id: `obs-${Date.now().toString(36)}`,
-            client_outcome: trialCrashDetected ? "crash" : isControlled ? "mutated" : "allowed",
-            server_status: code,
-            server_rejected: trialServerRejected,
+            ...(trialInput ? { input: trialInput } : {}),
+            client_outcome: trialCrashDetected
+              ? "crash"
+              : group === "controlled_probe"
+                ? "mutated"
+                : "allowed",
+            ...(group === "controlled_probe"
+              ? { server_status: code, server_rejected: trialServerRejected }
+              : {}),
             stack_matched: trialStackMatched,
             call_stack: trialStackMatched ? [node.id] : [],
             crash_detected: trialCrashDetected,
             protection_triggered: trialProtectionTriggered,
-            restored_ok: trialRestoredOk,
-            notes: trialNotes.trim() || "Operator-recorded dual-side observation trial",
+            restored_ok: group === "controlled_probe" ? trialRestoredOk : true,
+            notes: trialNotes.trim() || defaultNote,
           },
         ],
       });
@@ -586,9 +698,10 @@ export function NodeAIWorkbench({
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            {NODE_ACTIONS.map((a) => (
+            {nodeActions.map((a) => (
               <SelectItem key={a.id} value={a.id} className="text-xs">
                 {t(a.label)}
+                {a.recommended ? ` · ${t("Recommended")}` : ""}
               </SelectItem>
             ))}
           </SelectContent>
@@ -753,16 +866,13 @@ export function NodeAIWorkbench({
             <div className="flex min-w-0 gap-1">
               <select
                 aria-label={t("Verification mode")}
-                value={planMode}
-                onChange={(e) => {
-                  const m = e.target.value as "read_only" | "controlled_test";
-                  setPlanMode(m);
-                  setPlanKind(m === "controlled_test" ? "controlled_field_test" : "differential_readonly");
-                }}
+                value={planKind}
+                onChange={(e) => setPlanKind(e.target.value as RevlabVerificationPlanMode)}
                 className="h-7 min-w-0 flex-1 rounded-md border border-input bg-background px-2 text-[11px]"
               >
-                <option value="read_only">{t("Read-only differential")}</option>
-                <option value="controlled_test">{t("Controlled test (authorized)")}</option>
+                <option value="emulate_boundary">{t("Offline boundary emulation")}</option>
+                <option value="differential_readonly">{t("Differential replay (read-only)")}</option>
+                <option value="controlled_field_test">{t("Controlled probe (authorized)")}</option>
               </select>
               <Button size="sm" type="button" variant="outline" className="h-7 shrink-0 px-2 text-[11px]" disabled={busy} onClick={handleCreatePlan}>
                 {t("Create plan")}
@@ -852,99 +962,158 @@ export function NodeAIWorkbench({
                           </Button>
                         </>
                       )}
-                      {canExecute && (
-                        <div className="w-full space-y-1.5 border-t border-border/50 pt-1.5">
-                          <div className="grid grid-cols-2 gap-1.5 text-[10px]">
-                            <Input
-                              value={trialServerStatus}
-                              onChange={(e) => setTrialServerStatus(e.target.value)}
-                              placeholder="HTTP 403/200"
-                              className="h-6 text-[10px]"
-                            />
-                            <Input
-                              value={trialNotes}
-                              onChange={(e) => setTrialNotes(e.target.value)}
-                              placeholder={t("Observation notes...")}
-                              className="h-6 text-[10px]"
-                            />
+                      {canExecute && (() => {
+                        const group = resolveVerificationGroup(p.mode);
+                        return (
+                          <div className="w-full space-y-1.5 border-t border-border/50 pt-1.5">
+                            {group === "offline_boundary" && (
+                              <div className="grid grid-cols-2 gap-1.5 text-[10px]">
+                                <Input
+                                  value={trialInputHex}
+                                  onChange={(e) => setTrialInputHex(e.target.value)}
+                                  placeholder={t("Input hex (e.g. deadbeef00)")}
+                                  className="h-6 font-mono text-[10px]"
+                                />
+                                <Input
+                                  value={trialArch}
+                                  onChange={(e) => setTrialArch(e.target.value)}
+                                  placeholder={t("Arch (arm64 / x86_64)")}
+                                  className="h-6 font-mono text-[10px]"
+                                />
+                                <Input
+                                  value={trialExpectedOutput}
+                                  onChange={(e) => setTrialExpectedOutput(e.target.value)}
+                                  placeholder={t("Expected output / return value")}
+                                  className="col-span-2 h-6 text-[10px]"
+                                />
+                              </div>
+                            )}
+                            {group === "differential_replay" && (
+                              <div className="grid grid-cols-2 gap-1.5 text-[10px]">
+                                <Input
+                                  value={trialBaselineObs}
+                                  onChange={(e) => setTrialBaselineObs(e.target.value)}
+                                  placeholder={t("Baseline outcome...")}
+                                  className="h-6 text-[10px]"
+                                />
+                                <Input
+                                  value={trialMutatedObs}
+                                  onChange={(e) => setTrialMutatedObs(e.target.value)}
+                                  placeholder={t("Mutated outcome...")}
+                                  className="h-6 text-[10px]"
+                                />
+                              </div>
+                            )}
+                            {group === "controlled_probe" && (
+                              <div className="grid grid-cols-2 gap-1.5 text-[10px]">
+                                <Input
+                                  value={trialServerStatus}
+                                  onChange={(e) => setTrialServerStatus(e.target.value)}
+                                  placeholder={t("RPC / HTTP status (e.g. 403 / 200)")}
+                                  className="h-6 text-[10px]"
+                                />
+                                <Input
+                                  value={trialNotes}
+                                  onChange={(e) => setTrialNotes(e.target.value)}
+                                  placeholder={t("Observation notes...")}
+                                  className="h-6 text-[10px]"
+                                />
+                              </div>
+                            )}
+                            {group !== "controlled_probe" && (
+                              <Input
+                                value={trialNotes}
+                                onChange={(e) => setTrialNotes(e.target.value)}
+                                placeholder={t("Observation notes...")}
+                                className="h-6 text-[10px]"
+                              />
+                            )}
+                            <div className="flex flex-wrap gap-x-2 gap-y-1 text-[10px] text-muted-foreground">
+                              <label className="flex items-center gap-1">
+                                <input
+                                  type="checkbox"
+                                  checked={trialStackMatched}
+                                  onChange={(e) => setTrialStackMatched(e.target.checked)}
+                                />
+                                {t("Stack matched (R11)")}
+                              </label>
+                              {group === "controlled_probe" && (
+                                <label className="flex items-center gap-1">
+                                  <input
+                                    type="checkbox"
+                                    checked={trialServerRejected}
+                                    onChange={(e) => setTrialServerRejected(e.target.checked)}
+                                  />
+                                  {t("Server rejected")}
+                                </label>
+                              )}
+                              <label className="flex items-center gap-1">
+                                <input
+                                  type="checkbox"
+                                  checked={trialCrashDetected}
+                                  onChange={(e) => setTrialCrashDetected(e.target.checked)}
+                                />
+                                {t("Crash")}
+                              </label>
+                              <label className="flex items-center gap-1">
+                                <input
+                                  type="checkbox"
+                                  checked={trialProtectionTriggered}
+                                  onChange={(e) => setTrialProtectionTriggered(e.target.checked)}
+                                />
+                                {t("Protection")}
+                              </label>
+                              {group === "controlled_probe" && (
+                                <label className="flex items-center gap-1">
+                                  <input
+                                    type="checkbox"
+                                    checked={trialRestoredOk}
+                                    onChange={(e) => setTrialRestoredOk(e.target.checked)}
+                                  />
+                                  {t("Restored OK")}
+                                </label>
+                              )}
+                            </div>
+                            <div className="flex flex-wrap gap-1">
+                              <Button
+                                size="sm"
+                                type="button"
+                                className="h-6 gap-1 px-2 text-[10px]"
+                                disabled={busy}
+                                onClick={() => handleRunCustomTrial(p)}
+                              >
+                                <PlayIcon className="size-3" />
+                                {t("Record & Evaluate Trial")}
+                              </Button>
+                              {group === "controlled_probe" && (
+                                <>
+                                  <Button
+                                    size="sm"
+                                    type="button"
+                                    variant="outline"
+                                    className="h-6 px-2 text-[10px]"
+                                    disabled={busy}
+                                    onClick={() => handleRunPlan(p, true)}
+                                  >
+                                    {t("Eval: Server rejected")}
+                                  </Button>
+                                  <Button
+                                    size="sm"
+                                    type="button"
+                                    variant="destructive"
+                                    className="h-6 gap-1 px-2 text-[10px]"
+                                    disabled={busy}
+                                    onClick={() => handleRunPlan(p, false)}
+                                  >
+                                    <ShieldAlertIcon className="size-3" />
+                                    {t("Eval: Server accepted")}
+                                  </Button>
+                                </>
+                              )}
+                            </div>
                           </div>
-                          <div className="flex flex-wrap gap-x-2 gap-y-1 text-[10px] text-muted-foreground">
-                            <label className="flex items-center gap-1">
-                              <input
-                                type="checkbox"
-                                checked={trialStackMatched}
-                                onChange={(e) => setTrialStackMatched(e.target.checked)}
-                              />
-                              {t("Stack matched (R11)")}
-                            </label>
-                            <label className="flex items-center gap-1">
-                              <input
-                                type="checkbox"
-                                checked={trialServerRejected}
-                                onChange={(e) => setTrialServerRejected(e.target.checked)}
-                              />
-                              {t("Server rejected")}
-                            </label>
-                            <label className="flex items-center gap-1">
-                              <input
-                                type="checkbox"
-                                checked={trialCrashDetected}
-                                onChange={(e) => setTrialCrashDetected(e.target.checked)}
-                              />
-                              {t("Crash")}
-                            </label>
-                            <label className="flex items-center gap-1">
-                              <input
-                                type="checkbox"
-                                checked={trialProtectionTriggered}
-                                onChange={(e) => setTrialProtectionTriggered(e.target.checked)}
-                              />
-                              {t("Protection")}
-                            </label>
-                            <label className="flex items-center gap-1">
-                              <input
-                                type="checkbox"
-                                checked={trialRestoredOk}
-                                onChange={(e) => setTrialRestoredOk(e.target.checked)}
-                              />
-                              {t("Restored OK")}
-                            </label>
-                          </div>
-                          <div className="flex flex-wrap gap-1">
-                            <Button
-                              size="sm"
-                              type="button"
-                              className="h-6 gap-1 px-2 text-[10px]"
-                              disabled={busy}
-                              onClick={() => handleRunCustomTrial(p)}
-                            >
-                              <PlayIcon className="size-3" />
-                              {t("Record & Evaluate Trial")}
-                            </Button>
-                            <Button
-                              size="sm"
-                              type="button"
-                              variant="outline"
-                              className="h-6 px-2 text-[10px]"
-                              disabled={busy}
-                              onClick={() => handleRunPlan(p, true)}
-                            >
-                              {t("Eval: Server rejected")}
-                            </Button>
-                            <Button
-                              size="sm"
-                              type="button"
-                              variant="destructive"
-                              className="h-6 gap-1 px-2 text-[10px]"
-                              disabled={busy}
-                              onClick={() => handleRunPlan(p, false)}
-                            >
-                              <ShieldAlertIcon className="size-3" />
-                              {t("Eval: Server accepted")}
-                            </Button>
-                          </div>
-                        </div>
-                      )}
+                        );
+                      })()}
                     </div>
                   )}
                 </div>

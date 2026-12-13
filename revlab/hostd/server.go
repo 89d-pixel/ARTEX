@@ -64,6 +64,11 @@ type Server struct {
 	// a double click cannot launch the same AVD twice or race stop vs start.
 	emuMu       sync.Mutex
 	emuInflight map[string]bool
+
+	// cacheLocks serializes concurrent IDA/Ghidra runs targeting the same
+	// persistent decompiler cache key (<tool>-<sha256_prefix>).
+	cacheMu    sync.Mutex
+	cacheLocks map[string]*sync.Mutex
 }
 
 // NewServer initializes a hostd Server, creates its workspace root, runs an
@@ -109,6 +114,7 @@ func NewServer(cfg Config) (*Server, error) {
 		screenshotSem: make(chan struct{}, cfg.MaxConcurrentScreenshots),
 		mux:           http.NewServeMux(),
 		sessions:      make(map[string]time.Time),
+		cacheLocks:    make(map[string]*sync.Mutex),
 	}
 
 	probeCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)

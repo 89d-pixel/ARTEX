@@ -609,6 +609,8 @@ func (s *Server) seedOrchestrationTools() {
 		}
 		if t.Name() == "revlab_callgraph_analyze_static" ||
 			t.Name() == "revlab_callgraph_summary" ||
+			t.Name() == "revlab_callgraph_search" ||
+			t.Name() == "revlab_node_get" ||
 			t.Name() == "revlab_callgraph_upsert" ||
 			t.Name() == "revlab_callgraph_paths" ||
 			t.Name() == "revlab_research_append" ||
@@ -1155,11 +1157,17 @@ func (s *Server) seedTaskCredentialBindings() {
 // existing PostgreSQL databases receive the bindings automatically on restart
 // without overriding explicit user unbinds later.
 func (s *Server) seedRevlabWorkbenchToolBindings() {
-	const flag = "revlab_workbench_tool_bindings_v1"
+	const flag = "revlab_workbench_tool_bindings_v2"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
-	keys := []string{"revlab_callgraph_summary", "revlab_struct_upsert", "revlab_structs_query"}
+	keys := []string{
+		"revlab_callgraph_summary",
+		"revlab_callgraph_search",
+		"revlab_node_get",
+		"revlab_struct_upsert",
+		"revlab_structs_query",
+	}
 	for _, agentKey := range []string{"auto", "planner", "worker", "pentest"} {
 		if err := s.m.pg.AddAgentToToolBinding(agentKey, keys); err != nil {
 			log.Printf("[%s] revlab workbench tool binding failed: %v", agentKey, err)

@@ -3361,8 +3361,7 @@ func revlabBuildLaunchSpec(t revlabstore.TargetRecord, name, desc, goal, rel, de
 
 	goal = revlabCleanText(strings.TrimSpace(goal), revlabMaxTaskGoalBytes)
 	if goal == "" {
-		goal = fmt.Sprintf("对 RevLab 样本 %s（target_id: %s，任务内路径 %s）完成静态与动态逆向分析：梳理入口、JNI/native 桥接和敏感行为 sink，"+
-			"把语义命名与功能切片回写到调用图，并整理关键发现与证据。", label, t.ID, rel)
+		goal = revlabDefaultAnalysisGoal(t, label, rel)
 	}
 	// Sample analysis has no network target; without the marker the goal
 	// gate rejects it (or workers get dispatched at an unrelated host).
@@ -3370,6 +3369,26 @@ func revlabBuildLaunchSpec(t revlabstore.TargetRecord, name, desc, goal, rel, de
 		goal += " [targetless]"
 	}
 	return revlabTaskSpec{Name: name, Description: b.String(), Goal: goal}
+}
+
+func revlabDefaultAnalysisGoal(t revlabstore.TargetRecord, label, rel string) string {
+	kind := strings.ToLower(strings.TrimSpace(string(t.Kind)))
+	plat := strings.ToLower(strings.TrimSpace(string(t.Platform)))
+	ext := strings.ToLower(path.Ext(rel))
+	switch {
+	case kind == "apk" || kind == "dex" || plat == "android" || ext == ".apk" || ext == ".dex":
+		return fmt.Sprintf("对 Android 样本 %s（target_id: %s，任务内路径 %s）完成静态与动态逆向分析：梳理应用入口、Java/Kotlin 逻辑、JNI/native 桥接和敏感行为 sink，把语义命名与功能切片回写到调用图，并整理关键发现与证据。", label, t.ID, rel)
+	case kind == "pe" || kind == "exe" || kind == "dll" || kind == "sys" || plat == "windows" || ext == ".exe" || ext == ".dll" || ext == ".sys":
+		return fmt.Sprintf("对 Windows PE 样本 %s（target_id: %s，任务内路径 %s）完成逆向分析：梳理入口点（WinMain/DllMain/TLS 回调）、导入/导出函数、核心业务与协议逻辑及敏感 Windows API sink，把语义命名与功能切片回写到调用图，并整理关键发现与证据。", label, t.ID, rel)
+	case kind == "ipa" || kind == "macho" || kind == "dylib" || plat == "ios" || plat == "macos" || ext == ".ipa" || ext == ".dylib":
+		return fmt.Sprintf("对 Apple Mach-O/IPA 样本 %s（target_id: %s，任务内路径 %s）完成逆向分析：梳理应用启动入口、ObjC/Swift 方法分发、导出符号和敏感系统框架调用 sink，把语义命名与功能切片回写到调用图，并整理关键发现与证据。", label, t.ID, rel)
+	case kind == "firmware" || plat == "firmware" || plat == "embedded" || ext == ".bin" || ext == ".img" || ext == ".fw" || ext == ".hex":
+		return fmt.Sprintf("对固件样本 %s（target_id: %s，任务内路径 %s）完成逆向分析：梳理向量表/复位入口、内存与外设映射、协议解析函数及关键控制路径，把语义命名与功能切片回写到调用图，并整理关键发现与证据。", label, t.ID, rel)
+	case kind == "elf" || kind == "so" || plat == "linux" || ext == ".so" || ext == ".elf":
+		return fmt.Sprintf("对 ELF 样本 %s（target_id: %s，任务内路径 %s）完成逆向分析：梳理入口点（_start/.init_array/main）、动态导入/导出符号、核心函数逻辑与敏感系统调用 sink，把语义命名与功能切片回写到调用图，并整理关键发现与证据。", label, t.ID, rel)
+	default:
+		return fmt.Sprintf("对 RevLab 样本 %s（target_id: %s，任务内路径 %s）完成逆向分析：梳理入口点、核心调用链和敏感行为 sink，把语义命名与功能切片回写到调用图，并整理关键发现与证据。", label, t.ID, rel)
+	}
 }
 
 // revlabLaunchSeedText extracts only an explicit http(s):// web target URL from

@@ -390,7 +390,7 @@ func (s *Server) revlabRunVerification(w http.ResponseWriter, r *http.Request) {
 
 	// Step 2: Execute outside the store lock.
 	if plan.Mode == "emulate_boundary" && len(req.Trials) == 0 {
-		if err := s.executeBoundaryEmulation(ctx, svc, &plan, req.HostID, req.Arch, req.CodeHex, req.EntryAddr, req.Inputs, req.MaxSteps, req.TimeoutMs); err != nil {
+		if err := s.executeBoundaryEmulation(ctx, svc, t, &plan, req.HostID, req.Arch, req.CodeHex, req.EntryAddr, req.Inputs, req.MaxSteps, req.TimeoutMs); err != nil {
 			plan.Status = "failed"
 			plan.Verdict = "inconclusive"
 			plan.Results = map[string]any{
@@ -439,9 +439,50 @@ func (s *Server) revlabRunVerification(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, saved)
 }
 
+func revlabNormalizeEmulationArch(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	s = strings.TrimPrefix(s, "em_")
+	s = strings.TrimPrefix(s, "cpu")
+	switch {
+	case s == "x86_64" || s == "amd64" || s == "x64":
+		return "x86_64"
+	case s == "x86" || s == "i386" || s == "386" || s == "i686":
+		return "x86"
+	case s == "arm64" || s == "aarch64" || s == "arm64e":
+		return "arm64"
+	case s == "arm" || s == "armnt" || s == "armv7" || s == "armeabi" || s == "armeabi-v7a" || s == "thumb":
+		return "arm"
+	case strings.HasPrefix(s, "mips64"):
+		return "mips64"
+	case strings.HasPrefix(s, "mips"):
+		return "mips"
+	case strings.HasPrefix(s, "riscv64"):
+		return "riscv64"
+	case strings.HasPrefix(s, "riscv"):
+		return "riscv32"
+	default:
+		return ""
+	}
+}
+
+func revlabInferDefaultEmulationArch(t revlabstore.TargetRecord) string {
+	for _, key := range []string{"arch", "static_arch", "cpu_arch", "abi"} {
+		if norm := revlabNormalizeEmulationArch(revlabMetaString(t.Meta, key)); norm != "" {
+			return norm
+		}
+	}
+	kind := strings.ToLower(strings.TrimSpace(string(t.Kind)))
+	plat := strings.ToLower(strings.TrimSpace(string(t.Platform)))
+	if kind == "pe" || kind == "exe" || kind == "dll" || kind == "sys" || plat == "windows" {
+		return "x86_64"
+	}
+	return "arm64"
+}
+
 func (s *Server) executeBoundaryEmulation(
 	ctx context.Context,
 	svc *revlabService,
+	t revlabstore.TargetRecord,
 	plan *revlabstore.VerificationPlan,
 	hostID, arch, codeHex, entryAddr string,
 	inputs []map[string]any,
@@ -503,7 +544,7 @@ func (s *Server) executeBoundaryEmulation(
 	}
 
 	if strings.TrimSpace(arch) == "" {
-		arch = "arm64"
+		arch = revlabInferDefaultEmulationArch(t)
 	}
 	if maxSteps <= 0 {
 		maxSteps = 10000

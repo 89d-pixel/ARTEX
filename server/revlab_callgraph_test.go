@@ -527,7 +527,7 @@ func TestRevlabCallGraphUpsertMerge(t *testing.T) {
 			{"node without id", base + "/upsert", map[string]any{"nodes": []map[string]any{{"symbol": "x"}}}, http.StatusBadRequest},
 			{"node id too long", base + "/upsert", map[string]any{"nodes": []map[string]any{{"id": strings.Repeat("a", revlabMaxNodeIDLen+1)}}}, http.StatusBadRequest},
 			{"edge without target", base + "/upsert", map[string]any{"edges": []map[string]any{{"source": "a"}}}, http.StatusBadRequest},
-			{"edge bad kind", base + "/upsert", map[string]any{"edges": []map[string]any{{"source": "a", "target": "b", "kind": "teleport"}}}, http.StatusBadRequest},
+			{"edge bad kind", base + "/upsert", map[string]any{"edges": []map[string]any{{"source": "a", "target": "b", "kind": "bad kind!"}}}, http.StatusBadRequest},
 			{"flow bad id", base + "/upsert", map[string]any{"flows": []map[string]any{{"id": "../x", "title": "t"}}}, http.StatusBadRequest},
 			{"bad evidence json type ok but huge", base + "/upsert", map[string]any{"nodes": []map[string]any{{"id": "n", "trace_samples": strings.Repeat("x", revlabMaxFreeformBytes+10)}}}, http.StatusRequestEntityTooLarge},
 			{"too many nodes", base + "/upsert", map[string]any{"nodes": make([]map[string]any, revlabMaxUpsertNodes+1)}, http.StatusRequestEntityTooLarge},

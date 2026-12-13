@@ -41,6 +41,13 @@ var (
 	}
 )
 
+func revlabIsValidResearchKind(kind string) bool {
+	if revlabValidResearchKinds[kind] {
+		return true
+	}
+	return revlabCustomSlugRe.MatchString(kind)
+}
+
 type revlabResearchLineDTO struct {
 	ID        string                            `json:"id"`
 	TargetID  string                            `json:"target_id"`
@@ -426,11 +433,11 @@ func (s *Server) revlabCreateResearchEntry(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusBadRequest, "invalid research entry JSON: "+err.Error())
 		return
 	}
-	kind := strings.TrimSpace(req.Kind)
+	kind := strings.ToLower(strings.TrimSpace(req.Kind))
 	if kind == "" {
 		kind = "fact"
 	}
-	if !revlabValidResearchKinds[kind] {
+	if !revlabIsValidResearchKind(kind) {
 		writeErr(w, http.StatusBadRequest, "invalid research entry kind")
 		return
 	}
@@ -514,8 +521,8 @@ func (s *Server) revlabUpdateResearchEntry(w http.ResponseWriter, r *http.Reques
 		existing.LineID = targetLine
 	}
 	if req.Kind != nil {
-		kind := strings.TrimSpace(*req.Kind)
-		if !revlabValidResearchKinds[kind] {
+		kind := strings.ToLower(strings.TrimSpace(*req.Kind))
+		if !revlabIsValidResearchKind(kind) {
 			writeErr(w, http.StatusBadRequest, "invalid research entry kind")
 			return
 		}
@@ -677,8 +684,8 @@ func (s *Server) revlabImportResearch(w http.ResponseWriter, r *http.Request) {
 		importedLines++
 
 		for _, e := range l.Entries {
-			kind := strings.TrimSpace(e.Kind)
-			if !revlabValidResearchKinds[kind] {
+			kind := strings.ToLower(strings.TrimSpace(e.Kind))
+			if !revlabIsValidResearchKind(kind) {
 				kind = "fact"
 			}
 			eTitle := revlabCleanText(strings.TrimSpace(e.Title), revlabMaxResearchTitleBytes)

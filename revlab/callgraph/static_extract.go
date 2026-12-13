@@ -36,6 +36,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -239,7 +240,11 @@ func skeletonNode(id, name string, lang MethodLang, pkg string, layer NodeLayer,
 	for k, v := range extra {
 		meta[k] = v
 	}
-	return Node{ID: id, Name: name, Lang: lang, Pkg: pkg, Meta: meta}
+	n := Node{ID: id, Name: name, Lang: lang, Pkg: pkg, Meta: meta}
+	if _, hasOrigin := meta["origin"]; !hasOrigin {
+		meta["origin"] = ClassifyNodeOrigin(&n)
+	}
+	return n
 }
 
 func zoneForLayer(l NodeLayer) string {
@@ -610,21 +615,83 @@ func scanPrintable(data []byte, minLen int, wide bool, fn func(string)) {
 // Binary parsing (ELF / PE / Mach-O) into a common shape
 // ---------------------------------------------------------------------------
 
+type sectionInfo struct {
+	Name    string  `json:"name"`
+	Size    uint64  `json:"size"`
+	Entropy float64 `json:"entropy"`
+	RWX     bool    `json:"rwx,omitempty"`
+}
+
 type binaryInfo struct {
-	format      string // elf / pe / macho
-	arch        string
-	lang        MethodLang
-	fileType    string // shared_object / executable / dll / dylib ...
-	entry       string
-	imports     []string
-	libraries   []string
-	exports     []string
-	strHits     []stringHit
-	machO       bool
-	isCLR       bool
-	objcClasses []string
-	swift       bool
-	notes       []string // indicators (packers, encryption, frameworks)
+	format         string // elf / pe / macho
+	arch           string
+	lang           MethodLang
+	fileType       string // shared_object / executable / dll / dylib ...
+	entry          string
+	imports        []string
+	libraries      []string
+	exports        []string
+	strHits        []stringHit
+	machO          bool
+	isCLR          bool
+	objcClasses    []string
+	swift          bool
+	notes          []string // indicators (packers, encryption, frameworks, triage findings)
+	sections       []sectionInfo
+	rwxSections    []string
+	maxEntropy     float64
+	tlsCallbacks   []string
+	delayImports   []string
+	initArrayAddrs []string
+}
+
+const (
+	highEntropyThreshold = 7.2
+	minEntropyBytes      = 512
+	maxEntropyReadBytes  = 4 << 20
+)
+
+// shannonEntropy computes the Shannon entropy in bits per byte [0.0, 8.0].
+func shannonEntropy(data []byte) float64 {
+	if len(data) == 0 {
+		return 0
+	}
+	var counts [256]int
+	for _, b := range data {
+		counts[b]++
+	}
+	n := float64(len(data))
+	var ent float64
+	for _, c := range counts {
+		if c == 0 {
+			continue
+		}
+		p := float64(c) / n
+		ent -= p * math.Log2(p)
+	}
+	return math.Round(ent*100) / 100
+}
+
+func (bi *binaryInfo) recordSection(name string, size uint64, data []byte, rwx bool) {
+	ent := shannonEntropy(data)
+	if ent > bi.maxEntropy {
+		bi.maxEntropy = ent
+	}
+	if len(bi.sections) < 64 {
+		bi.sections = append(bi.sections, sectionInfo{
+			Name:    name,
+			Size:    size,
+			Entropy: ent,
+			RWX:     rwx,
+		})
+	}
+	if rwx && name != "" {
+		bi.rwxSections = append(bi.rwxSections, name)
+		bi.notes = append(bi.notes, "rwx_section:"+name)
+	}
+	if len(data) >= minEntropyBytes && ent >= highEntropyThreshold && name != "" {
+		bi.notes = append(bi.notes, fmt.Sprintf("high_entropy_section:%s:%.2f", name, ent))
+	}
 }
 
 func (bi *binaryInfo) scanStrings(data []byte, wide bool) {
@@ -692,25 +759,58 @@ func parseELF(r io.ReaderAt, scanLimit int64) (*binaryInfo, error) {
 		}
 	}
 	remaining := scanLimit
-	for _, sec := range f.Sections {
-		if remaining <= 0 {
-			break
-		}
-		if sec.Type != elf.SHT_PROGBITS || sec.Flags&elf.SHF_ALLOC == 0 || sec.Flags&elf.SHF_EXECINSTR != 0 {
-			continue
-		}
-		if !(sec.Name == ".rodata" || strings.HasPrefix(sec.Name, ".rodata.") || sec.Name == ".data" ||
-			sec.Name == ".data.rel.ro") {
-			continue
-		}
-		data := readCapped(sec.Open(), remaining)
-		remaining -= int64(len(data))
-		bi.scanStrings(data, false)
+	entropyBudget := int64(maxEntropyReadBytes)
+	upxNoted := false
+	ptrWidth := 8
+	if f.Class == elf.ELFCLASS32 {
+		ptrWidth = 4
 	}
 	for _, sec := range f.Sections {
-		if strings.HasPrefix(sec.Name, "UPX") {
+		if !upxNoted && strings.HasPrefix(sec.Name, "UPX") {
 			bi.notes = append(bi.notes, "packer:upx")
-			break
+			upxNoted = true
+		}
+		if sec.Name == ".init_array" || sec.Type == elf.SHT_INIT_ARRAY {
+			if sec.Size >= uint64(ptrWidth) {
+				rawInit := readCapped(sec.Open(), min(int64(sec.Size), int64(32*ptrWidth)))
+				for off := 0; off+ptrWidth <= len(rawInit); off += ptrWidth {
+					var addr uint64
+					if ptrWidth == 8 {
+						addr = f.ByteOrder.Uint64(rawInit[off : off+8])
+					} else {
+						addr = uint64(f.ByteOrder.Uint32(rawInit[off : off+4]))
+					}
+					if addr != 0 && addr != ^uint64(0) && addr != 0xffffffff {
+						bi.initArrayAddrs = append(bi.initArrayAddrs, fmt.Sprintf("0x%x", addr))
+					}
+				}
+				count := int(sec.Size / uint64(ptrWidth))
+				if len(bi.initArrayAddrs) > 0 {
+					count = len(bi.initArrayAddrs)
+				}
+				if count > 0 {
+					bi.notes = append(bi.notes, fmt.Sprintf("elf_init_array:%d", count))
+				}
+			}
+		}
+
+		isAlloc := sec.Flags&elf.SHF_ALLOC != 0
+		isRWX := isAlloc && sec.Flags&(elf.SHF_WRITE|elf.SHF_EXECINSTR) == (elf.SHF_WRITE|elf.SHF_EXECINSTR)
+		isStringSec := sec.Type == elf.SHT_PROGBITS && isAlloc && sec.Flags&elf.SHF_EXECINSTR == 0 &&
+			(sec.Name == ".rodata" || strings.HasPrefix(sec.Name, ".rodata.") || sec.Name == ".data" || sec.Name == ".data.rel.ro")
+
+		var data []byte
+		if isStringSec && remaining > 0 {
+			data = readCapped(sec.Open(), remaining)
+			remaining -= int64(len(data))
+			bi.scanStrings(data, false)
+		} else if isAlloc && sec.Type != elf.SHT_NOBITS && sec.Size > 0 && entropyBudget > 0 {
+			readMax := min(entropyBudget, min(int64(sec.Size), 1<<20))
+			data = readCapped(sec.Open(), readMax)
+			entropyBudget -= int64(len(data))
+		}
+		if isAlloc && sec.Name != "" && (len(data) > 0 || isRWX) {
+			bi.recordSection(sec.Name, sec.Size, data, isRWX)
 		}
 	}
 	return bi, nil
@@ -737,13 +837,20 @@ func parsePE(r io.ReaderAt, scanLimit int64) (*binaryInfo, error) {
 	if f.Characteristics&pe.IMAGE_FILE_DLL != 0 {
 		bi.fileType = "dll"
 	}
-	var dirs []pe.DataDirectory
+	var (
+		dirs      []pe.DataDirectory
+		imageBase uint64
+		isPE64    bool
+	)
 	switch oh := f.OptionalHeader.(type) {
 	case *pe.OptionalHeader32:
-		bi.entry = fmt.Sprintf("0x%x", uint64(oh.ImageBase)+uint64(oh.AddressOfEntryPoint))
+		imageBase = uint64(oh.ImageBase)
+		bi.entry = fmt.Sprintf("0x%x", imageBase+uint64(oh.AddressOfEntryPoint))
 		dirs = oh.DataDirectory[:min(oh.NumberOfRvaAndSizes, uint32(len(oh.DataDirectory)))]
 	case *pe.OptionalHeader64:
-		bi.entry = fmt.Sprintf("0x%x", oh.ImageBase+uint64(oh.AddressOfEntryPoint))
+		imageBase = oh.ImageBase
+		isPE64 = true
+		bi.entry = fmt.Sprintf("0x%x", imageBase+uint64(oh.AddressOfEntryPoint))
 		dirs = oh.DataDirectory[:min(oh.NumberOfRvaAndSizes, uint32(len(oh.DataDirectory)))]
 	}
 	if len(dirs) > pe.IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR && dirs[pe.IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR].VirtualAddress != 0 {
@@ -760,63 +867,97 @@ func parsePE(r io.ReaderAt, scanLimit int64) (*binaryInfo, error) {
 			}
 		}
 	}
+	rvaCache := make(map[*pe.Section][]byte)
+	if len(dirs) > pe.IMAGE_DIRECTORY_ENTRY_EXPORT {
+		bi.exports = peExportNames(f, rvaCache, dirs[pe.IMAGE_DIRECTORY_ENTRY_EXPORT], scanLimit)
+	}
+	if len(dirs) > pe.IMAGE_DIRECTORY_ENTRY_TLS && dirs[pe.IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress != 0 {
+		cbs := peTLSCallbacks(f, rvaCache, dirs[pe.IMAGE_DIRECTORY_ENTRY_TLS], imageBase, isPE64, scanLimit)
+		for _, cb := range cbs {
+			addr := fmt.Sprintf("0x%x", cb)
+			bi.tlsCallbacks = append(bi.tlsCallbacks, addr)
+			bi.notes = append(bi.notes, "pe_tls_callback:"+addr)
+		}
+	}
+	if len(dirs) > pe.IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT && dirs[pe.IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT].VirtualAddress != 0 {
+		delayDLLs, delayFuncs := peDelayLoadImports(f, rvaCache, dirs[pe.IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT], imageBase, isPE64, scanLimit)
+		for _, dll := range delayDLLs {
+			bi.delayImports = append(bi.delayImports, dll)
+			bi.notes = append(bi.notes, "pe_delay_import:"+dll)
+			libSet[strings.ToLower(dll)] = struct{}{}
+		}
+		bi.imports = append(bi.imports, delayFuncs...)
+	}
 	for l := range libSet {
 		bi.libraries = append(bi.libraries, l)
 	}
 	sort.Strings(bi.libraries)
-	if len(dirs) > pe.IMAGE_DIRECTORY_ENTRY_EXPORT {
-		bi.exports = peExportNames(f, dirs[pe.IMAGE_DIRECTORY_ENTRY_EXPORT], scanLimit)
-	}
 	remaining := scanLimit
+	entropyBudget := int64(maxEntropyReadBytes)
+	const (
+		scnExec  = 0x20000000
+		scnRead  = 0x40000000
+		scnWrite = 0x80000000
+	)
 	for _, s := range f.Sections {
 		if p, ok := pePackerSections[s.Name]; ok {
 			bi.notes = append(bi.notes, "packer:"+p)
 		}
-		const scnExec = 0x20000000
-		if remaining <= 0 || s.Characteristics&scnExec != 0 {
-			continue
+		isRWX := s.Characteristics&(scnWrite|scnExec) == (scnWrite | scnExec)
+		var data []byte
+		if s.Characteristics&scnExec == 0 && remaining > 0 && s.Size > 0 {
+			data = readCapped(s.Open(), min(remaining, int64(s.Size)))
+			remaining -= int64(len(data))
+			bi.scanStrings(data, true)
+		} else if s.Size > 0 && entropyBudget > 0 {
+			readMax := min(entropyBudget, min(int64(s.Size), 1<<20))
+			data = readCapped(s.Open(), readMax)
+			entropyBudget -= int64(len(data))
 		}
-		data := readCapped(s.Open(), min(remaining, int64(s.Size)))
-		remaining -= int64(len(data))
-		bi.scanStrings(data, true)
+		if s.Name != "" && (len(data) > 0 || isRWX) {
+			bi.recordSection(s.Name, uint64(s.Size), data, isRWX)
+		}
 	}
 	return bi, nil
 }
 
+func peReadRVA(f *pe.File, cache map[*pe.Section][]byte, rva uint32, n uint32, scanLimit int64) []byte {
+	for _, s := range f.Sections {
+		size := max(s.VirtualSize, s.Size)
+		secStart := uint64(s.VirtualAddress)
+		secEnd := secStart + uint64(size)
+		if uint64(rva) < secStart || uint64(rva) >= secEnd {
+			continue
+		}
+		data, ok := cache[s]
+		if !ok {
+			if int64(s.Size) > scanLimit {
+				return nil
+			}
+			data, _ = s.Data()
+			cache[s] = data
+		}
+		off := rva - s.VirtualAddress
+		if uint64(off) >= uint64(len(data)) {
+			return nil
+		}
+		end := uint64(off) + uint64(n)
+		if end > uint64(len(data)) {
+			end = uint64(len(data))
+		}
+		return data[off:end]
+	}
+	return nil
+}
+
 // peExportNames parses the export directory names (debug/pe has no API for
 // it). Malformed RVAs simply end the walk.
-func peExportNames(f *pe.File, dir pe.DataDirectory, scanLimit int64) []string {
+func peExportNames(f *pe.File, cache map[*pe.Section][]byte, dir pe.DataDirectory, scanLimit int64) []string {
 	if dir.VirtualAddress == 0 || dir.Size < 40 {
 		return nil
 	}
-	cache := make(map[*pe.Section][]byte)
 	read := func(rva uint32, n uint32) []byte {
-		for _, s := range f.Sections {
-			size := max(s.VirtualSize, s.Size)
-			secStart := uint64(s.VirtualAddress)
-			secEnd := secStart + uint64(size)
-			if uint64(rva) < secStart || uint64(rva) >= secEnd {
-				continue
-			}
-			data, ok := cache[s]
-			if !ok {
-				if int64(s.Size) > scanLimit {
-					return nil
-				}
-				data, _ = s.Data()
-				cache[s] = data
-			}
-			off := rva - s.VirtualAddress
-			if uint64(off) >= uint64(len(data)) {
-				return nil
-			}
-			end := uint64(off) + uint64(n)
-			if end > uint64(len(data)) {
-				end = uint64(len(data))
-			}
-			return data[off:end]
-		}
-		return nil
+		return peReadRVA(f, cache, rva, n, scanLimit)
 	}
 	hdr := read(dir.VirtualAddress, 40)
 	if len(hdr) < 40 {
@@ -836,6 +977,142 @@ func peExportNames(f *pe.File, dir pe.DataDirectory, scanLimit int64) []string {
 		}
 	}
 	return out
+}
+
+// peTLSCallbacks parses IMAGE_TLS_DIRECTORY32/64 AddressOfCallBacks array.
+func peTLSCallbacks(f *pe.File, cache map[*pe.Section][]byte, dir pe.DataDirectory, imageBase uint64, isPE64 bool, scanLimit int64) []uint64 {
+	if dir.VirtualAddress == 0 {
+		return nil
+	}
+	ptrWidth := uint32(4)
+	cbOff := uint32(12)
+	dirSize := uint32(24)
+	if isPE64 {
+		ptrWidth = 8
+		cbOff = 24
+		dirSize = 40
+	}
+	hdr := peReadRVA(f, cache, dir.VirtualAddress, dirSize, scanLimit)
+	if uint32(len(hdr)) < cbOff+ptrWidth {
+		return nil
+	}
+	var cbArrayVA uint64
+	if isPE64 {
+		cbArrayVA = binary.LittleEndian.Uint64(hdr[cbOff : cbOff+8])
+	} else {
+		cbArrayVA = uint64(binary.LittleEndian.Uint32(hdr[cbOff : cbOff+4]))
+	}
+	if cbArrayVA == 0 || cbArrayVA <= imageBase || cbArrayVA-imageBase > 0xffffffff {
+		return nil
+	}
+	cbRVA := uint32(cbArrayVA - imageBase)
+	const maxCallbacks = 32
+	raw := peReadRVA(f, cache, cbRVA, maxCallbacks*ptrWidth, scanLimit)
+	var out []uint64
+	for off := uint32(0); off+ptrWidth <= uint32(len(raw)); off += ptrWidth {
+		var va uint64
+		if isPE64 {
+			va = binary.LittleEndian.Uint64(raw[off : off+8])
+		} else {
+			va = uint64(binary.LittleEndian.Uint32(raw[off : off+4]))
+		}
+		if va == 0 {
+			break
+		}
+		out = append(out, va)
+	}
+	return out
+}
+
+// peDelayLoadImports parses IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT descriptors and
+// their delay-loaded DLL names and import-name-table symbols.
+func peDelayLoadImports(f *pe.File, cache map[*pe.Section][]byte, dir pe.DataDirectory, imageBase uint64, isPE64 bool, scanLimit int64) (dlls []string, funcs []string) {
+	if dir.VirtualAddress == 0 {
+		return nil, nil
+	}
+	const descSize = 32
+	const maxDescs = 64
+	maxBytes := dir.Size
+	if maxBytes == 0 || maxBytes > maxDescs*descSize {
+		maxBytes = maxDescs * descSize
+	}
+	table := peReadRVA(f, cache, dir.VirtualAddress, maxBytes, scanLimit)
+	toRVA := func(val uint32, isRVA bool) (uint32, bool) {
+		if val == 0 {
+			return 0, false
+		}
+		if isRVA {
+			return val, true
+		}
+		if uint64(val) <= imageBase {
+			return 0, false
+		}
+		return uint32(uint64(val) - imageBase), true
+	}
+	seenDLL := make(map[string]bool)
+	ptrWidth := uint32(4)
+	if isPE64 {
+		ptrWidth = 8
+	}
+	for off := uint32(0); off+descSize <= uint32(len(table)); off += descSize {
+		attrs := binary.LittleEndian.Uint32(table[off:])
+		rawDLL := binary.LittleEndian.Uint32(table[off+4:])
+		rawINT := binary.LittleEndian.Uint32(table[off+16:])
+		if rawDLL == 0 && rawINT == 0 {
+			break
+		}
+		isRVA := attrs&1 != 0
+		dllRVA, ok := toRVA(rawDLL, isRVA)
+		if !ok {
+			continue
+		}
+		rawName := peReadRVA(f, cache, dllRVA, 256, scanLimit)
+		if j := bytes.IndexByte(rawName, 0); j > 0 {
+			dll := string(rawName[:j])
+			low := strings.ToLower(dll)
+			if !seenDLL[low] {
+				seenDLL[low] = true
+				dlls = append(dlls, dll)
+			}
+		}
+		intRVA, ok := toRVA(rawINT, isRVA)
+		if !ok {
+			continue
+		}
+		intData := peReadRVA(f, cache, intRVA, 128*ptrWidth, scanLimit)
+		for ioff := uint32(0); ioff+ptrWidth <= uint32(len(intData)) && len(funcs) < 512; ioff += ptrWidth {
+			var entry uint64
+			var isOrdinal bool
+			if isPE64 {
+				entry = binary.LittleEndian.Uint64(intData[ioff : ioff+8])
+				isOrdinal = entry&(1<<63) != 0
+			} else {
+				entry = uint64(binary.LittleEndian.Uint32(intData[ioff : ioff+4]))
+				isOrdinal = entry&(1<<31) != 0
+			}
+			if entry == 0 {
+				break
+			}
+			if isOrdinal {
+				continue
+			}
+			var hintRVA uint32
+			if isRVA {
+				hintRVA = uint32(entry)
+			} else if entry > imageBase && entry-imageBase <= 0xffffffff {
+				hintRVA = uint32(entry - imageBase)
+			} else {
+				continue
+			}
+			hintName := peReadRVA(f, cache, hintRVA, 258, scanLimit)
+			if len(hintName) > 2 {
+				if j := bytes.IndexByte(hintName[2:], 0); j > 0 {
+					funcs = append(funcs, string(hintName[2:2+j]))
+				}
+			}
+		}
+	}
+	return dlls, funcs
 }
 
 func parseMachO(r io.ReaderAt, fat bool, scanLimit int64) (*binaryInfo, error) {
@@ -897,7 +1174,16 @@ func parseMachO(r io.ReaderAt, fat bool, scanLimit int64) (*binaryInfo, error) {
 			}
 		}
 	}
+	rwxSegments := make(map[string]bool)
 	for _, l := range f.Loads {
+		if seg, ok := l.(*macho.Segment); ok {
+			// VM_PROT_READ (1) | VM_PROT_WRITE (2) | VM_PROT_EXECUTE (4)
+			if seg.Prot&0x7 == 0x7 && seg.Name != "" {
+				rwxSegments[seg.Name] = true
+				bi.rwxSections = append(bi.rwxSections, seg.Name)
+				bi.notes = append(bi.notes, "rwx_section:"+seg.Name)
+			}
+		}
 		raw := l.Raw()
 		if len(raw) >= 20 {
 			cmd := f.ByteOrder.Uint32(raw)
@@ -909,13 +1195,15 @@ func parseMachO(r io.ReaderAt, fat bool, scanLimit int64) (*binaryInfo, error) {
 		}
 	}
 	remaining := scanLimit
+	entropyBudget := int64(maxEntropyReadBytes)
 	for _, s := range f.Sections {
 		if strings.HasPrefix(s.Name, "__swift5") {
 			bi.swift = true
 		}
+		var data []byte
 		switch s.Name {
 		case "__objc_classname":
-			data := readCapped(s.Open(), min(remaining, int64(s.Size)))
+			data = readCapped(s.Open(), min(remaining, int64(s.Size)))
 			remaining -= int64(len(data))
 			for _, c := range bytes.Split(data, []byte{0}) {
 				if len(c) > 0 && len(bi.objcClasses) < 4096 {
@@ -923,14 +1211,23 @@ func parseMachO(r io.ReaderAt, fat bool, scanLimit int64) (*binaryInfo, error) {
 				}
 			}
 		case "__cstring", "__const", "__data", "__cfstring", "__ustring":
-			if remaining <= 0 || s.Flags&0x80000000 != 0 { // S_ATTR_PURE_INSTRUCTIONS
-				continue
+			if remaining > 0 && s.Flags&0x80000000 == 0 { // S_ATTR_PURE_INSTRUCTIONS
+				data = readCapped(s.Open(), min(remaining, int64(s.Size)))
+				remaining -= int64(len(data))
+				bi.scanStrings(data, s.Name == "__ustring")
 			}
-			data := readCapped(s.Open(), min(remaining, int64(s.Size)))
-			remaining -= int64(len(data))
-			bi.scanStrings(data, s.Name == "__ustring")
+		default:
+			if s.Size > 0 && entropyBudget > 0 {
+				readMax := min(entropyBudget, min(int64(s.Size), 1<<20))
+				data = readCapped(s.Open(), readMax)
+				entropyBudget -= int64(len(data))
+			}
+		}
+		if s.Name != "" && len(data) > 0 {
+			bi.recordSection(s.Seg+","+s.Name, s.Size, data, false)
 		}
 	}
+	_ = rwxSegments
 	if bi.swift {
 		bi.notes = append(bi.notes, "framework:swift")
 	}
@@ -1116,6 +1413,23 @@ func (b *skeletonBuilder) addBinaryModule(name, filePath string, bi *binaryInfo)
 	}
 	if len(bi.notes) > 0 {
 		extra["notes"] = bi.notes
+	}
+	if len(bi.sections) > 0 {
+		extra["sections"] = bi.sections
+		extra["max_section_entropy"] = bi.maxEntropy
+	}
+	if len(bi.rwxSections) > 0 {
+		extra["rwx_sections"] = bi.rwxSections
+	}
+	if len(bi.tlsCallbacks) > 0 {
+		extra["tls_callbacks"] = bi.tlsCallbacks
+	}
+	if len(bi.delayImports) > 0 {
+		extra["delay_load_imports"] = bi.delayImports
+	}
+	if len(bi.initArrayAddrs) > 0 {
+		extra["init_array_addrs"] = bi.initArrayAddrs
+		extra["init_array_count"] = len(bi.initArrayAddrs)
 	}
 	mod := skeletonNode(mr.moduleID, name, bi.lang, name, LayerNative,
 		fmt.Sprintf("原生模块 %s", name), summary, evidence, extra)

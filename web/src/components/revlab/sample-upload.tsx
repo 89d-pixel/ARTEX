@@ -91,7 +91,7 @@ function detectFormat(filename: string): DetectedFormat | null {
       kind: "ipa",
       platform: "ios",
       label: "iOS IPA",
-      hostHint: "macOS hostd (IDA 9.5 / LLDB / ipsw / dsdump)",
+      hostHint: "macOS hostd (IDA Pro / LLDB / ipsw / dsdump)",
       badgeClass: "bg-cyan-500/15 text-cyan-700 dark:text-cyan-300",
     };
   }
@@ -101,7 +101,7 @@ function detectFormat(filename: string): DetectedFormat | null {
       kind: "shared_object",
       platform: "native",
       label: "ELF Shared Object (.so)",
-      hostHint: "IDA Pro 9.5 / Ghidra / Unidbg / Unicorn",
+      hostHint: "IDA Pro / Ghidra / Unidbg / Unicorn",
       badgeClass: "bg-indigo-500/15 text-indigo-700 dark:text-indigo-300",
     };
   }
@@ -111,7 +111,7 @@ function detectFormat(filename: string): DetectedFormat | null {
       kind: lower.endsWith(".dylib") ? "dylib" : "macho",
       platform: "macos",
       label: "Apple Mach-O / Dylib",
-      hostHint: "macOS hostd (IDA 9.5 / Hopper / otool / LLDB)",
+      hostHint: "macOS hostd (IDA Pro / Hopper / otool / LLDB)",
       badgeClass: "bg-slate-500/15 text-slate-700 dark:text-slate-300",
     };
   }
@@ -141,7 +141,7 @@ function detectFormat(filename: string): DetectedFormat | null {
       kind: "elf",
       platform: "linux",
       label: "Linux ELF Binary",
-      hostHint: "IDA Pro 9.5 / Ghidra / radare2 / Qiling",
+      hostHint: "IDA Pro / Ghidra / radare2 / Qiling",
       badgeClass: "bg-amber-500/15 text-amber-700 dark:text-amber-300",
     };
   }
@@ -267,7 +267,7 @@ export function SampleUpload({ taskId, onUploaded, compact = false, className }:
           {!compact && (
             <p className="text-[11px] text-muted-foreground">
               {t(
-                "Auto-sniffs artifact format, computes SHA-256, and routes to matching macOS / Windows / Sandbox pipelines.",
+                "Tentatively identifies format from file features; full static triage verification and SHA-256 indexing run after intake.",
               )}
             </p>
           )}
@@ -290,17 +290,20 @@ export function SampleUpload({ taskId, onUploaded, compact = false, className }:
                   <span className="truncate font-mono text-xs font-semibold">{file.name}</span>
                   <span className="font-mono text-[11px] text-muted-foreground">{formatBytes(file.size)}</span>
                   {detected ? (
-                    <Badge className={cn("h-5 text-[10px]", detected.badgeClass)}>{detected.label}</Badge>
+                    <Badge className={cn("h-5 text-[10px]", detected.badgeClass)}>
+                      {t("Tentative: {format}", { format: detected.label })}
+                    </Badge>
                   ) : (
                     <Badge variant="outline" className="h-5 gap-1 text-[10px] text-amber-600 dark:text-amber-400">
                       <ShieldAlertIcon className="size-2.5" />
-                      {t("Unknown extension — server will sniff magic bytes")}
+                      {t("Unknown extension — static triage will verify magic bytes after intake")}
                     </Badge>
                   )}
                 </div>
                 {detected && (
                   <p className="mt-0.5 text-[11px] text-muted-foreground">
-                    {t("Recommended route")}: <span className="font-mono text-foreground">{detected.hostHint}</span>
+                    {t("Tentatively identified from file features; static triage will verify after intake")} ·{" "}
+                    <span className="font-mono text-foreground">{detected.hostHint}</span>
                   </p>
                 )}
               </div>

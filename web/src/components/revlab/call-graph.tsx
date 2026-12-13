@@ -115,7 +115,7 @@ import {
   openTargetEventsStream,
   runDynamicTrace,
 } from "./api";
-import { targetLabel } from "./device-meta";
+import { isAndroidTarget, isMobileTarget, targetLabel } from "./device-meta";
 import { FlowOutlineRail, FlowPicker } from "./flow-picker";
 import { LaunchTaskDialog, type LaunchTaskRequest, requestLaunchTask } from "./launch-task-dialog";
 import { shouldShowGapTrigger } from "./layout-utils";
@@ -140,6 +140,7 @@ import type {
   RevlabGapAnchor,
   RevlabProtectionCategorySummary,
   RevlabProtectionPostureSummary,
+  RevlabProtectionTechniqueSummary,
   RevlabResearchEntry,
   RevlabResearchLine,
   RevlabSubgraphScopeMeta,
@@ -237,7 +238,7 @@ const PATH_MAX_DEPTH = 12;
 
 type LangMeta = { label: string; short: string; hex: string; chip: string };
 
-const LANG_META: Record<CallGraphLang, LangMeta> = {
+const LANG_META: Record<string, LangMeta> = {
   java: {
     label: "Java",
     short: "J",
@@ -274,17 +275,102 @@ const LANG_META: Record<CallGraphLang, LangMeta> = {
     hex: "#0d9488",
     chip: "bg-teal-500/15 text-teal-700 dark:text-teal-300 border-teal-500/30",
   },
+  dart: {
+    label: "Dart",
+    short: "Dt",
+    hex: "#06b6d4",
+    chip: "bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border-cyan-500/30",
+  },
+  csharp: {
+    label: "C#",
+    short: "C#",
+    hex: "#7c3aed",
+    chip: "bg-purple-500/15 text-purple-700 dark:text-purple-300 border-purple-500/30",
+  },
+  js: {
+    label: "JS",
+    short: "JS",
+    hex: "#ca8a04",
+    chip: "bg-yellow-500/15 text-yellow-700 dark:text-yellow-300 border-yellow-500/30",
+  },
+  lua: {
+    label: "Lua",
+    short: "Lu",
+    hex: "#2563eb",
+    chip: "bg-blue-500/15 text-blue-700 dark:text-blue-300 border-blue-500/30",
+  },
+  rust: {
+    label: "Rust",
+    short: "Rs",
+    hex: "#c2410c",
+    chip: "bg-orange-600/15 text-orange-700 dark:text-orange-300 border-orange-600/30",
+  },
+  go: {
+    label: "Go",
+    short: "Go",
+    hex: "#0891b2",
+    chip: "bg-cyan-600/15 text-cyan-700 dark:text-cyan-300 border-cyan-600/30",
+  },
+  smali: {
+    label: "Smali",
+    short: "Sm",
+    hex: "#65a30d",
+    chip: "bg-lime-500/15 text-lime-700 dark:text-lime-300 border-lime-500/30",
+  },
+  asm: {
+    label: "ASM",
+    short: "As",
+    hex: "#475569",
+    chip: "bg-slate-500/15 text-slate-700 dark:text-slate-300 border-slate-500/30",
+  },
 };
 
-const FALLBACK_LANG: LangMeta = {
-  label: "?",
-  short: "?",
-  hex: "#64748b",
-  chip: "bg-slate-500/15 text-slate-700 dark:text-slate-300 border-slate-500/30",
-};
+const DYNAMIC_PALETTE: Array<{ hex: string; chip: string }> = [
+  { hex: "#2563eb", chip: "bg-blue-500/15 text-blue-700 dark:text-blue-300 border-blue-500/30" },
+  { hex: "#0891b2", chip: "bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border-cyan-500/30" },
+  { hex: "#059669", chip: "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30" },
+  { hex: "#7c3aed", chip: "bg-violet-500/15 text-violet-700 dark:text-violet-300 border-violet-500/30" },
+  { hex: "#d97706", chip: "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30" },
+  { hex: "#db2777", chip: "bg-pink-500/15 text-pink-700 dark:text-pink-300 border-pink-500/30" },
+  { hex: "#4f46e5", chip: "bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border-indigo-500/30" },
+  { hex: "#0d9488", chip: "bg-teal-500/15 text-teal-700 dark:text-teal-300 border-teal-500/30" },
+];
+
+function stableHash(s: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return Math.abs(h);
+}
+
+function humanizeToken(raw: string): string {
+  const cleaned = raw.trim().replace(/[_-]+/g, " ");
+  if (!cleaned) return "Code";
+  return cleaned
+    .split(/\s+/)
+    .map((part) => (part.length <= 3 ? part.toUpperCase() : part[0].toUpperCase() + part.slice(1)))
+    .join(" ");
+}
 
 function langMeta(lang: CallGraphLang | string | undefined): LangMeta {
-  return (lang ? LANG_META[lang as CallGraphLang] : undefined) ?? FALLBACK_LANG;
+  const raw = (lang ?? "").trim();
+  if (!raw) {
+    return {
+      label: "Code",
+      short: "CD",
+      hex: "#64748b",
+      chip: "bg-slate-500/15 text-slate-700 dark:text-slate-300 border-slate-500/30",
+    };
+  }
+  const key = raw.toLowerCase();
+  const known = LANG_META[key];
+  if (known) return known;
+  const pal = DYNAMIC_PALETTE[stableHash(key) % DYNAMIC_PALETTE.length];
+  const label = humanizeToken(raw);
+  const short = raw.replace(/[^a-zA-Z0-9#+]/g, "").slice(0, 2).toUpperCase() || label.slice(0, 2).toUpperCase();
+  return { label, short, hex: pal.hex, chip: pal.chip };
 }
 
 type Icon = React.ComponentType<{ className?: string }>;
@@ -293,7 +379,7 @@ type BehaviorMeta = { label: string; hex: string; chip: string; icon: Icon };
 
 // Labels are resolved lazily: t() reads the locale at call time and module
 // constants would freeze whatever was active when the chunk loaded.
-const BEHAVIOR_STYLE: Record<CallGraphBehavior, Omit<BehaviorMeta, "label"> & { key: string }> = {
+const BEHAVIOR_STYLE: Record<string, Omit<BehaviorMeta, "label"> & { key: string }> = {
   memory: {
     key: "Memory",
     hex: "#0891b2",
@@ -378,13 +464,26 @@ function behaviorLabel(b: CallGraphBehavior): string {
       return t("Rendering");
     case "kernel_driver":
       return t("Kernel / driver");
+    default:
+      return humanizeToken(String(b));
   }
 }
 
 function behaviorMeta(b: string | undefined): BehaviorMeta | undefined {
-  if (!b || !(b in BEHAVIOR_STYLE)) return undefined;
-  const s = BEHAVIOR_STYLE[b as CallGraphBehavior];
-  return { label: behaviorLabel(b as CallGraphBehavior), hex: s.hex, chip: s.chip, icon: s.icon };
+  const raw = b?.trim();
+  if (!raw) return undefined;
+  const key = raw.toLowerCase();
+  if (key in BEHAVIOR_STYLE) {
+    const s = BEHAVIOR_STYLE[key];
+    return { label: behaviorLabel(key as CallGraphBehavior), hex: s.hex, chip: s.chip, icon: s.icon };
+  }
+  const pal = DYNAMIC_PALETTE[stableHash(`beh:${key}`) % DYNAMIC_PALETTE.length];
+  return {
+    label: humanizeToken(raw),
+    hex: pal.hex,
+    chip: pal.chip,
+    icon: SparklesIcon,
+  };
 }
 
 const LAYER_ORDER: CallGraphLayer[] = ["entry", "app", "bridge", "native", "sink"];
@@ -511,53 +610,124 @@ const PROTECTION_DIM_MAP = new Map<string, ProtectionDimMeta>(
   PROTECTION_DIMENSIONS.map((d) => [d.category, d]),
 );
 
+function protectionIconFor(groupOrId: string): Icon {
+  const direct = PROTECTION_DIM_MAP.get(groupOrId);
+  if (direct) return direct.icon;
+  const g = groupOrId.toLowerCase();
+  if (g.includes("packer") || g.includes("shell") || g.includes("vm") || g.includes("protect")) return BoxesIcon;
+  if (g.includes("obf") || g.includes("ollvm") || g.includes("flatten") || g.includes("r8")) return EyeOffIcon;
+  if (g.includes("str") || g.includes("crypt") || g.includes("enc")) return KeyRoundIcon;
+  if (g.includes("hook") || g.includes("frida")) return WebhookIcon;
+  if (g.includes("debug") || g.includes("ptrace")) return ShieldAlertIcon;
+  if (g.includes("sign") || g.includes("integrit") || g.includes("tamper")) return LockIcon;
+  if (g.includes("risk") || g.includes("report") || g.includes("device")) return RadioIcon;
+  return ShieldCheckIcon;
+}
+
 function protectionCategoryDisplayLabel(category: string, item?: RevlabProtectionCategorySummary): string {
   const isZh = locale === "zh-CN";
   const meta = PROTECTION_DIM_MAP.get(category);
   if (isZh) {
-    return meta?.zh || item?.label_zh || item?.label || category;
+    return item?.label_zh || meta?.zh || item?.label || category;
   }
-  return meta?.en || item?.label || category;
+  return item?.label || meta?.en || category;
+}
+
+type NormalizedProtectionPill = {
+  id: string;
+  label: string;
+  group: string;
+  status: "detected" | "suspected";
+  evidence_node_count: number;
+  dynamic_verified_count: number;
+  matched_signals: string[];
+  representative_node_ids: string[];
+};
+
+function resolveProtectionPills(summary?: RevlabProtectionPostureSummary | null): NormalizedProtectionPill[] {
+  if (!summary) return [];
+  // Prefer data-driven detected_techniques emitted dynamically for THIS sample.
+  if (Array.isArray(summary.detected_techniques)) {
+    const out: NormalizedProtectionPill[] = [];
+    const seen = new Set<string>();
+    for (const tech of summary.detected_techniques as RevlabProtectionTechniqueSummary[]) {
+      const id = typeof tech?.id === "string" ? tech.id.trim() : "";
+      if (!id || seen.has(id)) continue;
+      if (tech.status !== "detected" && tech.status !== "suspected") continue;
+      seen.add(id);
+      out.push({
+        id,
+        label: tech.label?.trim() || id,
+        group: tech.group?.trim() || id,
+        status: tech.status,
+        evidence_node_count: Number(tech.evidence_node_count ?? 0),
+        dynamic_verified_count: Number(tech.dynamic_verified_count ?? 0),
+        matched_signals: Array.isArray(tech.matched_signals) ? tech.matched_signals : [],
+        representative_node_ids: Array.isArray(tech.representative_node_ids) ? tech.representative_node_ids : [],
+      });
+    }
+    return out;
+  }
+  // Backward-compatible fallback for older responses without detected_techniques:
+  // ONLY surface actually detected or suspected mechanisms — never clutter with not_found pills.
+  const rawList = Array.isArray(summary.categories)
+    ? summary.categories
+    : Array.isArray(summary.dimensions)
+      ? summary.dimensions
+      : [];
+  const out: NormalizedProtectionPill[] = [];
+  const seen = new Set<string>();
+  for (const item of rawList) {
+    const id = typeof item?.category === "string" ? item.category.trim() : "";
+    if (!id || seen.has(id)) continue;
+    if (item.status !== "detected" && item.status !== "suspected") continue;
+    seen.add(id);
+    out.push({
+      id,
+      label: protectionCategoryDisplayLabel(id, item),
+      group: id,
+      status: item.status,
+      evidence_node_count: Number(item.evidence_node_count ?? 0),
+      dynamic_verified_count: Number(item.dynamic_verified_count ?? 0),
+      matched_signals: Array.isArray(item.matched_signals) ? item.matched_signals : [],
+      representative_node_ids: Array.isArray(item.representative_node_ids) ? item.representative_node_ids : [],
+    });
+  }
+  return out;
 }
 
 function normalizeProtectionCategories(
   summary?: RevlabProtectionPostureSummary | null,
 ): RevlabProtectionCategorySummary[] {
   if (!summary) return [];
+  const byCat = new Map<string, RevlabProtectionCategorySummary>();
+  if (Array.isArray(summary.detected_techniques)) {
+    for (const tech of summary.detected_techniques) {
+      const id = typeof tech?.id === "string" ? tech.id.trim() : "";
+      if (!id) continue;
+      byCat.set(id, {
+        category: id,
+        label: tech.label || id,
+        label_zh: tech.label || id,
+        status: tech.status,
+        evidence_node_count: Number(tech.evidence_node_count ?? 0),
+        dynamic_verified_count: Number(tech.dynamic_verified_count ?? 0),
+        matched_signals: Array.isArray(tech.matched_signals) ? tech.matched_signals : [],
+        representative_node_ids: Array.isArray(tech.representative_node_ids) ? tech.representative_node_ids : [],
+      });
+    }
+  }
   const rawList = Array.isArray(summary.categories)
     ? summary.categories
     : Array.isArray(summary.dimensions)
       ? summary.dimensions
       : [];
-  const byCat = new Map<string, RevlabProtectionCategorySummary>();
   for (const item of rawList) {
-    if (item && typeof item.category === "string" && item.category.trim()) {
+    if (item && typeof item.category === "string" && item.category.trim() && !byCat.has(item.category.trim())) {
       byCat.set(item.category.trim(), item);
     }
   }
-  const ordered: RevlabProtectionCategorySummary[] = [];
-  for (const dim of PROTECTION_DIMENSIONS) {
-    const found = byCat.get(dim.category);
-    if (found) {
-      ordered.push(found);
-      byCat.delete(dim.category);
-    } else if (rawList.length > 0) {
-      ordered.push({
-        category: dim.category,
-        label_zh: dim.zh,
-        label: dim.en,
-        status: "not_found",
-        evidence_node_count: 0,
-        dynamic_verified_count: 0,
-        matched_signals: [],
-        representative_node_ids: [],
-      });
-    }
-  }
-  for (const extra of byCat.values()) {
-    ordered.push(extra);
-  }
-  return ordered;
+  return [...byCat.values()];
 }
 
 function protectionStatusLabel(status: RevlabProtectionCategorySummary["status"]): string {
@@ -583,7 +753,7 @@ function ProtectionPostureStrip({
   compact?: boolean;
 }) {
   const isZh = locale === "zh-CN";
-  const items = React.useMemo(() => normalizeProtectionCategories(summary), [summary]);
+  const items = React.useMemo(() => resolveProtectionPills(summary), [summary]);
   if (items.length === 0) return null;
 
   return (
@@ -592,11 +762,10 @@ function ProtectionPostureStrip({
       className={cn("flex flex-wrap items-center gap-1", compact ? "text-[10.5px]" : "text-[11px]")}
     >
       {items.map((item) => {
-        const meta = PROTECTION_DIM_MAP.get(item.category);
-        const DimIcon = meta?.icon ?? ShieldCheckIcon;
-        const label = protectionCategoryDisplayLabel(item.category, item);
-        const isActive = activeCategory === item.category;
-        const signals = Array.isArray(item.matched_signals) ? item.matched_signals : [];
+        const DimIcon = protectionIconFor(item.group || item.id);
+        const label = item.label;
+        const isActive = activeCategory === item.id;
+        const signals = item.matched_signals;
         const statusText = protectionStatusLabel(item.status);
         const tooltipParts = [
           `${label} · ${statusText}`,
@@ -609,35 +778,28 @@ function ProtectionPostureStrip({
             `${isZh ? "命中信号" : "Signals"}: ${signals.slice(0, 6).join(", ")}${signals.length > 6 ? "…" : ""}`,
           );
         }
-        const disabled = item.status === "not_found" && item.evidence_node_count === 0 && !isActive;
         const styleClass =
           item.status === "detected"
             ? cn(
                 "border-solid border-rose-500/50 bg-rose-500/12 text-rose-800 hover:bg-rose-500/20 dark:text-rose-200",
                 isActive && "border-rose-600 bg-rose-500/25 ring-1 ring-rose-500",
               )
-            : item.status === "suspected"
-              ? cn(
-                  "border-dashed border-amber-500/65 bg-amber-500/10 text-amber-800 hover:bg-amber-500/20 dark:text-amber-200",
-                  isActive && "border-amber-600 bg-amber-500/25 ring-1 ring-amber-500",
-                )
-              : cn(
-                  "border-solid border-border/60 bg-card/85 text-muted-foreground opacity-75",
-                  isActive && "border-primary bg-primary/10 text-foreground opacity-100",
-                );
+            : cn(
+                "border-dashed border-amber-500/65 bg-amber-500/10 text-amber-800 hover:bg-amber-500/20 dark:text-amber-200",
+                isActive && "border-amber-600 bg-amber-500/25 ring-1 ring-amber-500",
+              );
 
         return (
           <button
-            key={item.category}
+            key={item.id}
             type="button"
-            disabled={disabled}
             aria-pressed={isActive}
-            data-protection-category={item.category}
+            data-protection-category={item.id}
             data-protection-status={item.status}
             title={tooltipParts.join("\n")}
-            onClick={() => onToggleCategory(item.category)}
+            onClick={() => onToggleCategory(item.id)}
             className={cn(
-              "inline-flex h-6 items-center gap-1 rounded-md border px-1.5 font-medium shadow-xs backdrop-blur transition-colors disabled:cursor-default disabled:opacity-60",
+              "inline-flex h-6 items-center gap-1 rounded-md border px-1.5 font-medium shadow-xs backdrop-blur transition-colors",
               styleClass,
             )}
           >
@@ -654,12 +816,6 @@ function ProtectionPostureStrip({
                 ?{item.evidence_node_count > 0 ? item.evidence_node_count : ""}
               </span>
             )}
-            {item.status === "not_found" && !compact && (
-              <span className="font-mono text-[9.5px] opacity-70">—</span>
-            )}
-            {item.status === "not_found" && compact && (
-              <span className="text-[9.5px] opacity-75">{statusText}</span>
-            )}
           </button>
         );
       })}
@@ -667,7 +823,7 @@ function ProtectionPostureStrip({
   );
 }
 
-function swimlaneMeta(swimlane: string, lens: RevlabTopicLens): LayerMeta {
+function swimlaneMeta(swimlane: string, lens: RevlabTopicLens, hasJvmNodes = true): LayerMeta {
   if (lens === "decision-flow") {
     switch (swimlane) {
       case "entry":
@@ -801,7 +957,11 @@ function swimlaneMeta(swimlane: string, lens: RevlabTopicLens): LayerMeta {
     }
   }
   if ((LAYER_ORDER as string[]).includes(swimlane)) {
-    return layerMeta(swimlane as CallGraphLayer);
+    const base = layerMeta(swimlane as CallGraphLayer);
+    if (swimlane === "bridge" && !hasJvmNodes) {
+      return { ...base, label: t("FFI / cross-layer bridge"), hint: "ffi / bridge" };
+    }
+    return base;
   }
   return {
     label: swimlane,
@@ -1650,6 +1810,7 @@ type LaneBox = {
   id: string;
   index: number;
   lens: RevlabTopicLens;
+  hasJvmNodes: boolean;
   x: number;
   width: number;
   height: number;
@@ -1666,6 +1827,8 @@ function laneLayout(
   swimlaneOf: Map<string, string>,
   lens: RevlabTopicLens,
   lensHighlightedIds: Set<string>,
+  showEmptyLanes = false,
+  hasJvmNodes = true,
 ): { pos: Map<string, { x: number; y: number }>; lanes: LaneBox[] } {
   const orderedLanes = swimlanes.length > 0 ? swimlanes : (LAYER_ORDER as string[]);
   const fallbackLane = orderedLanes[1] ?? orderedLanes[0] ?? "app";
@@ -1679,12 +1842,14 @@ function laneLayout(
     const target = lane && groups.has(lane) ? lane : fallbackLane;
     groups.get(target)?.push(m.id);
   }
-  const maxRows = Math.max(1, ...[...groups.values()].map((g) => Math.min(g.length, LANE_MAX_ROWS)));
+  const nonEmptyLanes = orderedLanes.filter((l) => (groups.get(l)?.length ?? 0) > 0);
+  const visibleLanes = showEmptyLanes || nonEmptyLanes.length === 0 ? orderedLanes : nonEmptyLanes;
+  const maxRows = Math.max(1, ...visibleLanes.map((l) => Math.min(groups.get(l)?.length ?? 0, LANE_MAX_ROWS)));
   const height = LANE_HEADER + LANE_PAD * 2 + maxRows * LANE_ROW_H - (LANE_ROW_H - 84);
   const pos = new Map<string, { x: number; y: number }>();
   const lanes: LaneBox[] = [];
   let x = 0;
-  orderedLanes.forEach((l, idx) => {
+  visibleLanes.forEach((l, idx) => {
     const members = groups.get(l) ?? [];
     members.sort((a, b) => {
       if (lens !== "feature-trace" && lensHighlightedIds.size > 0) {
@@ -1705,7 +1870,7 @@ function laneLayout(
       const row = i % LANE_MAX_ROWS;
       pos.set(id, { x: x + LANE_PAD + col * (NODE_W + LANE_COL_GAP), y: LANE_HEADER + LANE_PAD + row * LANE_ROW_H });
     });
-    lanes.push({ id: l, index: idx + 1, lens, x, width, height, count: members.length, highlightCount });
+    lanes.push({ id: l, index: idx + 1, lens, hasJvmNodes, x, width, height, count: members.length, highlightCount });
     x += width + LANE_GAP;
   });
   return { pos, lanes };
@@ -1766,12 +1931,23 @@ const KIND_RANK: Record<CallGraphEdgeKind, number> = {
   xref: 0,
 };
 
+const NOISE_ORIGINS = new Set(["system_lib", "compiler_stub", "third_party_sdk"]);
+
+function isNoiseNode(n: CallGraphNode): boolean {
+  const origin = n.origin?.trim().toLowerCase();
+  if (!origin || !NOISE_ORIGINS.has(origin)) return false;
+  // Preserve boundary sinks, entries, bridges, and nodes carrying explicit behaviors.
+  if (n.layer === "sink" || n.is_entry || n.is_jni_bridge || Boolean(n.behavior?.trim())) return false;
+  return true;
+}
+
 function buildViewModel(
   data: CallGraphData,
   opts: {
     search: string;
     language: CallGraphLang | "all";
     dynamicOnly: boolean;
+    hideNoise?: boolean;
     clustered: boolean;
     expanded: Set<string>;
     /** "Only this flow / path": drop every node outside the highlight. */
@@ -1786,6 +1962,9 @@ function buildViewModel(
   if (opts.restrictTo) {
     const keep = opts.restrictTo;
     nodes = nodes.filter((n) => keep.has(n.id));
+  }
+  if (opts.hideNoise) {
+    nodes = nodes.filter((n) => !isNoiseNode(n));
   }
   if (opts.language !== "all") nodes = nodes.filter((n) => n.language === opts.language);
   if (opts.dynamicOnly) nodes = nodes.filter((n) => n.hit_count > 0);
@@ -2200,7 +2379,7 @@ function ClusterNode({ data, selected }: NodeProps<ClusterRFNode>) {
 
 function LaneNode({ data }: NodeProps<LaneRFNode>) {
   const { lane } = data;
-  const m = swimlaneMeta(lane.id, lane.lens);
+  const m = swimlaneMeta(lane.id, lane.lens, lane.hasJvmNodes);
   const Icon = m.icon;
   const showHighlightSplit = lane.lens !== "feature-trace" && lane.count > 0;
   return (
@@ -2294,6 +2473,8 @@ function FlowCanvas({
   topicLens,
   activeSwimlanes,
   swimlaneOf,
+  showEmptyLanes,
+  hasJvmNodes,
   lensHighlightedIds,
   diffAddedIds,
   diffChangedIds,
@@ -2324,6 +2505,8 @@ function FlowCanvas({
   topicLens: RevlabTopicLens;
   activeSwimlanes: string[];
   swimlaneOf: Map<string, string>;
+  showEmptyLanes: boolean;
+  hasJvmNodes: boolean;
   lensHighlightedIds: Set<string>;
   diffAddedIds: Set<string>;
   diffChangedIds: Set<string>;
@@ -2370,7 +2553,16 @@ function FlowCanvas({
 
   const geometry = React.useMemo(() => {
     if (layout === "lanes") {
-      return laneLayout(view.methods, view.edges, activeSwimlanes, swimlaneOf, topicLens, lensHighlightedIds);
+      return laneLayout(
+        view.methods,
+        view.edges,
+        activeSwimlanes,
+        swimlaneOf,
+        topicLens,
+        lensHighlightedIds,
+        showEmptyLanes,
+        hasJvmNodes,
+      );
     }
     const ids = [...view.methods.map((m) => m.id), ...view.clusters.map((c) => c.id)];
     const entries = new Set(view.methods.filter((m) => m.is_entry).map((m) => m.id));
@@ -2378,7 +2570,7 @@ function FlowCanvas({
       pos: layeredLayout(ids, view.edges, view.clusters.length ? CLUSTER_ROW_H : ROW_H, entries),
       lanes: [] as LaneBox[],
     };
-  }, [view, layout, activeSwimlanes, swimlaneOf, topicLens, lensHighlightedIds]);
+  }, [view, layout, activeSwimlanes, swimlaneOf, topicLens, lensHighlightedIds, showEmptyLanes, hasJvmNodes]);
 
   const lensActive = topicLens !== "feature-trace" && lensHighlightedIds.size > 0;
 
@@ -2715,9 +2907,9 @@ function FlowCanvas({
         diffActive ||
         !!scopeTaskId ||
         !!activeProtectionCategory) && (
-        <Panel position="top-left">
-          <div className="flex max-w-[calc(100vw-460px)] flex-col items-start gap-1.5 text-[11px]">
-            <div className="flex flex-wrap items-center gap-1.5">
+        <Panel position="top-left" className="max-w-[calc(100%-30px)]">
+          <div className="flex max-w-full flex-col items-start gap-1.5 text-[11px]">
+            <div className="flex max-w-full flex-wrap items-center gap-1.5">
               {scopeTaskId && (
                 <div
                   data-testid="canvas-task-scope-pill"
@@ -2792,7 +2984,7 @@ function FlowCanvas({
                       : `${activeLineTitle}: ${researchMatchedIds.size} text-inferred graph node matches`
                   }
                   className={cn(
-                    "inline-flex h-6 max-w-[300px] items-center gap-1.5 rounded-md border bg-card/95 px-2 font-medium shadow-sm backdrop-blur transition-colors hover:bg-accent",
+                    "inline-flex h-6 max-w-[min(300px,100%)] items-center gap-1.5 rounded-md border bg-card/95 px-2 font-medium shadow-sm backdrop-blur transition-colors hover:bg-accent",
                     researchMatchedOnly
                       ? "border-indigo-500/50 bg-indigo-500/12 text-indigo-700 dark:text-indigo-300"
                       : "border-indigo-500/30 text-indigo-700 dark:text-indigo-300",
@@ -2808,7 +3000,7 @@ function FlowCanvas({
               {activeLineTitle && researchMatchedIds.size === 0 && (
                 <div
                   data-testid="research-zero-hit-pill"
-                  className="inline-flex h-6 max-w-[340px] items-center gap-1.5 rounded-md border border-border/70 bg-card/90 px-2 text-muted-foreground shadow-sm backdrop-blur"
+                  className="inline-flex h-6 max-w-[min(340px,100%)] items-center gap-1.5 rounded-md border border-border/70 bg-card/90 px-2 text-muted-foreground shadow-sm backdrop-blur"
                   title={
                     isZh
                       ? `研究线「${activeLineTitle}」· 0 处图节点文本推断命中`
@@ -2835,26 +3027,36 @@ function FlowCanvas({
         </Panel>
       )}
       <Panel position="top-right">
-        <GraphLegend />
+        <GraphLegend view={view} />
       </Panel>
     </ReactFlow>
   );
 }
 
-function GraphLegend() {
+function GraphLegend({ view }: { view: ViewModel }) {
   const [open, setOpen] = React.useState(false);
-  const edgeKinds: CallGraphEdgeKind[] = [
-    "static",
-    "dynamic",
-    "jni",
-    "reflect",
-    "ipc",
-    "hook",
-    "syscall",
-    "network",
-    "mem_rw",
-    "data_flow",
-  ];
+  const { presentLangs, presentBehaviors, presentEdgeKinds } = React.useMemo(() => {
+    const langSet = new Set<string>();
+    const behSet = new Set<string>();
+    const edgeSet = new Set<CallGraphEdgeKind>();
+    for (const m of view.methods) {
+      if (m.language?.trim()) langSet.add(m.language.trim());
+      if (m.behavior?.trim()) behSet.add(m.behavior.trim());
+    }
+    for (const c of view.clusters) {
+      for (const l of c.langs) {
+        if (l?.trim()) langSet.add(l.trim());
+      }
+    }
+    for (const e of view.edges) {
+      if (e.kind) edgeSet.add(e.kind);
+    }
+    return {
+      presentLangs: [...langSet],
+      presentBehaviors: [...behSet],
+      presentEdgeKinds: [...edgeSet],
+    };
+  }, [view]);
   return (
     <div className="rounded-lg border bg-card/95 text-[11px] shadow-sm backdrop-blur">
       <button
@@ -2869,40 +3071,52 @@ function GraphLegend() {
       </button>
       {open && (
         <div className="flex w-64 flex-col gap-2 border-t px-2.5 py-2">
-          <div className="flex flex-wrap gap-x-2.5 gap-y-1">
-            {(Object.keys(LANG_META) as CallGraphLang[]).map((l) => (
-              <span key={l} className="inline-flex items-center gap-1">
-                <span className="size-2 rounded-sm" style={{ backgroundColor: LANG_META[l].hex }} />
-                {LANG_META[l].label}
-              </span>
-            ))}
-          </div>
-          <div className="flex flex-wrap gap-1 border-t pt-1.5">
-            {(Object.keys(BEHAVIOR_STYLE) as CallGraphBehavior[]).map((b) => (
-              <BehaviorBadge key={b} behavior={b} />
-            ))}
-          </div>
-          <div className="grid grid-cols-2 gap-x-3 gap-y-1 border-t pt-1.5 text-muted-foreground">
-            {edgeKinds.map((k) => {
-              const v = edgeVisual({ kind: k, hit_count: k === "dynamic" ? 3 : 0, is_jni: false });
-              return (
-                <span key={k} className="inline-flex items-center gap-1.5">
-                  <svg width="18" height="4" aria-hidden="true">
-                    <line
-                      x1="0"
-                      y1="2"
-                      x2="18"
-                      y2="2"
-                      stroke={v.stroke}
-                      strokeWidth={Math.min(2.5, v.width + 0.4)}
-                      strokeDasharray={v.dashed ? "4 3" : undefined}
-                    />
-                  </svg>
-                  {edgeKindLabel(k)}
-                </span>
-              );
-            })}
-          </div>
+          {presentLangs.length > 0 && (
+            <div className="flex flex-wrap gap-x-2.5 gap-y-1">
+              {presentLangs.map((l) => {
+                const lm = langMeta(l);
+                return (
+                  <span key={l} className="inline-flex items-center gap-1">
+                    <span className="size-2 rounded-sm" style={{ backgroundColor: lm.hex }} />
+                    {lm.label}
+                  </span>
+                );
+              })}
+            </div>
+          )}
+          {presentBehaviors.length > 0 && (
+            <div className="flex flex-wrap gap-1 border-t pt-1.5">
+              {presentBehaviors.map((b) => (
+                <BehaviorBadge key={b} behavior={b} />
+              ))}
+            </div>
+          )}
+          {presentEdgeKinds.length > 0 && (
+            <div className="grid grid-cols-2 gap-x-3 gap-y-1 border-t pt-1.5 text-muted-foreground">
+              {presentEdgeKinds.map((k) => {
+                const v = edgeVisual({ kind: k, hit_count: k === "dynamic" ? 3 : 0, is_jni: false });
+                return (
+                  <span key={k} className="inline-flex items-center gap-1.5">
+                    <svg width="18" height="4" aria-hidden="true">
+                      <line
+                        x1="0"
+                        y1="2"
+                        x2="18"
+                        y2="2"
+                        stroke={v.stroke}
+                        strokeWidth={Math.min(2.5, v.width + 0.4)}
+                        strokeDasharray={v.dashed ? "4 3" : undefined}
+                      />
+                    </svg>
+                    {edgeKindLabel(k)}
+                  </span>
+                );
+              })}
+            </div>
+          )}
+          {presentLangs.length === 0 && presentBehaviors.length === 0 && presentEdgeKinds.length === 0 && (
+            <span className="text-muted-foreground">{t("No visible elements in current view.")}</span>
+          )}
         </div>
       )}
     </div>
@@ -2925,6 +3139,427 @@ function useIsDark(): boolean {
     return () => mo.disconnect();
   }, []);
   return dark;
+}
+
+function shortModuleName(pkg: string, maxLen = 22): string {
+  const s = pkg.trim();
+  if (s.length <= maxLen) return s;
+  if (s.includes(".")) {
+    const parts = s.split(".").filter(Boolean);
+    if (parts.length >= 2) {
+      const tail = parts.slice(-2).join(".");
+      if (tail.length + 1 <= maxLen) return `…${tail}`;
+    }
+  }
+  return `${s.slice(0, Math.max(6, maxLen - 1))}…`;
+}
+
+type ProjectedG6Node = {
+  id: string;
+  isSuper: boolean;
+  pkg: string;
+  title: string;
+  subtitle: string;
+  width: number;
+  height: number;
+  x: number;
+  y: number;
+  count: number;
+  hits: number;
+  hitNodes: number;
+  hasEntry: boolean;
+  hasJni: boolean;
+  lang: string;
+  behavior: string;
+  memberIds: string[];
+};
+
+type ProjectedG6Edge = {
+  id: string;
+  source: string;
+  target: string;
+  isAggregated: boolean;
+  count: number;
+  totalHits: number;
+  hasJni: boolean;
+  hasDynamic: boolean;
+  kind: CallGraphEdgeKind;
+  hasReverse: boolean;
+  rawEdgeKeys: string[];
+  rawPairs: Array<[string, string]>;
+};
+
+type ProjectedG6Graph = {
+  nodes: ProjectedG6Node[];
+  edges: ProjectedG6Edge[];
+  memberToDisplayId: Map<string, string>;
+  superMembers: Map<string, string[]>;
+  superPkgById: Map<string, string>;
+  collapsiblePkgs: string[];
+  expandedPkgsList: string[];
+  collapsedCount: number;
+};
+
+function projectAndLayoutG6(
+  methods: CallGraphNode[],
+  rawEdges: CallGraphEdge[],
+  clustered: boolean,
+  expandedModules: Set<string>,
+  isZh: boolean,
+): ProjectedG6Graph {
+  const pkgMembers = new Map<string, CallGraphNode[]>();
+  for (const m of methods) {
+    const pkg = packageOf(m);
+    const list = pkgMembers.get(pkg);
+    if (list) list.push(m);
+    else pkgMembers.set(pkg, [m]);
+  }
+
+  const collapsiblePkgs: string[] = [];
+  for (const [pkg, list] of pkgMembers) {
+    if (list.length > 1) collapsiblePkgs.push(pkg);
+  }
+  collapsiblePkgs.sort((a, b) => (pkgMembers.get(b)?.length ?? 0) - (pkgMembers.get(a)?.length ?? 0) || a.localeCompare(b));
+
+  const collapsedPkgs = new Set<string>();
+  const expandedPkgsList: string[] = [];
+  if (clustered) {
+    for (const pkg of collapsiblePkgs) {
+      if (expandedModules.has(pkg)) expandedPkgsList.push(pkg);
+      else collapsedPkgs.add(pkg);
+    }
+  }
+
+  const nodes: ProjectedG6Node[] = [];
+  const memberToDisplayId = new Map<string, string>();
+  const superMembers = new Map<string, string[]>();
+  const superPkgById = new Map<string, string>();
+
+  for (const [pkg, list] of pkgMembers) {
+    if (collapsedPkgs.has(pkg)) {
+      const id = clusterId(pkg);
+      const memberIds = list.map((m) => m.id);
+      let hitNodes = 0;
+      let totalHits = 0;
+      let hasEntry = false;
+      let hasJni = false;
+      const langCounts = new Map<string, number>();
+      const behaviorCounts = new Map<string, number>();
+      for (const m of list) {
+        memberToDisplayId.set(m.id, id);
+        if (m.hit_count > 0) {
+          hitNodes += 1;
+          totalHits += m.hit_count;
+        }
+        if (m.is_entry) hasEntry = true;
+        if (m.is_jni_bridge) hasJni = true;
+        if (m.language) langCounts.set(m.language, (langCounts.get(m.language) ?? 0) + 1);
+        if (m.behavior) behaviorCounts.set(m.behavior, (behaviorCounts.get(m.behavior) ?? 0) + 1);
+      }
+      let dominantLang = "";
+      let maxLang = 0;
+      for (const [l, c] of langCounts) {
+        if (c > maxLang) {
+          maxLang = c;
+          dominantLang = l;
+        }
+      }
+      let dominantBehavior = "";
+      let maxBeh = 0;
+      for (const [b, c] of behaviorCounts) {
+        if (c > maxBeh) {
+          maxBeh = c;
+          dominantBehavior = b;
+        }
+      }
+      const subtitle =
+        hitNodes > 0
+          ? isZh
+            ? `⚡${hitNodes} 动态命中 · 点击展开`
+            : `⚡${hitNodes} dynamic · Click to expand`
+          : hasJni
+            ? isZh
+              ? "JNI 桥接 · 点击展开"
+              : "JNI bridge · Click to expand"
+            : hasEntry
+              ? isZh
+                ? "▶ 入口模块 · 点击展开"
+                : "▶ Entry · Click to expand"
+              : isZh
+                ? "点击展开模块"
+                : "Click to expand";
+
+      superMembers.set(id, memberIds);
+      superPkgById.set(id, pkg);
+      nodes.push({
+        id,
+        isSuper: true,
+        pkg,
+        title: `${shortModuleName(pkg, 21)} (${list.length})`,
+        subtitle,
+        width: 210,
+        height: 56,
+        x: 0,
+        y: 0,
+        count: list.length,
+        hits: totalHits,
+        hitNodes,
+        hasEntry,
+        hasJni,
+        lang: dominantLang,
+        behavior: dominantBehavior,
+        memberIds,
+      });
+    } else {
+      for (const m of list) {
+        memberToDisplayId.set(m.id, m.id);
+        const bm = behaviorMeta(m.behavior);
+        const lm = langMeta(m.language);
+        const subtitle =
+          m.hit_count > 0
+            ? `⚡${formatCount(m.hit_count)} · ${lm.label}`
+            : m.is_jni_bridge
+              ? `JNI · ${shortModuleName(pkg, 14)}`
+              : bm
+                ? `${bm.label} · ${lm.label}`
+                : `${lm.label} · ${shortModuleName(pkg, 14)}`;
+        nodes.push({
+          id: m.id,
+          isSuper: false,
+          pkg,
+          title: displayName(m),
+          subtitle,
+          width: 168,
+          height: 38,
+          x: 0,
+          y: 0,
+          count: 1,
+          hits: m.hit_count,
+          hitNodes: m.hit_count > 0 ? 1 : 0,
+          hasEntry: !!m.is_entry,
+          hasJni: !!m.is_jni_bridge,
+          lang: m.language ?? "",
+          behavior: m.behavior ?? "",
+          memberIds: [m.id],
+        });
+      }
+    }
+  }
+
+  // Aggregate edges cleanly per projected (source, target) pair — zero spider web.
+  const aggEdgeMap = new Map<string, ProjectedG6Edge>();
+  const kindRank = (k: CallGraphEdgeKind, jni: boolean, hit: boolean): number => {
+    if (jni || k === "jni") return 4;
+    if (SEMANTIC_KINDS.has(k)) return 3;
+    if (hit || k === "dynamic") return 2;
+    return 1;
+  };
+  for (const e of rawEdges) {
+    const src = memberToDisplayId.get(e.source);
+    const dst = memberToDisplayId.get(e.target);
+    if (!src || !dst || src === dst) continue;
+    const key = `${src}\0${dst}`;
+    const ek = edgeKey(e.source, e.target);
+    const eJni = isJniEdge(e);
+    const eHit = isHitEdge(e);
+    const existing = aggEdgeMap.get(key);
+    if (existing) {
+      existing.count += 1;
+      existing.totalHits += e.hit_count || 0;
+      existing.hasJni = existing.hasJni || eJni;
+      existing.hasDynamic = existing.hasDynamic || eHit;
+      existing.isAggregated = existing.isAggregated || existing.count > 1;
+      if (kindRank(e.kind, eJni, eHit) > kindRank(existing.kind, existing.hasJni, existing.hasDynamic)) {
+        existing.kind = e.kind;
+      }
+      existing.rawEdgeKeys.push(ek);
+      existing.rawPairs.push([e.source, e.target]);
+    } else {
+      aggEdgeMap.set(key, {
+        id: `g6e:${src}=>${dst}`,
+        source: src,
+        target: dst,
+        isAggregated: src.startsWith("cluster:") || dst.startsWith("cluster:"),
+        count: 1,
+        totalHits: e.hit_count || 0,
+        hasJni: eJni,
+        hasDynamic: eHit,
+        kind: e.kind,
+        hasReverse: false,
+        rawEdgeKeys: [ek],
+        rawPairs: [[e.source, e.target]],
+      });
+    }
+  }
+
+  const edges = [...aggEdgeMap.values()];
+  for (const e of edges) {
+    if (aggEdgeMap.has(`${e.target}\0${e.source}`)) e.hasReverse = true;
+  }
+
+  // Balanced, viewport-friendly layout:
+  // - <= 250 projected nodes: left-to-right topological columns for connected nodes + compact grid below for isolated nodes.
+  // - > 250 projected nodes (e.g. explicit "Expand all" on huge graph): instant module-grouped grid with zero overlap.
+  const priorityCompare = (a: ProjectedG6Node, b: ProjectedG6Node) =>
+    Number(b.hasEntry) - Number(a.hasEntry) ||
+    Number(b.isSuper) - Number(a.isSuper) ||
+    b.hitNodes - a.hitNodes ||
+    b.hits - a.hits ||
+    b.count - a.count ||
+    a.title.localeCompare(b.title);
+
+  if (nodes.length > 250) {
+    const sorted = [...nodes].sort((a, b) => a.pkg.localeCompare(b.pkg) || priorityCompare(a, b));
+    const cols = Math.max(6, Math.ceil(Math.sqrt(sorted.length * 1.75)));
+    const cellW = 196;
+    const cellH = 58;
+    sorted.forEach((n, idx) => {
+      const col = idx % cols;
+      const row = Math.floor(idx / cols);
+      n.x = col * cellW;
+      n.y = row * cellH;
+    });
+  } else {
+    const outAdj = new Map<string, string[]>();
+    const inAdj = new Map<string, string[]>();
+    for (const n of nodes) {
+      outAdj.set(n.id, []);
+      inAdj.set(n.id, []);
+    }
+    for (const e of edges) {
+      outAdj.get(e.source)?.push(e.target);
+      inAdj.get(e.target)?.push(e.source);
+    }
+
+    const connected: ProjectedG6Node[] = [];
+    const isolated: ProjectedG6Node[] = [];
+    for (const n of nodes) {
+      if ((outAdj.get(n.id)?.length ?? 0) > 0 || (inAdj.get(n.id)?.length ?? 0) > 0) connected.push(n);
+      else isolated.push(n);
+    }
+
+    const anyExpanded = expandedPkgsList.length > 0 || !clustered;
+    let connectedBottomY = 0;
+
+    if (connected.length > 0) {
+      const rank = new Map<string, number>();
+      const maxDepth = Math.min(10, Math.max(3, connected.length));
+      const roots = connected
+        .filter((n) => (inAdj.get(n.id)?.length ?? 0) === 0)
+        .sort(priorityCompare);
+
+      const bfsFrom = (startId: string) => {
+        const q: string[] = [startId];
+        rank.set(startId, 0);
+        let head = 0;
+        while (head < q.length) {
+          const cur = q[head++];
+          const r = rank.get(cur) ?? 0;
+          for (const nxt of outAdj.get(cur) ?? []) {
+            if (!rank.has(nxt)) {
+              rank.set(nxt, Math.min(maxDepth, r + 1));
+              q.push(nxt);
+            }
+          }
+        }
+      };
+
+      for (const r of roots) {
+        if (!rank.has(r.id)) bfsFrom(r.id);
+      }
+      // Handle pure cycles (nodes with no zero-in-degree ancestor).
+      const remaining = connected.filter((n) => !rank.has(n.id)).sort(priorityCompare);
+      for (const n of remaining) {
+        if (!rank.has(n.id)) bfsFrom(n.id);
+      }
+
+      const rankBuckets = new Map<number, ProjectedG6Node[]>();
+      for (const n of connected) {
+        const r = rank.get(n.id) ?? 0;
+        const arr = rankBuckets.get(r);
+        if (arr) arr.push(n);
+        else rankBuckets.set(r, [n]);
+      }
+
+      const sortedRanks = [...rankBuckets.keys()].sort((a, b) => a - b);
+      const maxPerCol = anyExpanded
+        ? Math.max(6, Math.min(10, Math.ceil(Math.sqrt(connected.length * 0.85))))
+        : Math.max(4, Math.min(6, Math.ceil(Math.sqrt(connected.length * 0.75))));
+
+      // Order each rank by barycenter of upstream neighbors to minimize edge crossings.
+      const orderIndex = new Map<string, number>();
+      const columns: ProjectedG6Node[][] = [];
+      for (const r of sortedRanks) {
+        const bucket = rankBuckets.get(r) ?? [];
+        bucket.sort((a, b) => {
+          const aParents = (inAdj.get(a.id) ?? []).filter((p) => orderIndex.has(p));
+          const bParents = (inAdj.get(b.id) ?? []).filter((p) => orderIndex.has(p));
+          if (aParents.length > 0 && bParents.length > 0) {
+            const aAvg = aParents.reduce((s, p) => s + (orderIndex.get(p) ?? 0), 0) / aParents.length;
+            const bAvg = bParents.reduce((s, p) => s + (orderIndex.get(p) ?? 0), 0) / bParents.length;
+            if (Math.abs(aAvg - bAvg) > 0.01) return aAvg - bAvg;
+          } else if (aParents.length !== bParents.length) {
+            return bParents.length - aParents.length;
+          }
+          return priorityCompare(a, b);
+        });
+        bucket.forEach((n, i) => orderIndex.set(n.id, i));
+        // Wrap tall columns into sub-columns so aspect ratio stays readable.
+        for (let i = 0; i < bucket.length; i += maxPerCol) {
+          columns.push(bucket.slice(i, i + maxPerCol));
+        }
+      }
+
+      const colGap = anyExpanded ? 64 : 92;
+      const rowGap = anyExpanded ? 24 : 32;
+      let cursorX = 0;
+      let maxColHeight = 0;
+      const colHeights = columns.map((col) =>
+        col.reduce((acc, n, i) => acc + n.height + (i > 0 ? rowGap : 0), 0),
+      );
+      for (const h of colHeights) if (h > maxColHeight) maxColHeight = h;
+
+      columns.forEach((col, ci) => {
+        const colW = col.reduce((m, n) => Math.max(m, n.width), 168);
+        const startY = (maxColHeight - colHeights[ci]) / 2;
+        let cursorY = startY;
+        for (const n of col) {
+          n.x = cursorX + colW / 2;
+          n.y = cursorY + n.height / 2;
+          cursorY += n.height + rowGap;
+        }
+        cursorX += colW + colGap;
+      });
+      connectedBottomY = maxColHeight;
+    }
+
+    if (isolated.length > 0) {
+      isolated.sort(priorityCompare);
+      const maxIsoW = isolated.reduce((m, n) => Math.max(m, n.width), 168);
+      const maxIsoH = isolated.reduce((m, n) => Math.max(m, n.height), 38);
+      const cols = Math.max(3, Math.min(8, Math.ceil(Math.sqrt(isolated.length * 1.65))));
+      const cellW = maxIsoW + 28;
+      const cellH = maxIsoH + 22;
+      const startY = connected.length > 0 ? connectedBottomY + 64 : 0;
+      isolated.forEach((n, idx) => {
+        const col = idx % cols;
+        const row = Math.floor(idx / cols);
+        n.x = col * cellW + maxIsoW / 2;
+        n.y = startY + row * cellH + maxIsoH / 2;
+      });
+    }
+  }
+
+  return {
+    nodes,
+    edges,
+    memberToDisplayId,
+    superMembers,
+    superPkgById,
+    collapsiblePkgs,
+    expandedPkgsList,
+    collapsedCount: collapsedPkgs.size,
+  };
 }
 
 function G6Canvas({
@@ -2954,7 +3589,7 @@ function G6Canvas({
   fitViewSeq,
   onSelectMethod,
 }: {
-  /** Always the unclustered view: G6 draws packages as combos around their methods. */
+  /** Always the unclustered view: G6 projects large graphs into 2-Tier Module Overview → Drill-Down. */
   view: ViewModel;
   clustered: boolean;
   topicLens: RevlabTopicLens;
@@ -2986,74 +3621,12 @@ function G6Canvas({
   const graphRef = React.useRef<G6Graph | null>(null);
   const onSelectRef = React.useRef(onSelectMethod);
   onSelectRef.current = onSelectMethod;
-  const viewRef = React.useRef(view);
-  viewRef.current = view;
   const dark = useIsDark();
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState<string | null>(null);
   const [zoomTier, setZoomTier] = React.useState<"far" | "mid" | "near">("mid");
-  const [allCombosExpanded, setAllCombosExpanded] = React.useState(false);
-  const [comboVersion, setComboVersion] = React.useState(0);
-  const comboIdsRef = React.useRef<string[]>([]);
-  const largeComboIdsRef = React.useRef<string[]>([]);
-  const comboBusyRef = React.useRef(false);
-  const savedViewportRef = React.useRef<{ structureKey: string; zoom: number; pos: [number, number] } | null>(null);
-
-  const comboStyleFor = React.useCallback(
-    (collapsed: boolean, isDark: boolean) => ({
-      collapsed,
-      fillOpacity: collapsed ? 0.92 : 0.62,
-      stroke: collapsed ? (isDark ? "#6366f1" : "#4f46e5") : isDark ? "#404040" : "#cbd5e1",
-      lineWidth: collapsed ? 1.8 : 1.2,
-      lineDash: collapsed ? [] : [4, 4],
-    }),
-    [],
-  );
-
-  const syncAllCombosExpanded = React.useCallback((g: G6Graph) => {
-    const ids = comboIdsRef.current;
-    if (ids.length === 0) {
-      setAllCombosExpanded(true);
-      return;
-    }
-    let anyCollapsed = false;
-    for (const cid of ids) {
-      try {
-        if (g.getComboData(cid)?.style?.collapsed) {
-          anyCollapsed = true;
-          break;
-        }
-      } catch {
-        /* ignore */
-      }
-    }
-    setAllCombosExpanded(!anyCollapsed);
-  }, []);
-
-  const needsExpandedRelayout = React.useCallback((g: G6Graph, expandedComboIds: string[]): boolean => {
-    for (const cid of expandedComboIds) {
-      let children: Array<{ style?: { x?: number; y?: number } }> = [];
-      try {
-        children = (g.getChildrenData(cid) as Array<{ style?: { x?: number; y?: number } }>) ?? [];
-      } catch {
-        children = [];
-      }
-      for (const child of children) {
-        const x = child.style?.x;
-        const y = child.style?.y;
-        if (
-          typeof x !== "number" ||
-          typeof y !== "number" ||
-          !Number.isFinite(x) ||
-          !Number.isFinite(y) ||
-          (x === 0 && y === 0)
-        ) {
-          return true;
-        }
-      }
-    }
-    return false;
-  }, []);
+  const savedViewportRef = React.useRef<{ renderKey: string; zoom: number; pos: [number, number] } | null>(null);
+  const pendingFocusIdRef = React.useRef<string | null>(null);
 
   // Stable structural signature: visual-only changes (selection, lens highlight, diff, research)
   // NEVER tear down and rebuild the G6 instance or reset the viewport!
@@ -3063,184 +3636,328 @@ function G6Canvas({
     return `${clustered ? "1" : "0"}|${view.methods.length}|${view.edges.length}|${mIds}|${eIds}`;
   }, [view.methods, view.edges, clustered]);
 
-  const hasCombos = React.useMemo(() => {
-    if (!clustered) return false;
-    const pkgSize = new Map<string, number>();
+  const collapsiblePkgs = React.useMemo(() => {
+    if (!clustered) return [] as string[];
+    const counts = new Map<string, number>();
     for (const m of view.methods) {
       const p = packageOf(m);
-      const next = (pkgSize.get(p) ?? 0) + 1;
-      if (next > 1) return true;
-      pkgSize.set(p, next);
+      counts.set(p, (counts.get(p) ?? 0) + 1);
     }
-    return false;
+    return [...counts.entries()]
+      .filter(([, n]) => n > 1)
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([pkg]) => pkg);
   }, [view.methods, clustered]);
 
-  const handleToggleAllCombos = React.useCallback(async () => {
-    const g = graphRef.current;
-    if (!g || comboIdsRef.current.length === 0 || comboBusyRef.current) return;
-    comboBusyRef.current = true;
-    const nextExpandAll = !allCombosExpanded;
-    try {
-      if (nextExpandAll) {
-        const toExpand: string[] = [];
-        for (const id of comboIdsRef.current) {
-          if (g.getComboData(id)?.style?.collapsed) {
-            toExpand.push(id);
-            await g.expandElement(id, false);
-          }
-        }
-        if (toExpand.length > 0) {
-          g.updateComboData(toExpand.map((id) => ({ id, style: comboStyleFor(false, dark) })));
-          if (needsExpandedRelayout(g, toExpand)) {
-            await g.layout();
-          } else {
-            await g.draw();
-          }
-        }
-      } else {
-        const targets = largeComboIdsRef.current.length > 0 ? largeComboIdsRef.current : comboIdsRef.current;
-        const toCollapse: string[] = [];
-        for (const id of targets) {
-          if (!g.getComboData(id)?.style?.collapsed) {
-            toCollapse.push(id);
-            await g.collapseElement(id, false);
-          }
-        }
-        if (toCollapse.length > 0) {
-          g.updateComboData(toCollapse.map((id) => ({ id, style: comboStyleFor(true, dark) })));
-          await g.draw();
-        }
-      }
-      syncAllCombosExpanded(g);
-      setComboVersion((v) => v + 1);
-      await g.fitView();
-    } catch {
-      /* ignore if graph destroyed mid-toggle */
-    } finally {
-      comboBusyRef.current = false;
-    }
-  }, [allCombosExpanded, dark, comboStyleFor, needsExpandedRelayout, syncAllCombosExpanded]);
+  const hasCombos = collapsiblePkgs.length > 0;
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: viewRef tracks latest view for structural rebuilds only when structureKey or dark changes.
+  // Per-structureKey expanded module set (zero 1-frame stale flash on graph change):
+  // - Graphs > 80 nodes default to crisp 2-Tier Module Overview (all multi-node modules collapsed).
+  // - Graphs <= 80 nodes default to expanded method cards.
+  const [expandedState, setExpandedState] = React.useState<{ key: string; modules: Set<string> }>(() => ({
+    key: "",
+    modules: new Set(),
+  }));
+
+  const expandedModules = React.useMemo(() => {
+    if (expandedState.key === structureKey) return expandedState.modules;
+    if (!clustered || view.methods.length > 80) return new Set<string>();
+    return new Set(collapsiblePkgs);
+  }, [expandedState, structureKey, clustered, view.methods.length, collapsiblePkgs]);
+
+  const setExpandedModules = React.useCallback(
+    (updater: (prev: Set<string>) => Set<string>) => {
+      setExpandedState((prev) => {
+        const base =
+          prev.key === structureKey
+            ? prev.modules
+            : !clustered || view.methods.length > 80
+              ? new Set<string>()
+              : new Set(collapsiblePkgs);
+        return { key: structureKey, modules: updater(base) };
+      });
+    },
+    [structureKey, clustered, view.methods.length, collapsiblePkgs],
+  );
+
+  const allCombosExpanded = !hasCombos || collapsiblePkgs.every((pkg) => expandedModules.has(pkg));
+  const expandedModuleCount = collapsiblePkgs.filter((pkg) => expandedModules.has(pkg)).length;
+
+  const projected = React.useMemo(
+    () => projectAndLayoutG6(view.methods, view.edges, clustered, expandedModules, isZh),
+    [view.methods, view.edges, clustered, expandedModules, isZh],
+  );
+  const projectedRef = React.useRef(projected);
+  projectedRef.current = projected;
+
+  const renderKey = React.useMemo(() => {
+    const expKey = [...expandedModules].sort().join("\0");
+    return `${structureKey}||${expKey}`;
+  }, [structureKey, expandedModules]);
+
+  const handleToggleAllCombos = React.useCallback(() => {
+    if (!hasCombos) return;
+    if (allCombosExpanded) {
+      setExpandedModules(() => new Set());
+    } else {
+      if (view.methods.length > 250) {
+        toast.info(
+          isZh
+            ? `已展开全部 ${view.methods.length} 个节点（点击「按模块折叠」可一键返回模块总览）`
+            : `Expanded all ${view.methods.length} nodes (click Collapse modules to return to overview)`,
+        );
+      }
+      setExpandedModules(() => new Set(collapsiblePkgs));
+    }
+  }, [hasCombos, allCombosExpanded, view.methods.length, isZh, collapsiblePkgs, setExpandedModules]);
+
+  const handleCollapseModules = React.useCallback(() => {
+    setExpandedModules(() => new Set());
+  }, [setExpandedModules]);
+
+  const handleCollapseSingleModule = React.useCallback(
+    (pkg: string) => {
+      setExpandedModules((prev) => {
+        const next = new Set(prev);
+        next.delete(pkg);
+        return next;
+      });
+    },
+    [setExpandedModules],
+  );
+
+  const handleExpandSingleModuleRef = React.useRef((pkg: string) => {
+    void pkg;
+  });
+  handleExpandSingleModuleRef.current = (pkg: string) => {
+    setExpandedModules((prev) => {
+      const next = new Set(prev);
+      next.add(pkg);
+      return next;
+    });
+  };
+
+  // Build / rebuild G6 instance ONLY when projected structure (renderKey) or theme (dark) changes.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: projectedRef tracks latest projection for renderKey/dark rebuilds.
   React.useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
-    const curView = viewRef.current;
+    const curProjected = projectedRef.current;
     let disposed = false;
     let graph: G6Graph | null = null;
     let zoomRaf = 0;
     setLoading(true);
     setError(null);
 
-    const methodIds = new Set(curView.methods.map((m) => m.id));
-    const pkgSize = new Map<string, number>();
-    if (clustered) for (const m of curView.methods) pkgSize.set(packageOf(m), (pkgSize.get(packageOf(m)) ?? 0) + 1);
-    const comboPkgs = [...pkgSize].filter(([, n]) => n > 1).map(([pkg, n]) => ({ pkg, n }));
-    const comboSet = new Set(comboPkgs.map((c) => c.pkg));
-    const comboMode = comboPkgs.length > 0;
-    const autoCollapseLarge = curView.methods.length > 80 && comboMode;
-    const largeCombos = comboPkgs.filter((c) => c.n > 24).map((c) => clusterId(c.pkg));
-    comboIdsRef.current = comboPkgs.map((c) => clusterId(c.pkg));
-    largeComboIdsRef.current = largeCombos;
-    setAllCombosExpanded(!(autoCollapseLarge && largeCombos.length > 0));
-
-    const labelFill = dark ? "#e5e7eb" : "#1f2937";
-    const textBg = dark ? "#0a0a0a" : "#ffffff";
-
-    const zoomToTier = (z: number): "far" | "mid" | "near" => (z < 0.55 ? "far" : z < 0.95 ? "mid" : "near");
+    const zoomToTier = (z: number): "far" | "mid" | "near" => (z < 0.5 ? "far" : z < 0.9 ? "mid" : "near");
 
     const run = async () => {
       const { Graph } = await import("@antv/g6");
       if (disposed) return;
+
       const options: G6GraphOptions = {
         container: el,
         autoFit: "view",
+        padding: [40, 40, 40, 40],
         theme: dark ? "dark" : "light",
         animation: false,
         data: {
-          nodes: curView.methods.map((m) => ({
-            id: m.id,
-            combo: comboMode && comboSet.has(packageOf(m)) ? clusterId(packageOf(m)) : undefined,
+          nodes: curProjected.nodes.map((n) => ({
+            id: n.id,
+            style: { x: n.x, y: n.y },
             data: {
-              label: displayName(m),
-              lang: m.language,
-              behavior: m.behavior ?? "",
-              hits: m.hit_count,
-              jni: !!m.is_jni_bridge,
-              entry: !!m.is_entry,
+              isSuper: n.isSuper,
+              pkg: n.pkg,
+              title: n.title,
+              subtitle: n.subtitle,
+              width: n.width,
+              height: n.height,
+              count: n.count,
+              hits: n.hits,
+              hitNodes: n.hitNodes,
+              hasEntry: n.hasEntry,
+              hasJni: n.hasJni,
+              lang: n.lang,
+              behavior: n.behavior,
             },
           })),
-          edges: curView.edges
-            .filter((e) => methodIds.has(e.source) && methodIds.has(e.target))
-            .map((e) => ({
-              id: e.id,
-              source: e.source,
-              target: e.target,
-              data: { kind: e.kind, hits: e.hit_count, jni: e.is_jni },
-            })),
-          combos: comboPkgs.map((c) => ({
-            id: clusterId(c.pkg),
-            data: { pkg: c.pkg, size: c.n },
-            style: autoCollapseLarge && c.n > 24 ? { collapsed: true } : undefined,
+          edges: curProjected.edges.map((e) => ({
+            id: e.id,
+            source: e.source,
+            target: e.target,
+            data: {
+              isAggregated: e.isAggregated,
+              count: e.count,
+              hits: e.totalHits,
+              jni: e.hasJni,
+              dynamic: e.hasDynamic,
+              kind: e.kind,
+              hasReverse: e.hasReverse,
+            },
           })),
         },
         node: {
-          type: "circle",
+          type: "rect",
           style: (d) => {
+            const isSuper = Boolean(d.data?.isSuper);
             const hits = Number(d.data?.hits ?? 0);
-            const lang = String(d.data?.lang ?? "");
-            const b = behaviorMeta(String(d.data?.behavior ?? ""));
+            const hitNodes = Number(d.data?.hitNodes ?? 0);
+            const hasJni = Boolean(d.data?.hasJni);
+            const hasEntry = Boolean(d.data?.hasEntry);
+            const behavior = String(d.data?.behavior ?? "");
+            const bm = behaviorMeta(behavior);
+            const title = String(d.data?.title ?? d.id);
+            const subtitle = String(d.data?.subtitle ?? "");
+
+            if (isSuper) {
+              const stroke =
+                hitNodes > 0
+                  ? dark
+                    ? "#34d399"
+                    : "#059669"
+                  : hasJni
+                    ? dark
+                      ? "#e879f9"
+                      : "#c026d3"
+                    : dark
+                      ? "#818cf8"
+                      : "#4f46e5";
+              return {
+                size: [210, 56],
+                radius: 10,
+                fill: dark ? "#1e293b" : "#ffffff",
+                stroke,
+                lineWidth: 2,
+                opacity: 1,
+                cursor: "pointer",
+                shadowColor: dark ? "rgba(0, 0, 0, 0.45)" : "rgba(15, 23, 42, 0.12)",
+                shadowBlur: 10,
+                shadowOffsetY: 3,
+                label: true,
+                labelText: title,
+                labelPlacement: "center",
+                labelOffsetY: -10,
+                labelFill: dark ? "#f8fafc" : "#0f172a",
+                labelFontSize: 13,
+                labelFontWeight: 700,
+                labelWordWrap: true,
+                labelMaxWidth: "90%",
+                labelMaxLines: 1,
+                labelTextOverflow: "ellipsis",
+                labelBackground: false,
+                badge: true,
+                badges: subtitle
+                  ? [
+                      {
+                        text: subtitle,
+                        placement: "bottom" as const,
+                        offsetY: -8,
+                        background: false,
+                        fill: hitNodes > 0 ? (dark ? "#6ee7b7" : "#047857") : dark ? "#cbd5e1" : "#475569",
+                        fontSize: 11,
+                        fontWeight: 500,
+                        wordWrap: true,
+                        wordWrapWidth: 192,
+                        maxLines: 1,
+                        textOverflow: "ellipsis",
+                      },
+                    ]
+                  : [],
+              };
+            }
+
+            const stroke = hasJni
+              ? EDGE_HEX.jni
+              : hits > 0
+                ? dark
+                  ? "#34d399"
+                  : "#059669"
+                : bm
+                  ? bm.hex
+                  : hasEntry
+                    ? dark
+                      ? "#60a5fa"
+                      : "#2563eb"
+                    : dark
+                      ? "#94a3b8"
+                      : "#64748b";
             return {
-              size: hits > 0 ? Math.min(30, 12 + Math.log2(hits + 1) * 3) : b ? 14 : 10,
-              fill: b?.hex ?? langMeta(lang).hex,
-              stroke: d.data?.jni ? EDGE_HEX.jni : hits > 0 ? EDGE_HEX.dynamic : dark ? "#262626" : "#ffffff",
-              lineWidth: d.data?.jni || hits > 0 ? 2.5 : 1,
+              size: [168, 38],
+              radius: 8,
+              fill: dark ? "#0f172a" : "#ffffff",
+              stroke,
+              lineWidth: hasJni || hits > 0 || hasEntry ? 2 : 1.5,
               opacity: 1,
+              cursor: "pointer",
+              shadowColor: dark ? "rgba(0, 0, 0, 0.35)" : "rgba(15, 23, 42, 0.08)",
+              shadowBlur: 6,
+              shadowOffsetY: 2,
               label: true,
-              labelText: String(d.data?.label ?? d.id),
-              labelFill: labelFill,
-              labelFontSize: 9,
-              labelPlacement: "bottom",
-              labelBackground: true,
-              labelBackgroundFill: textBg,
-              labelBackgroundOpacity: 0.75,
-              badges: d.data?.entry ? [{ text: "▶", placement: "left-top", fontSize: 8 }] : [],
+              labelText: hasEntry ? `▶ ${title}` : title,
+              labelPlacement: "center",
+              labelOffsetY: -7,
+              labelFill: dark ? "#f8fafc" : "#0f172a",
+              labelFontSize: 11.5,
+              labelFontWeight: 600,
+              labelWordWrap: true,
+              labelMaxWidth: "90%",
+              labelMaxLines: 1,
+              labelTextOverflow: "ellipsis",
+              labelBackground: false,
+              badge: true,
+              badges: subtitle
+                ? [
+                    {
+                      text: subtitle,
+                      placement: "bottom" as const,
+                      offsetY: -5,
+                      background: false,
+                      fill: hits > 0 ? (dark ? "#6ee7b7" : "#047857") : dark ? "#94a3b8" : "#475569",
+                      fontSize: 9.5,
+                      fontWeight: 500,
+                      wordWrap: true,
+                      wordWrapWidth: 152,
+                      maxLines: 1,
+                      textOverflow: "ellipsis",
+                    },
+                  ]
+                : [],
             };
           },
           state: {
-            selected: { lineWidth: 4, stroke: "#3b82f6", labelFontWeight: 700, label: true },
-            hl_path: { lineWidth: 4, stroke: HL_HEX.path, labelFontWeight: 700 },
-            hl_flow: { lineWidth: 4, stroke: HL_HEX.flow, labelFontWeight: 700 },
+            selected: { lineWidth: 3.5, stroke: "#3b82f6", labelFontWeight: 700, label: true },
+            hl_path: { lineWidth: 3.5, stroke: HL_HEX.path, labelFontWeight: 700, label: true },
+            hl_flow: { lineWidth: 3.5, stroke: HL_HEX.flow, labelFontWeight: 700, label: true },
             diff_added: {
-              lineWidth: 4,
+              lineWidth: 3,
               stroke: "#10b981",
               halo: true,
               haloStroke: "#10b981",
               haloLineWidth: 6,
-              haloStrokeOpacity: 0.3,
+              haloStrokeOpacity: 0.28,
               labelFontWeight: 700,
             },
             diff_changed: {
-              lineWidth: 4,
+              lineWidth: 3,
               stroke: "#f59e0b",
               halo: true,
               haloStroke: "#f59e0b",
               haloLineWidth: 6,
-              haloStrokeOpacity: 0.3,
+              haloStrokeOpacity: 0.28,
               labelFontWeight: 700,
             },
             diff_migrated: {
-              lineWidth: 4,
+              lineWidth: 3,
               stroke: "#0284c7",
               halo: true,
               haloStroke: "#0284c7",
               haloLineWidth: 6,
-              haloStrokeOpacity: 0.3,
+              haloStrokeOpacity: 0.28,
               labelFontWeight: 700,
             },
-            diff_dim: { opacity: 0.25 },
+            diff_dim: { opacity: 0.28 },
             lens_decision: {
-              lineWidth: 3.5,
+              lineWidth: 3,
               stroke: "#7c3aed",
               halo: true,
               haloStroke: "#7c3aed",
@@ -3249,7 +3966,7 @@ function G6Canvas({
               labelFontWeight: 700,
             },
             lens_protection: {
-              lineWidth: 3.5,
+              lineWidth: 3,
               stroke: "#f59e0b",
               halo: true,
               haloStroke: "#f59e0b",
@@ -3258,7 +3975,7 @@ function G6Canvas({
               labelFontWeight: 700,
             },
             lens_security: {
-              lineWidth: 3.5,
+              lineWidth: 3,
               stroke: "#0284c7",
               halo: true,
               haloStroke: "#0284c7",
@@ -3266,129 +3983,129 @@ function G6Canvas({
               haloStrokeOpacity: 0.25,
               labelFontWeight: 700,
             },
-            research_match: { lineWidth: 3.5, stroke: "#6366f1", labelFontWeight: 700 },
+            research_match: { lineWidth: 3, stroke: "#6366f1", labelFontWeight: 700 },
             lens_dim: { opacity: 0.3 },
-            dim: { opacity: 0.12 },
-            label_hidden: { label: false },
+            dim: { opacity: 0.16 },
+            label_hidden: { label: false, badge: false },
           },
         },
         edge: {
-          type: "line",
+          type: (d) => (d.data?.hasReverse ? "quadratic" : "line"),
           style: (d) => {
-            const v = edgeVisual({
-              kind: (d.data?.kind as CallGraphEdgeKind) ?? "static",
-              hit_count: Number(d.data?.hits ?? 0),
-              is_jni: !!d.data?.jni,
-            });
+            const isAgg = Boolean(d.data?.isAggregated);
+            const count = Number(d.data?.count ?? 1);
             const hits = Number(d.data?.hits ?? 0);
+            const jni = Boolean(d.data?.jni);
+            const dynamic = Boolean(d.data?.dynamic);
+            const hasReverse = Boolean(d.data?.hasReverse);
+            const kind = (d.data?.kind as CallGraphEdgeKind) ?? "static";
+
+            if (isAgg) {
+              const stroke = jni
+                ? EDGE_HEX.jni
+                : dynamic || hits > 0
+                  ? dark
+                    ? "#34d399"
+                    : "#059669"
+                  : dark
+                    ? "#94a3b8"
+                    : "#64748b";
+              const lineWidth = Math.min(3, 1.5 + Math.log2(Math.max(1, count)) * 0.45);
+              const badgeText =
+                hits > 0
+                  ? `⚡×${formatCount(hits)}`
+                  : count > 1
+                    ? `×${formatCount(count)}`
+                    : "";
+              return {
+                stroke,
+                lineWidth,
+                opacity: 0.85,
+                strokeOpacity: 0.85,
+                lineDash: [],
+                curveOffset: hasReverse ? 24 : 0,
+                endArrow: true,
+                endArrowSize: 7,
+                labelText: badgeText,
+                labelFontSize: 10,
+                labelFontWeight: 600,
+                labelFill: dark ? "#e2e8f0" : "#1e293b",
+                labelBackground: Boolean(badgeText),
+                labelBackgroundFill: dark ? "#0f172a" : "#ffffff",
+                labelBackgroundStroke: dark ? "#334155" : "#cbd5e1",
+                labelBackgroundLineWidth: 1,
+                labelBackgroundRadius: 4,
+                labelBackgroundOpacity: 0.94,
+                labelPadding: [1, 5],
+              };
+            }
+
+            const v = edgeVisual({ kind, hit_count: hits, is_jni: jni });
+            const stroke = v.tone === "static" ? (dark ? "#94a3b8" : "#64748b") : v.stroke;
+            const badgeText = hits > 0 ? `×${formatCount(hits)}` : "";
             return {
-              stroke: v.stroke,
-              lineWidth: v.width,
-              opacity: 1,
-              strokeOpacity: v.opacity,
-              lineDash: v.dashed ? [4, 3] : [],
+              stroke,
+              lineWidth: Math.max(1.5, Math.min(3, v.width)),
+              opacity: 0.88,
+              strokeOpacity: v.tone === "static" ? 0.78 : Math.max(0.85, v.opacity),
+              lineDash: v.dashed ? [5, 3] : [],
+              curveOffset: hasReverse ? 20 : 0,
               endArrow: true,
-              endArrowSize: 5,
-              labelText: hits > 0 ? `×${formatCount(hits)}` : "",
-              labelFontSize: 8,
-              labelFill: v.stroke,
-              labelBackground: hits > 0,
-              labelBackgroundFill: textBg,
+              endArrowSize: 6,
+              labelText: badgeText,
+              labelFontSize: 9.5,
+              labelFontWeight: 600,
+              labelFill: stroke,
+              labelBackground: Boolean(badgeText),
+              labelBackgroundFill: dark ? "#0f172a" : "#ffffff",
+              labelBackgroundOpacity: 0.9,
+              labelPadding: [1, 4],
             };
           },
           state: {
-            hl_path: { stroke: HL_HEX.path, lineWidth: 3.5, strokeOpacity: 1, lineDash: [] },
-            hl_flow: { stroke: HL_HEX.flow, lineWidth: 3.5, strokeOpacity: 1, lineDash: [] },
-            lens_dim: { strokeOpacity: 0.18, opacity: 0.25 },
-            dim: { strokeOpacity: 0.05, opacity: 0.2 },
+            hl_path: { stroke: HL_HEX.path, lineWidth: 3.5, strokeOpacity: 1, opacity: 1, lineDash: [] },
+            hl_flow: { stroke: HL_HEX.flow, lineWidth: 3.5, strokeOpacity: 1, opacity: 1, lineDash: [] },
+            lens_dim: { strokeOpacity: 0.18, opacity: 0.22 },
+            dim: { strokeOpacity: 0.08, opacity: 0.15 },
           },
         },
-        combo: {
-          type: "rect",
-          style: (d) => ({
-            labelText: `${String(d.data?.pkg ?? d.id)} (${String(d.data?.size ?? "")})`,
-            labelFontSize: 11,
-            labelFontWeight: 600,
-            labelFill: labelFill,
-            labelPlacement: "top",
-            fill: dark ? "#171717" : "#f8fafc",
-            fillOpacity: d.style?.collapsed ? 0.92 : 0.62,
-            stroke: d.style?.collapsed ? (dark ? "#6366f1" : "#4f46e5") : dark ? "#404040" : "#cbd5e1",
-            lineWidth: d.style?.collapsed ? 1.8 : 1.2,
-            lineDash: d.style?.collapsed ? [] : [4, 4],
-            radius: 10,
-            collapsedSize: [190, 52],
-            collapsedMarker: true,
-            collapsedMarkerType: "child-count",
-          }),
-        },
-        layout: comboMode
-          ? {
-              type: "combo-combined",
-              preLayout: true,
-              isLayoutInvisibleNodes: true,
-              comboPadding: 24,
-              comboSpacing: 44,
-              nodeSize: 40,
-              nodeSpacing: 16,
-              layout: (comboId: string | null) =>
-                !comboId
-                  ? { type: "antv-dagre", rankdir: "LR", nodesep: 48, ranksep: 90, controlPoints: false }
-                  : { type: "grid", preventOverlap: true, preventOverlapPadding: 18, nodeSize: 40, condense: false },
-            }
-          : {
-              type: "antv-dagre",
-              rankdir: "LR",
-              nodesep: 36,
-              ranksep: 72,
-            },
         behaviors: [
           "drag-canvas",
           "zoom-canvas",
           "drag-element",
           { type: "hover-activate", degree: 1 },
         ],
-        plugins: [{ type: "minimap", size: [180, 120], position: "right-bottom" }],
+        plugins: [
+          {
+            key: "revlab-minimap",
+            type: "minimap",
+            size: [180, 120],
+            position: "right-bottom",
+            containerStyle: {
+              background: dark ? "rgba(15, 23, 42, 0.92)" : "rgba(255, 255, 255, 0.92)",
+              border: dark ? "1px solid rgba(148, 163, 184, 0.24)" : "1px solid rgba(15, 23, 42, 0.14)",
+              borderRadius: "8px",
+              boxShadow: "0 2px 8px rgba(0, 0, 0, 0.14)",
+            },
+            maskStyle: {
+              background: dark ? "rgba(99, 102, 241, 0.22)" : "rgba(99, 102, 241, 0.16)",
+              border: dark ? "1px solid rgba(129, 140, 248, 0.65)" : "1px solid rgba(79, 70, 229, 0.55)",
+            },
+          },
+        ],
       };
+
       graph = new Graph(options);
       graphRef.current = graph;
       graph.on("node:click", (evt: unknown) => {
         const id = (evt as { target?: { id?: string } }).target?.id;
-        if (id) onSelectRef.current(id);
-      });
-      graph.on("combo:click", (evt: unknown) => {
-        const id = (evt as { target?: { id?: string } }).target?.id;
-        if (!id || !graph || comboBusyRef.current) return;
-        const g = graph;
-        comboBusyRef.current = true;
-        void (async () => {
-          try {
-            const comboData = g.getComboData(id);
-            const wasCollapsed = Boolean(comboData?.style?.collapsed);
-            if (wasCollapsed) {
-              await g.expandElement(id, false);
-              g.updateComboData([{ id, style: comboStyleFor(false, dark) }]);
-              if (needsExpandedRelayout(g, [id])) {
-                await g.layout();
-                await g.fitView();
-              } else {
-                await g.draw();
-              }
-            } else {
-              await g.collapseElement(id, false);
-              g.updateComboData([{ id, style: comboStyleFor(true, dark) }]);
-              await g.draw();
-            }
-            if (!disposed) {
-              syncAllCombosExpanded(g);
-              setComboVersion((v) => v + 1);
-            }
-          } catch {
-            /* ignore */
-          } finally {
-            comboBusyRef.current = false;
-          }
-        })();
+        if (!id) return;
+        const pkg = projectedRef.current.superPkgById.get(id);
+        if (pkg !== undefined) {
+          handleExpandSingleModuleRef.current(pkg);
+          return;
+        }
+        onSelectRef.current(id);
       });
       graph.on("canvas:click", () => onSelectRef.current(null));
       graph.on("aftertransform", () => {
@@ -3400,7 +4117,7 @@ function G6Canvas({
             const z = graph.getZoom();
             const pos = graph.getPosition();
             if (Number.isFinite(z)) {
-              savedViewportRef.current = { structureKey, zoom: z, pos: [pos[0] ?? 0, pos[1] ?? 0] };
+              savedViewportRef.current = { renderKey, zoom: z, pos: [pos[0] ?? 0, pos[1] ?? 0] };
               const nextTier = zoomToTier(z);
               setZoomTier((prev) => (prev === nextTier ? prev : nextTier));
             }
@@ -3413,16 +4130,44 @@ function G6Canvas({
       await graph.render();
       if (disposed) return;
 
-      // Restore cached viewport if only theme changed for the exact same graph structure.
+      // Restore cached viewport if only theme changed for the exact same projected graph.
       const prevVp = savedViewportRef.current;
-      if (prevVp && prevVp.structureKey === structureKey) {
+      let restoredViewport = false;
+      if (prevVp && prevVp.renderKey === renderKey) {
         try {
           await graph.zoomTo(prevVp.zoom, false);
           await graph.translateTo(prevVp.pos, false);
+          restoredViewport = true;
         } catch {
           /* ignore */
         }
       }
+
+      // Clamp overly aggressive zoom-in when only a few module cards exist, so overview stays crisp ~0.85–1.05x.
+      if (!restoredViewport) {
+        try {
+          const z = graph.getZoom();
+          if (Number.isFinite(z) && z > 1.15) {
+            await graph.zoomTo(1.0, false);
+            await graph.fitCenter(false);
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+
+      if (pendingFocusIdRef.current) {
+        const targetFocusId = pendingFocusIdRef.current;
+        pendingFocusIdRef.current = null;
+        if (curProjected.nodes.some((n) => n.id === targetFocusId)) {
+          try {
+            await graph.focusElement(targetFocusId);
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+
       try {
         const z = graph.getZoom();
         if (Number.isFinite(z)) setZoomTier(zoomToTier(z));
@@ -3459,22 +4204,49 @@ function G6Canvas({
           const z = graph.getZoom();
           const pos = graph.getPosition();
           if (Number.isFinite(z)) {
-            savedViewportRef.current = { structureKey, zoom: z, pos: [pos[0] ?? 0, pos[1] ?? 0] };
+            savedViewportRef.current = { renderKey, zoom: z, pos: [pos[0] ?? 0, pos[1] ?? 0] };
           }
         } catch {
           /* ignore */
         }
       }
       graphRef.current = null;
+      if (graph) {
+        // @antv/g6 v5 Minimap uses @antv/util debounce (no .cancel()) and does not guard
+        // renderMinimap/renderMask after destroy(). Neutralize them before destroy() so any
+        // pending 128ms timer becomes a safe no-op instead of reading context.model.getData().
+        try {
+          const minimap = graph.getPluginInstance("revlab-minimap") as
+            | {
+                onRender?: { cancel?: () => void };
+                onTransform?: { cancel?: () => void };
+                onDraw?: { cancel?: () => void };
+                renderMinimap?: () => void;
+                renderMask?: () => void;
+                updateMask?: () => void;
+              }
+            | undefined;
+          if (minimap) {
+            minimap.onRender?.cancel?.();
+            minimap.onTransform?.cancel?.();
+            minimap.onDraw?.cancel?.();
+            minimap.renderMinimap = () => {};
+            minimap.renderMask = () => {};
+            minimap.updateMask = () => {};
+          }
+        } catch {
+          /* ignore */
+        }
+      }
       try {
         graph?.destroy();
       } catch {
-        /* destroying during an in-flight layout can throw; the canvas is gone either way */
+        /* destroying during an in-flight render can throw; the canvas is gone either way */
       }
     };
-  }, [structureKey, clustered, dark]);
+  }, [renderKey, dark]);
 
-  // Selection + diff + flow/path + topic lens + research-line + 3-level semantic zoom as G6 element states.
+  // Selection + diff + flow/path + topic lens + research-line states on both super-nodes and expanded method cards.
   React.useEffect(() => {
     const g = graphRef.current;
     if (!g || loading) return;
@@ -3482,17 +4254,20 @@ function G6Canvas({
     const hlState = highlight ? `hl_${highlight.kind}` : null;
     const lensActive = topicLens !== "feature-trace" && lensHighlightedIds.size > 0;
     const lensState = LENS_ACCENT[topicLens].g6State;
-    for (const m of view.methods) {
+    const cullDenseFarLabels = zoomTier === "far" && projected.nodes.length > 140;
+
+    for (const n of projected.nodes) {
       const s: string[] = [];
-      const inHl = highlight ? highlight.nodes.has(m.id) : false;
-      const inLens = lensActive && lensHighlightedIds.has(m.id);
-      const isDiffAdded = diffActive && diffAddedIds.has(m.id);
-      const isDiffMigrated = diffActive && !isDiffAdded && diffMigratedIds.has(m.id);
-      const isDiffChanged = diffActive && !isDiffAdded && !isDiffMigrated && diffChangedIds.has(m.id);
+      const members = n.memberIds;
+      const inHl = highlight ? members.some((id) => highlight.nodes.has(id)) : false;
+      const inLens = lensActive && members.some((id) => lensHighlightedIds.has(id));
+      const isDiffAdded = diffActive && members.some((id) => diffAddedIds.has(id));
+      const isDiffMigrated = diffActive && !isDiffAdded && members.some((id) => diffMigratedIds.has(id));
+      const isDiffChanged = diffActive && !isDiffAdded && !isDiffMigrated && members.some((id) => diffChangedIds.has(id));
       const isDiffMember = isDiffAdded || isDiffMigrated || isDiffChanged;
-      const isSearchMatched = view.matched.has(m.id);
-      const isResearchMatched = researchMatchedIds.has(m.id);
-      const isSelected = m.id === selectedId;
+      const isSearchMatched = members.some((id) => view.matched.has(id));
+      const isResearchMatched = members.some((id) => researchMatchedIds.has(id));
+      const isSelected = selectedId !== null && members.includes(selectedId);
 
       if (highlight) {
         if (inHl) {
@@ -3519,61 +4294,39 @@ function G6Canvas({
       else if (isDiffChanged) s.push("diff_changed");
       if (isSelected) s.push("selected");
 
-      // 3-level semantic zoom label culling to prevent overlapping text soup:
-      // - far (<0.55): combo titles + selected / search-matched only
-      // - mid (0.55..0.95): combo titles + highlighted / core / selected / entry / hit nodes
-      // - near (>=0.95): all node labels visible
-      if (zoomTier === "far") {
-        if (!isSelected && !isSearchMatched) s.push("label_hidden");
-      } else if (zoomTier === "mid") {
+      // Never hide labels on collapsed module super-nodes; only cull non-priority method cards when zoomed far out on dense graphs.
+      if (!n.isSuper && cullDenseFarLabels) {
         const isPriority =
-          isSelected ||
-          isSearchMatched ||
-          inHl ||
-          inLens ||
-          isDiffMember ||
-          isResearchMatched ||
-          !!m.is_entry ||
-          m.hit_count > 0;
+          isSelected || isSearchMatched || inHl || inLens || isDiffMember || isResearchMatched || n.hasEntry || n.hits > 0;
         if (!isPriority) s.push("label_hidden");
       }
 
-      states[m.id] = s;
+      states[n.id] = s;
     }
-    const collapsedCombos = new Set<string>();
-    for (const cid of comboIdsRef.current) {
-      try {
-        if (g.getComboData(cid)?.style?.collapsed) collapsedCombos.add(cid);
-      } catch {
-        /* ignore */
-      }
-    }
-    const isNodeInCollapsedCombo = (nodeId: string): boolean => {
-      if (collapsedCombos.size === 0) return false;
-      try {
-        const combo = g.getNodeData(nodeId)?.combo;
-        return typeof combo === "string" && collapsedCombos.has(combo);
-      } catch {
-        return false;
-      }
-    };
-    for (const e of view.edges) {
-      if (!states[e.source] || !states[e.target]) continue;
-      if (isNodeInCollapsedCombo(e.source) || isNodeInCollapsedCombo(e.target)) continue;
-      const srcDiff =
-        diffActive && (diffAddedIds.has(e.source) || diffChangedIds.has(e.source) || diffMigratedIds.has(e.source));
-      const dstDiff =
-        diffActive && (diffAddedIds.has(e.target) || diffChangedIds.has(e.target) || diffMigratedIds.has(e.target));
+
+    for (const e of projected.edges) {
       if (highlight) {
-        states[e.id] = [highlight.edges.has(edgeKey(e.source, e.target)) ? (hlState as string) : "dim"];
-      } else if (diffActive && !srcDiff && !dstDiff) {
-        states[e.id] = ["lens_dim"];
-      } else if (lensActive && !lensHighlightedIds.has(e.source) && !lensHighlightedIds.has(e.target)) {
-        states[e.id] = ["lens_dim"];
+        const edgeInHl = e.rawEdgeKeys.some((k) => highlight.edges.has(k));
+        states[e.id] = [edgeInHl ? (hlState as string) : "dim"];
+      } else if (diffActive) {
+        const touchesDiff = e.rawPairs.some(
+          ([src, dst]) =>
+            diffAddedIds.has(src) ||
+            diffChangedIds.has(src) ||
+            diffMigratedIds.has(src) ||
+            diffAddedIds.has(dst) ||
+            diffChangedIds.has(dst) ||
+            diffMigratedIds.has(dst),
+        );
+        states[e.id] = touchesDiff ? [] : ["lens_dim"];
+      } else if (lensActive) {
+        const touchesLens = e.rawPairs.some(([src, dst]) => lensHighlightedIds.has(src) || lensHighlightedIds.has(dst));
+        states[e.id] = touchesLens ? [] : ["lens_dim"];
       } else {
         states[e.id] = [];
       }
     }
+
     void g.setElementState(states).catch(() => undefined);
   }, [
     selectedId,
@@ -3586,10 +4339,8 @@ function G6Canvas({
     diffMigratedIds,
     researchMatchedIds,
     zoomTier,
-    comboVersion,
     loading,
-    view.methods,
-    view.edges,
+    projected,
     view.matched,
   ]);
 
@@ -3600,39 +4351,26 @@ function G6Canvas({
   }, [fitViewSeq, loading]);
 
   React.useEffect(() => {
+    if (!centerRequest || centerRequest.lane) return;
+    const method = view.methods.find((m) => m.id === centerRequest.id);
+    if (!method) return;
+    const pkg = packageOf(method);
+    const displayId = projected.memberToDisplayId.get(method.id);
+    // If target node sits inside a collapsed super-node, expand ONLY that module and focus once rendered.
+    if (displayId && displayId !== method.id) {
+      pendingFocusIdRef.current = method.id;
+      setExpandedModules((prev) => {
+        if (prev.has(pkg)) return prev;
+        const next = new Set(prev);
+        next.add(pkg);
+        return next;
+      });
+      return;
+    }
     const g = graphRef.current;
-    if (!g || loading || !centerRequest || centerRequest.lane) return;
-    if (!view.methods.some((m) => m.id === centerRequest.id)) return;
-    let cancelled = false;
-    void (async () => {
-      try {
-        const nodeData = g.getNodeData(centerRequest.id);
-        const parentComboId = typeof nodeData?.combo === "string" ? nodeData.combo : undefined;
-        if (parentComboId) {
-          const comboData = g.getComboData(parentComboId);
-          if (comboData?.style?.collapsed) {
-            await g.expandElement(parentComboId, false);
-            g.updateComboData([{ id: parentComboId, style: comboStyleFor(false, dark) }]);
-            if (needsExpandedRelayout(g, [parentComboId])) {
-              await g.layout();
-            } else {
-              await g.draw();
-            }
-            if (cancelled) return;
-            syncAllCombosExpanded(g);
-            setComboVersion((v) => v + 1);
-          }
-        }
-        if (cancelled) return;
-        await g.focusElement(centerRequest.id);
-      } catch {
-        /* ignore if graph destroyed */
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [centerRequest, loading, view.methods, dark, comboStyleFor, needsExpandedRelayout, syncAllCombosExpanded]);
+    if (!g || loading) return;
+    void g.focusElement(method.id).catch(() => undefined);
+  }, [centerRequest, loading, view.methods, projected.memberToDisplayId, setExpandedModules]);
 
   return (
     <div className="relative size-full bg-[#f3f4f8] dark:bg-neutral-950">
@@ -3643,26 +4381,55 @@ function G6Canvas({
         !!scopeTaskId ||
         hasCombos ||
         !!activeProtectionCategory) && (
-        <div className="pointer-events-none absolute top-2 left-2 z-10 max-w-[calc(100%-160px)]">
-          <div className="pointer-events-auto flex flex-col items-start gap-1.5 text-[11px]">
-            <div className="flex flex-wrap items-center gap-1.5">
+        <div className="pointer-events-none absolute top-2 left-2 z-10 max-w-[calc(100%-16px)]">
+          <div className="pointer-events-auto flex max-w-full flex-col items-start gap-1.5 text-[11px]">
+            <div className="flex max-w-full flex-wrap items-center gap-1.5">
               {hasCombos && (
-                <button
-                  type="button"
-                  data-testid="g6-combo-toggle"
-                  onClick={() => void handleToggleAllCombos()}
-                  className="inline-flex h-6 items-center gap-1 rounded-md border bg-card/95 px-2 font-medium text-foreground shadow-sm backdrop-blur transition-colors hover:bg-accent"
-                  title={
-                    allCombosExpanded
-                      ? t("Collapse large module groups")
-                      : t("Expand all module groups")
-                  }
-                >
-                  {allCombosExpanded ? <Minimize2Icon className="size-3" /> : <Maximize2Icon className="size-3" />}
-                  <span>
-                    {allCombosExpanded ? t("Collapse modules") : t("Expand all")}
-                  </span>
-                </button>
+                <>
+                  <button
+                    type="button"
+                    data-testid="g6-combo-toggle"
+                    onClick={handleToggleAllCombos}
+                    className="inline-flex h-6 items-center gap-1 rounded-md border bg-card/95 px-2 font-medium text-foreground shadow-sm backdrop-blur transition-colors hover:bg-accent"
+                    title={
+                      allCombosExpanded
+                        ? t("Collapse large module groups")
+                        : t("Expand all module groups")
+                    }
+                  >
+                    {allCombosExpanded ? <Minimize2Icon className="size-3" /> : <Maximize2Icon className="size-3" />}
+                    <span>
+                      {allCombosExpanded ? t("Collapse modules") : t("Expand all")}
+                    </span>
+                  </button>
+                  {expandedModuleCount > 0 && !allCombosExpanded && (
+                    <button
+                      type="button"
+                      data-testid="g6-collapse-expanded"
+                      onClick={handleCollapseModules}
+                      className="inline-flex h-6 items-center gap-1 rounded-md border border-indigo-500/40 bg-card/95 px-2 font-medium text-indigo-700 shadow-sm backdrop-blur transition-colors hover:bg-indigo-500/10 dark:text-indigo-300"
+                      title={t("Collapse large module groups")}
+                    >
+                      <Minimize2Icon className="size-3" />
+                      <span>{t("Collapse modules")}</span>
+                      <span className="font-mono text-[10px] opacity-75 tabular-nums">({expandedModuleCount})</span>
+                    </button>
+                  )}
+                  {expandedModuleCount > 0 &&
+                    !allCombosExpanded &&
+                    projected.expandedPkgsList.slice(0, 3).map((pkg) => (
+                      <button
+                        key={pkg}
+                        type="button"
+                        onClick={() => handleCollapseSingleModule(pkg)}
+                        className="inline-flex h-6 max-w-[180px] items-center gap-1 rounded-md border border-border/80 bg-card/95 px-2 font-mono text-[10.5px] text-foreground shadow-sm backdrop-blur transition-colors hover:bg-accent"
+                        title={isZh ? `收起模块 ${pkg}` : `Collapse module ${pkg}`}
+                      >
+                        <span className="truncate">{shortModuleName(pkg, 18)}</span>
+                        <XIcon className="size-3 shrink-0 opacity-70" />
+                      </button>
+                    ))}
+                </>
               )}
               {scopeTaskId && (
                 <div
@@ -3733,7 +4500,7 @@ function G6Canvas({
                   onClick={onToggleResearchMatchedOnly}
                   aria-pressed={researchMatchedOnly}
                   className={cn(
-                    "inline-flex h-6 max-w-[300px] items-center gap-1.5 rounded-md border bg-card/95 px-2 font-medium shadow-sm backdrop-blur transition-colors hover:bg-accent",
+                    "inline-flex h-6 max-w-[min(300px,100%)] items-center gap-1.5 rounded-md border bg-card/95 px-2 font-medium shadow-sm backdrop-blur transition-colors hover:bg-accent",
                     researchMatchedOnly
                       ? "border-indigo-500/50 bg-indigo-500/12 text-indigo-700 dark:text-indigo-300"
                       : "border-indigo-500/30 text-indigo-700 dark:text-indigo-300",
@@ -3747,7 +4514,7 @@ function G6Canvas({
                 </button>
               )}
               {activeLineTitle && researchMatchedIds.size === 0 && (
-                <div className="inline-flex h-6 max-w-[340px] items-center gap-1.5 rounded-md border border-border/70 bg-card/90 px-2 text-muted-foreground shadow-sm backdrop-blur">
+                <div className="inline-flex h-6 max-w-[min(340px,100%)] items-center gap-1.5 rounded-md border border-border/70 bg-card/90 px-2 text-muted-foreground shadow-sm backdrop-blur">
                   <GitBranchIcon className="size-3 shrink-0 opacity-70" />
                   <span className="truncate">
                     {isZh
@@ -3769,7 +4536,7 @@ function G6Canvas({
       )}
       <div className="pointer-events-none absolute top-2 right-2">
         <div className="pointer-events-auto">
-          <GraphLegend />
+          <GraphLegend view={view} />
         </div>
       </div>
       {loading && (
@@ -4380,7 +5147,9 @@ function NodeInspectorPanel({
                 <SourceView code={node.pseudocode} highlight={node.label} />
               ) : (
                 <p className="p-3 text-muted-foreground text-xs">
-                  {t("No decompiled source attached. Run jadx / IDA / Ghidra on this target to populate it.")}
+                  {isAndroidTarget(target) || node.language === "java" || node.language === "kotlin"
+                    ? t("No decompiled source attached. Run JADX, IDA Pro, or Ghidra on this target to populate it.")
+                    : t("No decompiled source attached. Run IDA Pro, Ghidra, NeverD, or radare2 on this target to populate it.")}
                 </p>
               )}
             </PanelSection>
@@ -4493,7 +5262,7 @@ function NodeInspectorPanel({
 
             <PanelSection
               icon={NetworkIcon}
-              title={t(":8788 traffic & evidence")}
+              title={isMobileTarget(target) ? t(":8788 traffic & evidence") : t("Network traffic & external evidence")}
               meta={evidence.length ? String(evidence.length) : undefined}
             >
               {evidence.length ? (
@@ -4507,9 +5276,13 @@ function NodeInspectorPanel({
                 </>
               ) : (
                 <p className="p-3 text-muted-foreground text-xs">
-                  {t(
-                    "No captured request is correlated with this method yet. Route the device via :8788 and exercise the feature.",
-                  )}
+                  {isMobileTarget(target)
+                    ? t(
+                        "No captured request is correlated with this method yet. Route the device via :8788 and exercise the feature.",
+                      )
+                    : t(
+                        "No network traffic or external evidence is correlated with this method yet. Attach packet backtraces or runtime traces to link evidence.",
+                      )}
                 </p>
               )}
             </PanelSection>
@@ -5355,6 +6128,8 @@ export function CallGraph({
   const [deferredSearch, setDeferredSearch] = React.useState("");
   const [language, setLanguage] = React.useState<CallGraphLang | "all">("all");
   const [dynamicOnly, setDynamicOnly] = React.useState(false);
+  const [hideNoise, setHideNoise] = React.useState(false);
+  const [showEmptyLanes, setShowEmptyLanes] = React.useState(false);
   // true on the server render too; the stored choice is applied after mount to keep hydration stable.
   const [live, setLiveState] = React.useState(true);
   const [lastSyncAt, setLastSyncAt] = React.useState<number | null>(null);
@@ -5555,6 +6330,7 @@ export function CallGraph({
     getCallGraph(targetId, {
       language,
       dynamicOnly,
+      hideNoise,
       taskId: scopeTaskId,
       protectionCategory: activeProtectionCategory,
       signal: ac.signal,
@@ -5573,7 +6349,7 @@ export function CallGraph({
     return () => {
       ac.abort();
     };
-  }, [dataProp, targetId, language, dynamicOnly, scopeTaskId, activeProtectionCategory, reloadKey]);
+  }, [dataProp, targetId, language, dynamicOnly, hideNoise, scopeTaskId, activeProtectionCategory, reloadKey]);
 
   React.useEffect(() => {
     setLiveState(readStoredLive());
@@ -5608,6 +6384,7 @@ export function CallGraph({
       getCallGraph(targetId, {
         language,
         dynamicOnly,
+        hideNoise,
         taskId: scopeTaskId,
         protectionCategory: activeProtectionCategory,
         signal: liveAc.signal,
@@ -5697,7 +6474,7 @@ export function CallGraph({
       if (debounceTimer) clearTimeout(debounceTimer);
       stopFallback();
     };
-  }, [polling, targetId, language, dynamicOnly, scopeTaskId, activeProtectionCategory]);
+  }, [polling, targetId, language, dynamicOnly, hideNoise, scopeTaskId, activeProtectionCategory]);
 
   React.useEffect(() => {
     if (!growth) return;
@@ -5911,6 +6688,7 @@ export function CallGraph({
             search: deferredSearch,
             language,
             dynamicOnly,
+            hideNoise,
             clustered: foldClusters,
             expanded,
             restrictTo,
@@ -5924,6 +6702,7 @@ export function CallGraph({
       deferredSearch,
       language,
       dynamicOnly,
+      hideNoise,
       foldClusters,
       expanded,
       restrictTo,
@@ -6138,9 +6917,10 @@ export function CallGraph({
   }, [data, layerOf]);
 
   const behaviorCounts = React.useMemo(() => {
-    const m = new Map<CallGraphBehavior, number>();
+    const m = new Map<string, number>();
     for (const n of data?.nodes ?? []) {
-      if (n.behavior && n.behavior in BEHAVIOR_STYLE) m.set(n.behavior, (m.get(n.behavior) ?? 0) + 1);
+      const b = n.behavior?.trim();
+      if (b) m.set(b, (m.get(b) ?? 0) + 1);
     }
     return [...m].sort((a, b) => b[1] - a[1]);
   }, [data]);
@@ -6155,11 +6935,32 @@ export function CallGraph({
     return c;
   }, [view, activeSwimlanes, swimlaneOf]);
 
-  const languages = React.useMemo(() => {
-    const s = new Set<CallGraphLang>();
-    for (const n of data?.nodes ?? []) s.add(n.language);
-    return [...s];
-  }, [data]);
+  const hasJvmNodes = React.useMemo(
+    () =>
+      (data?.nodes ?? []).some((n) => {
+        const l = n.language?.trim().toLowerCase();
+        return l === "java" || l === "kotlin" || l === "smali";
+      }),
+    [data],
+  );
+
+  const noiseNodeCount = React.useMemo(
+    () => (data?.nodes ?? []).filter((n) => isNoiseNode(n)).length,
+    [data],
+  );
+
+  const languageCounts = React.useMemo(() => {
+    const m = new Map<string, number>();
+    for (const n of data?.nodes ?? []) {
+      const l = n.language?.trim();
+      if (l) m.set(l, (m.get(l) ?? 0) + 1);
+    }
+    const sorted = [...m.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+    if (language !== "all" && !m.has(language)) {
+      sorted.push([language, 0]);
+    }
+    return sorted;
+  }, [data, language]);
 
   // ---- actions ----
 
@@ -6368,6 +7169,7 @@ export function CallGraph({
     setDeferredSearch("");
     setLanguage("all");
     setDynamicOnly(false);
+    setHideNoise(false);
     setLensHighlightOnly(false);
     setResearchMatchedOnly(false);
     setActiveProtectionCategory(null);
@@ -6439,7 +7241,7 @@ export function CallGraph({
 
   const visibleCount = (view?.methods.length ?? 0) + (view?.clusters.length ?? 0);
   const activeScopeMeta = data?.task_scope ?? effectiveProjection?.task_scope;
-  const serverFiltered = dynamicOnly || language !== "all" || !!activeProtectionCategory;
+  const serverFiltered = dynamicOnly || hideNoise || language !== "all" || !!activeProtectionCategory;
   const isTaskScopedEmpty =
     !!scopeTaskId &&
     !loading &&
@@ -6455,6 +7257,7 @@ export function CallGraph({
     (search.trim() ? 1 : 0) +
     (language !== "all" ? 1 : 0) +
     (dynamicOnly ? 1 : 0) +
+    (hideNoise ? 1 : 0) +
     (activeProtectionCategory ? 1 : 0) +
     (lensHighlightOnly && topicLens !== "feature-trace" ? 1 : 0) +
     (researchMatchedOnly && !!activeLine ? 1 : 0) +
@@ -6472,14 +7275,14 @@ export function CallGraph({
   const selectedProtectionCategories = selectedTopicNode?.protection_categories;
 
   return (
-    <div className={cn("flex min-h-0 min-w-0 flex-col overflow-hidden rounded-xl border bg-card", heightClass, className)}>
+    <div className={cn("@container flex min-h-0 min-w-0 flex-col overflow-hidden rounded-xl border bg-card", heightClass, className)}>
       {/* Single 40px Graph Toolbar */}
       <div
         data-testid="graph-toolbar"
-        className="flex h-10 shrink-0 flex-nowrap items-center justify-between gap-1.5 overflow-visible border-b bg-card px-2.5"
+        className="flex h-10 shrink-0 flex-nowrap items-center justify-between gap-1 overflow-hidden border-b bg-card px-2 @[900px]:gap-1.5 @[900px]:px-2.5"
       >
         {/* Left Controls */}
-        <div className="flex min-w-0 flex-nowrap items-center gap-1.5">
+        <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-hidden @[900px]:gap-1.5">
           {/* 1. Topic Lens Select */}
           <Select
             value={topicLens}
@@ -6490,7 +7293,7 @@ export function CallGraph({
             }}
           >
             <SelectTrigger
-              className="h-7 w-auto max-w-[148px] shrink-0 gap-1 px-2 text-xs font-medium"
+              className="h-7 w-auto min-w-[48px] max-w-[116px] shrink gap-1 overflow-hidden px-1.5 text-xs font-medium @[900px]:max-w-[148px] @[900px]:px-2 [&>[data-slot=select-value]]:min-w-0 [&>[data-slot=select-value]]:flex-1 [&>[data-slot=select-value]]:overflow-hidden [&>[data-slot=select-value]]:truncate"
               aria-label={t("Feature Trace")}
             >
               {topicLens !== "feature-trace" && (
@@ -6519,7 +7322,7 @@ export function CallGraph({
           {/* 2. View Mode Select */}
           <Select value={renderer} onValueChange={(v) => setRendererChoice(v as Renderer)}>
             <SelectTrigger
-              className="h-7 w-auto max-w-[132px] shrink-0 gap-1 px-2 text-xs"
+              className="h-7 w-auto min-w-[48px] max-w-[108px] shrink gap-1 overflow-hidden px-1.5 text-xs @[900px]:max-w-[132px] @[900px]:px-2 [&>[data-slot=select-value]]:min-w-0 [&>[data-slot=select-value]]:flex-1 [&>[data-slot=select-value]]:overflow-hidden [&>[data-slot=select-value]]:truncate"
               aria-label={t("5-lane view")}
             >
               <SelectValue />
@@ -6581,7 +7384,7 @@ export function CallGraph({
                 title={t("Advanced filters")}
               >
                 <SlidersHorizontalIcon className="size-3.5" />
-                <span className="hidden xl:inline">{t("Advanced filters")}</span>
+                <span className="hidden @[900px]:inline">{t("Advanced filters")}</span>
                 {activeFilterCount > 0 ? (
                   <Badge variant="default" className="h-4 min-w-4 px-1 text-[10px] tabular-nums">
                     {activeFilterCount}
@@ -6626,19 +7429,47 @@ export function CallGraph({
                   <SelectItem value="all" className="text-xs">
                     {t("All languages")}
                   </SelectItem>
-                  {(Object.keys(LANG_META) as CallGraphLang[])
-                    .filter((l) => languages.length === 0 || languages.includes(l) || l === language)
-                    .map((l) => (
+                  {languageCounts.map(([l, count]) => {
+                    const lm = langMeta(l);
+                    return (
                       <SelectItem key={l} value={l} className="text-xs">
-                        {LANG_META[l].label}
+                        {lm.label} ({count})
                       </SelectItem>
-                    ))}
+                    );
+                  })}
                 </SelectContent>
               </Select>
               <label htmlFor={`${uid}-hit`} className="flex cursor-pointer items-center justify-between gap-2 text-xs">
                 <span>{t("Hit only")}</span>
                 <Switch id={`${uid}-hit`} size="sm" checked={dynamicOnly} onCheckedChange={setDynamicOnly} />
               </label>
+              <label
+                htmlFor={`${uid}-hide-noise`}
+                className="flex cursor-pointer items-center justify-between gap-2 text-xs"
+                title={t("Collapse system library, compiler stub, and third-party SDK nodes while keeping boundary sinks")}
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  <span>{t("Hide system libs / SDK")}</span>
+                  {noiseNodeCount > 0 && (
+                    <span className="font-mono text-[10px] text-muted-foreground tabular-nums">({noiseNodeCount})</span>
+                  )}
+                </span>
+                <Switch id={`${uid}-hide-noise`} size="sm" checked={hideNoise} onCheckedChange={setHideNoise} />
+              </label>
+              {renderer === "lanes" && (
+                <label
+                  htmlFor={`${uid}-empty-lanes`}
+                  className="flex cursor-pointer items-center justify-between gap-2 text-xs"
+                >
+                  <span>{t("Show empty swimlanes")}</span>
+                  <Switch
+                    id={`${uid}-empty-lanes`}
+                    size="sm"
+                    checked={showEmptyLanes}
+                    onCheckedChange={setShowEmptyLanes}
+                  />
+                </label>
+              )}
               {topicLens !== "feature-trace" && (
                 <label
                   htmlFor={`${uid}-lens-core`}
@@ -6778,7 +7609,7 @@ export function CallGraph({
                   title={t("Path tracing")}
                 >
                   <RouteIcon className="size-3.5" />
-                  <span>{t("Path")}</span>
+                  <span className="hidden @[900px]:inline">{t("Path")}</span>
                   {pathMode && paths.length > 0 && (
                     <span className="font-mono text-[10px] tabular-nums">{paths.length}</span>
                   )}
@@ -6823,7 +7654,7 @@ export function CallGraph({
         </div>
 
         {/* Right Controls */}
-        <div className="flex shrink-0 flex-nowrap items-center gap-1.5">
+        <div className="flex shrink-0 flex-nowrap items-center gap-1 @[900px]:gap-1.5">
           {/* Diff Overlay pill when active */}
           {diffOverlay && (
             <Button
@@ -6865,7 +7696,7 @@ export function CallGraph({
                 title={t("Evidence")}
               >
                 <ShieldCheckIcon className="size-3.5 text-muted-foreground" />
-                <span className="hidden sm:inline">{t("Evidence")}</span>
+                <span className="hidden @[900px]:inline">{t("Evidence")}</span>
                 {topicLoading ? (
                   <Loader2Icon className="size-3 animate-spin text-muted-foreground" />
                 ) : topicError ? (
@@ -6993,13 +7824,13 @@ export function CallGraph({
                 </div>
               )}
 
-              {/* 7-Dimension Protection Posture Strip inside Evidence Popover (all lenses) */}
-              {effectiveProjection?.protection_summary && (
+              {/* Data-Driven Detected Protection Mechanisms inside Evidence Popover (all lenses) */}
+              {resolveProtectionPills(effectiveProjection?.protection_summary).length > 0 && (
                 <div className="space-y-1.5 border-t pt-2">
                   <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-muted-foreground">
                     <span className="inline-flex items-center gap-1">
                       <ShieldAlertIcon className="size-3.5 text-rose-500" />
-                      {isZh ? "7 维防护态势" : "7-Dimension Protection Posture"}
+                      {isZh ? "已检出防护机制" : "Detected Protections"}
                     </span>
                     {activeProtectionCategory && (
                       <button
@@ -7012,7 +7843,7 @@ export function CallGraph({
                     )}
                   </div>
                   <ProtectionPostureStrip
-                    summary={effectiveProjection.protection_summary}
+                    summary={effectiveProjection?.protection_summary}
                     activeCategory={activeProtectionCategory}
                     onToggleCategory={handleToggleProtectionCategory}
                     compact
@@ -7027,8 +7858,10 @@ export function CallGraph({
                     {topicLens === "feature-trace" ? t("5-lane view") : topicLensLabel(topicLens)}
                   </div>
                   <div className="flex flex-wrap gap-1">
-                    {activeSwimlanes.map((l, i) => {
-                      const m = swimlaneMeta(l, topicLens);
+                    {activeSwimlanes
+                      .filter((l) => showEmptyLanes || (laneCounts.get(l) ?? 0) > 0)
+                      .map((l, i) => {
+                      const m = swimlaneMeta(l, topicLens, hasJvmNodes);
                       return (
                         <button
                           key={l}
@@ -7064,11 +7897,12 @@ export function CallGraph({
                   size="sm"
                   type="button"
                   variant="outline"
-                  className="h-7 shrink-0 gap-1 border-amber-500/50 bg-amber-500/10 px-2 text-xs text-amber-700 hover:bg-amber-500/15 dark:text-amber-300"
+                  className="h-7 shrink-0 gap-1 border-amber-500/50 bg-amber-500/10 px-1.5 text-xs text-amber-700 hover:bg-amber-500/15 dark:text-amber-300 @[900px]:px-2"
                   aria-label={`${t("Gap")} ${gaps.length}`}
+                  title={`${t("Gap")} ${gaps.length}`}
                 >
                   <AlertTriangleIcon className="size-3.5" />
-                  <span>{t("Gap")}</span>
+                  <span className="hidden @[900px]:inline">{t("Gap")}</span>
                   <span className="font-mono text-[10.5px] tabular-nums">{gaps.length}</span>
                   <ChevronDownIcon className="size-3 opacity-70" />
                 </Button>
@@ -7177,7 +8011,7 @@ export function CallGraph({
                       )}
                     />
                   </span>
-                  <span>{t("Live")}</span>
+                  <span className="hidden @[660px]:inline">{t("Live")}</span>
                   <ChevronDownIcon className="size-3 text-muted-foreground" />
                 </Button>
               </PopoverTrigger>
@@ -7207,7 +8041,7 @@ export function CallGraph({
                   </div>
                 )}
                 <label htmlFor={`${uid}-live`} className="flex cursor-pointer items-center justify-between gap-2 border-t pt-2 text-xs">
-                  <span>{t("Live")}</span>
+                  <span className="hidden @[660px]:inline">{t("Live")}</span>
                   <Switch id={`${uid}-live`} size="sm" checked={live} onCheckedChange={setLive} />
                 </label>
                 <Button
@@ -7342,7 +8176,7 @@ export function CallGraph({
         {/* Dynamic full-height canvas container */}
         <div
           data-testid="graph-viewport"
-          className="relative h-full min-h-0 min-w-0 flex-1 bg-[#f3f4f8] dark:bg-neutral-950"
+          className="relative h-full min-h-0 min-w-0 flex-1 overflow-hidden bg-[#f3f4f8] dark:bg-neutral-950"
         >
           {error && (
             <div className="absolute inset-x-3 top-3 z-20 rounded-md border border-red-500/40 bg-card/95 px-3 py-2 text-red-600 text-xs shadow-sm backdrop-blur dark:text-red-400">
@@ -7415,6 +8249,8 @@ export function CallGraph({
                 topicLens={topicLens}
                 activeSwimlanes={activeSwimlanes}
                 swimlaneOf={swimlaneOf}
+                showEmptyLanes={showEmptyLanes}
+                hasJvmNodes={hasJvmNodes}
                 lensHighlightedIds={lensHighlightedIds}
                 diffAddedIds={diffAddedIds}
                 diffChangedIds={diffChangedIds}

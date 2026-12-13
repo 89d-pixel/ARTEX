@@ -61,11 +61,15 @@ func classifyCodeFileCategory(rel string) string {
 		return "manifest"
 	case strings.HasSuffix(lower, ".dex") || strings.HasSuffix(lower, ".smali"):
 		return "dex"
+	case strings.HasSuffix(lower, ".sys") || strings.HasSuffix(lower, ".drv") || strings.HasSuffix(lower, ".ko") || strings.HasSuffix(lower, ".kext"):
+		return "driver"
+	case strings.HasSuffix(lower, ".bin") || strings.HasSuffix(lower, ".img") || strings.HasSuffix(lower, ".fw") || strings.HasSuffix(lower, ".hex"):
+		return "firmware"
 	case strings.HasSuffix(lower, ".so") || strings.HasSuffix(lower, ".dylib") || strings.HasSuffix(lower, ".dll") || strings.HasSuffix(lower, ".exe") || strings.HasSuffix(lower, ".elf"):
 		return "native_lib"
-	case strings.HasSuffix(lower, ".java") || strings.HasSuffix(lower, ".kt") || strings.HasSuffix(lower, ".c") || strings.HasSuffix(lower, ".cc") || strings.HasSuffix(lower, ".cpp") || strings.HasSuffix(lower, ".h") || strings.HasSuffix(lower, ".m") || strings.HasSuffix(lower, ".swift") || strings.HasSuffix(lower, ".js") || strings.HasSuffix(lower, ".ts") || strings.HasSuffix(lower, ".py") || strings.HasSuffix(lower, ".go"):
+	case strings.HasSuffix(lower, ".java") || strings.HasSuffix(lower, ".kt") || strings.HasSuffix(lower, ".c") || strings.HasSuffix(lower, ".cc") || strings.HasSuffix(lower, ".cpp") || strings.HasSuffix(lower, ".h") || strings.HasSuffix(lower, ".m") || strings.HasSuffix(lower, ".swift") || strings.HasSuffix(lower, ".js") || strings.HasSuffix(lower, ".ts") || strings.HasSuffix(lower, ".py") || strings.HasSuffix(lower, ".go") || strings.HasSuffix(lower, ".cs") || strings.HasSuffix(lower, ".dart") || strings.HasSuffix(lower, ".rs") || strings.HasSuffix(lower, ".lua"):
 		return "source"
-	case strings.HasSuffix(lower, ".json") || strings.HasSuffix(lower, ".xml") || strings.HasSuffix(lower, ".yml") || strings.HasSuffix(lower, ".yaml") || strings.HasSuffix(lower, ".properties") || strings.HasSuffix(lower, ".txt") || strings.HasSuffix(lower, ".md"):
+	case strings.HasSuffix(lower, ".json") || strings.HasSuffix(lower, ".xml") || strings.HasSuffix(lower, ".plist") || strings.HasSuffix(lower, ".yml") || strings.HasSuffix(lower, ".yaml") || strings.HasSuffix(lower, ".properties") || strings.HasSuffix(lower, ".txt") || strings.HasSuffix(lower, ".md"):
 		return "config"
 	case strings.HasPrefix(lower, "res/") || strings.HasPrefix(lower, "assets/"):
 		return "resource"
@@ -89,6 +93,16 @@ func inferCodeLanguage(rel string) string {
 		return "objc"
 	case ".swift":
 		return "swift"
+	case ".cs":
+		return "csharp"
+	case ".dart":
+		return "dart"
+	case ".rs":
+		return "rust"
+	case ".go":
+		return "go"
+	case ".lua":
+		return "lua"
 	case ".js", ".mjs":
 		return "javascript"
 	case ".ts", ".tsx":
@@ -105,6 +119,41 @@ func inferCodeLanguage(rel string) string {
 		return "markdown"
 	default:
 		return "text"
+	}
+}
+
+func revlabSymbolCodeLanguage(lang callgraph.MethodLang) string {
+	switch strings.ToLower(strings.TrimSpace(string(lang))) {
+	case "", "native", "pe_native", "c":
+		return "c"
+	case "js":
+		return "javascript"
+	default:
+		return strings.ToLower(strings.TrimSpace(string(lang)))
+	}
+}
+
+func revlabEmptyDecompileHint(t revlabstore.TargetRecord, n callgraph.Node, hasNode bool) string {
+	lang := ""
+	if hasNode {
+		lang = strings.ToLower(strings.TrimSpace(string(n.Lang)))
+	}
+	kind := strings.ToLower(strings.TrimSpace(string(t.Kind)))
+	switch {
+	case lang == "java" || lang == "kotlin" || (lang == "" && (kind == "apk" || kind == "dex")):
+		return "JADX"
+	case lang == "csharp":
+		return "Il2CppDumper / IDA / Ghidra"
+	case lang == "dart":
+		return "Blutter / IDA / Ghidra"
+	case lang == "objc" || lang == "swift" || kind == "ipa" || kind == "macho" || kind == "dylib":
+		return "IDA / Ghidra / NeverD"
+	case lang == "pe_native" || kind == "pe" || kind == "exe" || kind == "dll" || kind == "sys":
+		return "IDA / Ghidra / NeverD"
+	case kind == "elf" || kind == "so" || kind == "firmware" || lang == "native":
+		return "IDA / Ghidra / NeverD"
+	default:
+		return "IDA / Ghidra / NeverD / JADX"
 	}
 }
 
@@ -593,13 +642,13 @@ func (s *Server) revlabCodeFile(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			}
-			b.WriteString("\n// 尚未写入反编译伪代码。\n// 可在「启动 AI 分析」中让 IDA / Ghidra / JADX 反编译此符号并经 revlab_callgraph_upsert 回写伪代码。\n")
+			fmt.Fprintf(&b, "\n// 尚未写入反编译伪代码。\n// 可在「启动 AI 分析」中让 %s 反编译此符号并经 revlab_callgraph_upsert 回写伪代码。\n", revlabEmptyDecompileHint(t, node, hasNode))
 			content = b.String()
 		}
 
 		lang := "c"
-		if hasNode && (node.Lang == callgraph.LangJava || node.Lang == callgraph.LangKotlin) {
-			lang = string(node.Lang)
+		if hasNode {
+			lang = revlabSymbolCodeLanguage(node.Lang)
 		}
 		content, structDefsCount, matchedStructs := s.revlabAnnotateCodeWithStructs(r.Context(), t.ID, content)
 		writeJSON(w, http.StatusOK, map[string]any{

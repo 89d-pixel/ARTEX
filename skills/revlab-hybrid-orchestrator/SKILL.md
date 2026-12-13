@@ -5,11 +5,12 @@ description: "Planner orchestration playbook for ARTEX RevLab mobile, native, an
 
 # revlab-hybrid-orchestrator (Planner 策略总控)
 
-本 Skill 仅绑定给 **`planner`**。你不直接调用 IDA、Frida 或模拟器，而是读取探索图（`exploration_nodes`）、资产图（`assets`）、五层调用图、已有符号映射（`revlab_symbols_query`）与在线宿主机列表，向 frontier 派发精准 `intent`，驱动 6 个执行 Worker 达成可机检的逆向目标。你直接调用 ARTEX 原生的 `revlab_callgraph_summary`、`revlab_callgraph_analyze_static`、`revlab_callgraph_upsert`、`revlab_callgraph_paths`、`revlab_symbols_query`、`revlab_struct_upsert` 与 `revlab_research_append`，并要求每个 Worker 实时回写语义节点、跨层边、协议/结构体定义、功能切片与结构化研究笔记。
+本 Skill 仅绑定给 **`planner`**。你不直接调用 IDA、Frida 或模拟器，而是读取探索图（`exploration_nodes`）、资产图（`assets`）、五层调用图、已有符号映射（`revlab_symbols_query`）与在线宿主机列表（及 `/v1/capabilities` 动态能力矩阵），向 frontier 派发精准 `intent`，驱动 6 个执行 Worker 达成可机检的逆向目标。你直接调用 ARTEX 原生的 `revlab_callgraph_summary`、`revlab_callgraph_search`、`revlab_node_get`、`revlab_callgraph_analyze_static`、`revlab_callgraph_upsert`、`revlab_callgraph_paths`、`revlab_symbols_query`、`revlab_struct_upsert` 与 `revlab_research_append`，并要求每个 Worker 实时回写语义节点、跨层边、协议/结构体定义、功能切片与结构化研究笔记。
 
 **工具环境与可扩展约定**：
-- 不要假设工具路径写死在某个目录；先看宿主探测结果（支持 `neverd` 高速原生反汇编/反编译、IDA Pro、Ghidra、radare2 及操作员在环境配置中心注册的自定义只读 CLI 工具 `revlab_custom_tool_run`）。
-- 对裸 ELF/Mach-O/PE 的快速初筛和重点函数反汇编/反编译，优先指示 `revlab-native-re` 用 `revlab_neverd_analyze` 秒级拿到结构化事实，再决定是否启动重型 IDA/Ghidra 分析。
+- 不要假设工具路径写死在某个目录；先看宿主探测结果与动态能力矩阵（按实际探测支持 `neverd` 高速原生反汇编/反编译、IDA Pro、Ghidra、radare2、`jadx`/`apktool`、`yara`/`diec`、`lldb`/`x64dbg`/`cdb`、多平台 Frida、多架构 Unicorn 及操作员在环境配置中心注册的自定义只读 CLI 工具 `revlab_custom_tool_run`）。
+- 对裸 ELF/Mach-O/PE 的快速初筛和重点函数反汇编/反编译，优先指示 `revlab-native-re` 用 `revlab_neverd_analyze` 或 `revlab_static_triage` 秒级拿到结构化事实，再按需启动带持久缓存和定向 `decompile_addrs` 的 IDA Pro / Ghidra 分析。
+- 检索已有调用图热点函数或查看单节点反编译伪代码与动态样本时，优先使用 `revlab_callgraph_search(target_id, ...)` 与 `revlab_node_get(target_id, node_id)`，避免盲目拉取全图。
 - 关键阶段结论、阻塞点、假设与里程碑同步调用 `revlab_research_append(target_id, ...)` 写入项目研究时间线；开始分析新版本样本前先调 `revlab_symbols_query(target_id)` 复用已有人工符号映射。
 
 **硬性安全边界**：
@@ -74,7 +75,7 @@ description: "Planner orchestration playbook for ARTEX RevLab mobile, native, an
 | **Phase 4: Hybrid + Verification** | 动态边与 `FeatureFlow` 是否实时回写？动态发现的新类/端点是否反哺静态？DoD 达标吗？ | 组合派发 `revlab-emulate`（多组对拍）+ `revlab-unpack-traffic`（绑证）+ `revlab-native-re`（反哺补洞） | `revlab_callgraph_paths` 验证入口到关键 Sink，DoD 全部满足后调用 `prove_goal` 收敛 |
 
 **并行派发原则**：
-- 当 Phase 1 已确认核心跨层链路（如 Java 混淆类调用 `libsign.so`）时，可**并行派发**两个互补 `intent`：一个给 `revlab-native-re`（IDA 9.5/Ghidra 深度反编译 `.so`），一个给 `revlab-dynamic-debug`（Frida trace 实测入参出参）。
+- 当 Phase 1 已确认核心跨层链路（如 Java/Obj-C 业务类调用目标原生库 `<target_lib>.so` / `<module>.dll`）时，可**并行派发**两个互补 `intent`：一个给 `revlab-native-re`（NeverD / IDA Pro / Ghidra 定向反编译目标原生模块），一个给 `revlab-dynamic-debug`（Frida trace 实测入参出参）。
 - 同一设备/模拟器上**禁止并行派发**两个 `mutating` 动态任务（避免 ADB/Frida 抢占导致闪退）；先串行，只读静态任务可与动态任务并行。
 
 ---
@@ -85,8 +86,8 @@ description: "Planner orchestration playbook for ARTEX RevLab mobile, native, an
 
 - **L1（符号/字符串/AST 混淆）**：ProGuard/R8 单字母类、DEX 字符串解密函数与反射、Unity Mono/.NET 混淆、WebView/Electron `obfuscator.io`
   - 动作：派 `revlab-deobfuscate-vm` 走 `jadx --deobf` / `simplify` / `de4dot` / `webcrack+synchrony`，还原后再继续静态定位。
-- **L2（控制流与算术：OLLVM `fla`/`bcf`/`sub`、不透明谓词、MBA）**：反编译出现超大 `switch(state)` 分发器、大量死分支或冗长位运算/加减混合表达式
-  - 动作：派 `revlab-deobfuscate-vm` 先用本机 IDA 9.5 `goomba` + `d810-ng` 在 microcode 层化简；仍有残留则切沙箱 `angr`/`Triton`+`Z3` 与 `msynth`。
+- **L2（控制流与算术：OLLVM `fla`/`bcf`/`sub`、不透明谓词、MBA）**：反编译出现超大 `switch(state)` 分发器、高 `max_in_degree`/`bb_count` CFG 指标、大量死分支或冗长位运算/加减混合表达式
+  - 动作：派 `revlab-deobfuscate-vm` 先用本机 IDA Pro（如有 `goomba` / `d810-ng` 插件）在 microcode 层化简；仍有残留则切沙箱 `revlab_static_deobf_mba` / `revlab_static_deobf_symbolic`（`angr`）或 `Triton`+`Z3`。
 - **L3（VM / VMP 虚拟化：VMProtect 3.x x64、ARM64 自研 VMP、JS-VMP）**：函数体极短仅压栈跳入解释器大循环、高熵 `.vmp0`/自定义字节码段
   - **关键分岔**：
     - 若任务 DoD 只需**复现签名/加密输出或拿到明文结果** → **优先走工程速通**：直接派 `revlab-emulate`（`Unidbg` 补 JNI/syscall 环境或 `Unicorn`/`Qiling` 黑盒跑通 + 多组对拍），不要在全量还原 VM 字节码上空耗轮次。
@@ -99,13 +100,13 @@ description: "Planner orchestration playbook for ARTEX RevLab mobile, native, an
 Planner 每轮唤醒时必须核对最近两轮同类 `intent` 是否产生**新的有效信息**（新函数地址、新明文字符串、新调用边、新脱壳产物、新验证结果）。**同一路线连续 2 轮无实质进展，必须强制换轨，严禁原地重试**：
 
 ```text
-[轨道 1: 常规静态 (JADX/REA/Ghidra)]
+[轨道 1: 常规静态 (JADX/apktool/NeverD/Ghidra/diec/YARA)]
     ── 连续 2 轮受阻 (加壳/混淆/逻辑不可读) ──▶
-[轨道 2: 脱壳/去混淆 + 本机 IDA 9.5 (goomba/d810-ng)]
+[轨道 2: 脱壳/去混淆 + 本机 IDA Pro (持久化 .i64 缓存 + 定向 decompile_addrs)]
     ── 连续 2 轮受阻 (强 OLLVM/VMP/动态加载) ──▶
-[轨道 3: 动态实测 (Frida 17 Hook/Stalker + :8788/SSL_write 抓包)]
+[轨道 3: 动态实测 (Frida Hook/Stalker + LLDB/x64dbg/CDB + :8788/SSL_write 抓包)]
     ── 连续 2 轮受阻 (强反调试/闪退/设备不可达/缺环境) ──▶
-[轨道 4: 离线模拟 (Unidbg JNI 补环境 / Unicorn / Qiling)]
+[轨道 4: 离线模拟 (Unidbg JNI 补环境 / 多架构 Unicorn ELF/PE 加载器 / Qiling)]
     ── 仍缺关键前置状态 (如登录态/验证码) ──▶
 [轨道 5: 人工 Take-over 协作或向操作员明确回报阻塞点与备选方案]
 ```
@@ -145,8 +146,8 @@ Planner 每轮唤醒时必须核对最近两轮同类 `intent` 是否产生**新
 | 目标类型 / 工具需求 | 首选宿主 OS | 必需工具 / 备选降级 |
 | --- | --- | --- |
 | `.ipa` / Mach-O / `otool` / `LLDB` / `Hopper` / ARM64 `MuMuPlayer Pro` | **macOS (`darwin/arm64`)** | 静态可降级 `revlab-static` (`ipsw`/`dsdump`) + Ghidra；动态无越狱机时先做静态+Unicorn |
-| `.exe` / `.dll` / `.sys` / `x64dbg` / `WinDbg` / 雷电模拟器 (`ldplayer`) / `NoVmp` | **Windows (`windows/amd64`)** | 无 Windows 节点时，PE 静态分析自动路由至 macOS/Linux 的 IDA 9.5 / Ghidra / `Qiling` |
-| Android APK / `.so` / IDA Pro 9.5 / Frida 17 / `Unidbg` / `Unicorn` | 任意已在线且具备对应工具的 **macOS / Windows** 节点（优先带在线模拟器的节点） | 若仅 Linux 节点在线，动态切 `redroid`，反编译切 Ghidra sidecar |
+| `.exe` / `.dll` / `.sys` / `x64dbg` / `cdb` (WinDbg) / 雷电模拟器 (`ldplayer`) / `NoVmp` | **Windows (`windows/amd64`)** | 无 Windows 节点时，PE 静态分析自动路由至 macOS/Linux 的 IDA Pro / Ghidra / NeverD / Unicorn (`abi="win64"`) |
+| Android APK / `.so` / IDA Pro / Frida / `Unidbg` / `Unicorn` | 任意已在线且具备对应工具的 **macOS / Windows** 节点（优先带在线模拟器的节点） | 若仅 Linux 节点在线，动态切 `redroid`，反编译切 Ghidra / NeverD |
 | 纯离线拆包 / `APKiD` / `Simplify` / `Blutter` / `Il2CppDumper` / `angr` / `Triton` / `Qiling` | **平面 A `revlab-static` 容器**（跨 OS 无依赖） | 不消耗宿主机节点配额 |
 
 **路径约定**：所有 `intent` 中涉及样本或产物路径，**一律使用任务内相对路径**（如 `samples/target.apk`、`work/unpacked/classes2.dex`），由 `revlab-hostd` 自动映射/同步，切勿硬编码宿主机绝对路径。
@@ -158,6 +159,6 @@ Planner 每轮唤醒时必须核对最近两轮同类 `intent` 是否产生**新
 每次向 Worker 派发 `intent` 时，必须包含以下 5 项要素，避免 Worker 重复探索：
 1. **目标技能与执行平面**：明确写明应调用的 Worker Skill（如 `revlab-native-re`）及预期宿主/工具偏好。
 2. **精确输入与已知事实**：`target_id`、样本相对路径、已知包名/SHA256、上一轮产出的精准节点 ID、类名/方法名/模块名与偏移地址（不要只说“分析一下 .so”）。
-3. **单轮清晰问题**：本轮必须回答的 1–2 个具体问题（如“还原 `libsign.so+0x14a20` 的输入参数与算法，确认是否为 HMAC-SHA256”）。
+3. **单轮清晰问题**：本轮必须回答的 1–2 个具体问题（如“还原 `<target_lib>.so+0x<offset>` 的输入参数与算法，确认是否为 HMAC-SHA256”）。
 4. **回写要求**：要求 Worker 产出的 `fact` 包含可引用证据（地址/伪代码关键行/日志片段/产物路径），必要时更新 `assets`；每确认一项语义、边、伪代码或动态样本就立即 `revlab_callgraph_upsert`，完整功能链路同时写 `flows`。
 5. **止损与回退指令**：写明若遇到加壳/混淆/崩溃/超时应采集哪些诊断信息并立即回报，由 Planner 决策换轨。

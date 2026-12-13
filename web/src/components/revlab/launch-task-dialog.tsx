@@ -37,7 +37,17 @@ import type { Task } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 import { launchProjectTask, sampleRelPath } from "./api";
-import { adbSerial, deviceKey, kindMeta, present, targetLabel } from "./device-meta";
+import {
+  adbSerial,
+  deviceKey,
+  isAndroidTarget,
+  isDeviceCompatibleWithTarget,
+  isIOSTarget,
+  isMobileTarget,
+  kindMeta,
+  present,
+  targetLabel,
+} from "./device-meta";
 import type { CallGraphFeatureFlow, CallGraphNode, RevlabDevice, RevlabResearchLine, RevlabTarget } from "./types";
 
 // One dialog to hand a sample to an AI agent as a normal ARTEX task. Reused by
@@ -99,7 +109,220 @@ interface TemplateMeta {
   goal: string;
 }
 
-function templates(): TemplateMeta[] {
+function templatesForTarget(target?: RevlabTarget | null): TemplateMeta[] {
+  const kind = String(target?.kind ?? "").toLowerCase();
+  const platform = String(target?.platform ?? "").toLowerCase();
+  const isWin = kind === "pe" || kind === "dll" || platform === "windows";
+  const isMac = kind === "macho" || kind === "dylib" || platform === "macos";
+  const isLinux = kind === "elf" || kind === "shared_object" || platform === "linux";
+  const isFirmware = kind === "firmware" || platform === "firmware";
+  const isIOS = isIOSTarget(target);
+  const isAndroid = isAndroidTarget(target);
+
+  if (isWin) {
+    return [
+      {
+        id: "full_mapping",
+        title: t("PE exports, imports & behavior mapping"),
+        blurb: t("Map Win32/NT API call chains, entry points, and system behaviors into the call graph."),
+        icon: WaypointsIcon,
+        accent: "text-indigo-600 dark:text-indigo-400 bg-indigo-500/10",
+        description: t(
+          "Map core feature chains of this Windows PE/DLL binary: entry points, exported functions, Win32/NT API calls, IPC/COM boundaries, and system behavior sinks (memory, process injection, hooks, network, crypto, registry/storage, driver IOCTLs). Write nodes, edges and feature flows into the RevLab call graph with revlab_callgraph_upsert.",
+        ),
+        goal: t(
+          "The RevLab call graph holds end-to-end feature flows from PE entry/export to Win32/NT system sinks with static or debugger evidence.",
+        ),
+      },
+      {
+        id: "protocol_crypto",
+        title: t("Network protocol & crypto routine recovery"),
+        blurb: t("Locate WinHTTP/Winsock serialization, recover signing/encryption keys and packet schemas."),
+        icon: NetworkIcon,
+        accent: "text-sky-600 dark:text-sky-400 bg-sky-500/10",
+        description: t(
+          "Locate where Winsock / WinHTTP / TLS requests are built and parsed, recover signing and encryption routines (keys, IVs, framing), verify input/output via x64dbg / Frida / Unicorn emulation, and write the call chain into the call graph.",
+        ),
+        goal: t(
+          "A runnable reimplementation (Python) reproducing the protocol framing/crypto plus a call-graph flow from handler to network sink.",
+        ),
+      },
+      {
+        id: "native_deep",
+        title: t("PE deobfuscation & deep native reverse"),
+        blurb: t("IDA Pro / Ghidra / x64dbg + anti-pack/VMP/OLLVM analysis to recover core algorithms."),
+        icon: BinaryIcon,
+        accent: "text-rose-600 dark:text-rose-400 bg-rose-500/10",
+        description: t(
+          "Deep-dive into the Windows PE/DLL binary using IDA Pro / Ghidra / x64dbg / NoVmp: inspect sections, IAT/EAT, unpack or devirtualize protected functions, emulate key routines with Unicorn, and record module!offset and recovered pseudocode in the call graph.",
+        ),
+        goal: t(
+          "Core PE functions documented with module!offset, recovered pseudocode/algorithm and verified test vectors in the call graph.",
+        ),
+      },
+      {
+        id: "security_audit",
+        title: t("Binary security & privilege boundary audit"),
+        blurb: t("Audit unsafe parsers, memory corruption sinks, anti-debug/anti-tamper, and privilege checks."),
+        icon: ShieldAlertIcon,
+        accent: "text-amber-600 dark:text-amber-400 bg-amber-500/10",
+        description: t(
+          "Audit this Windows binary for memory safety risks, unsafe IPC/IOCTL/RPC handlers, privilege escalation boundaries, credential handling, and anti-debug/anti-tamper checks. Record verified entry-to-sink chains and static/runtime evidence.",
+        ),
+        goal: t(
+          "Each security finding reported with severity, entry-to-sink call graph chain, and concrete code/debugger evidence.",
+        ),
+      },
+      {
+        id: "custom",
+        title: t("Custom analysis goal"),
+        blurb: t("Start from the sample context and write your own objective."),
+        icon: PencilLineIcon,
+        accent: "text-neutral-600 dark:text-neutral-300 bg-neutral-500/10",
+        description: "",
+        goal: "",
+      },
+    ];
+  }
+
+  if (isLinux || isMac || isFirmware) {
+    const osName = isFirmware ? "Firmware" : isMac ? "macOS Mach-O" : "Linux ELF";
+    return [
+      {
+        id: "full_mapping",
+        title: t("{os} entry-to-sink behavior mapping", { os: osName }),
+        blurb: t("Map binary entry points, exported symbols, FFI/syscall boundaries, and behavior sinks."),
+        icon: WaypointsIcon,
+        accent: "text-indigo-600 dark:text-indigo-400 bg-indigo-500/10",
+        description: t(
+          "Map core execution chains of this {os} binary: entry points, exported symbols, IPC/FFI/syscall boundaries, and system behavior sinks (memory, process, network, crypto, storage, hardware/IO). Persist nodes, edges, and flows into the RevLab call graph with revlab_callgraph_upsert.",
+          { os: osName },
+        ),
+        goal: t(
+          "The RevLab call graph holds end-to-end flows from entry/export to system sinks with static or emulation evidence.",
+        ),
+      },
+      {
+        id: "protocol_crypto",
+        title: t("Protocol parser & crypto algorithm recovery"),
+        blurb: t("Locate socket/IPC parsers, recover framing structs and cryptographic routines."),
+        icon: NetworkIcon,
+        accent: "text-sky-600 dark:text-sky-400 bg-sky-500/10",
+        description: t(
+          "Locate network/IPC/serial message parsers and crypto routines in this {os} binary, recover wire-format structs and key derivations, validate with Unicorn/Qiling emulation or LLDB/GDB, and record flows in the call graph.",
+          { os: osName },
+        ),
+        goal: t(
+          "Recovered protocol struct schema and crypto reimplementation verified against sample inputs, linked in the call graph.",
+        ),
+      },
+      {
+        id: "native_deep",
+        title: t("{os} deep static & emulation dive", { os: osName }),
+        blurb: t("IDA Pro / Ghidra / NeverD + Unicorn/Qiling emulation and deobfuscation."),
+        icon: BinaryIcon,
+        accent: "text-rose-600 dark:text-rose-400 bg-rose-500/10",
+        description: t(
+          "Deep-dive into this {os} binary using IDA Pro / Ghidra / NeverD / radare2: analyze symbol tables, Mach-O/ELF sections, undo OLLVM/obfuscation, emulate key routines with Unicorn/Qiling, and annotate offsets and recovered logic in the call graph.",
+          { os: osName },
+        ),
+        goal: t(
+          "Each core function documented with module!offset, recovered pseudocode, and emulation-verified input/output in the call graph.",
+        ),
+      },
+      {
+        id: "security_audit",
+        title: t("Attack surface & memory/auth boundary audit"),
+        blurb: t("Audit input parsers, auth checks, privilege transitions, and unsafe memory operations."),
+        icon: ShieldAlertIcon,
+        accent: "text-amber-600 dark:text-amber-400 bg-amber-500/10",
+        description: t(
+          "Audit this {os} binary for input parsing flaws, command/memory injection sinks, authentication/entitlement bypasses, hardcoded secrets, and anti-tamper protections. Attach code offsets and verification evidence.",
+          { os: osName },
+        ),
+        goal: t(
+          "Each security issue backed by entry-to-sink call-graph paths and reproducible static or emulation evidence.",
+        ),
+      },
+      {
+        id: "custom",
+        title: t("Custom analysis goal"),
+        blurb: t("Start from the sample context and write your own objective."),
+        icon: PencilLineIcon,
+        accent: "text-neutral-600 dark:text-neutral-300 bg-neutral-500/10",
+        description: "",
+        goal: "",
+      },
+    ];
+  }
+
+  if (isIOS) {
+    return [
+      {
+        id: "full_mapping",
+        title: t("iOS ObjC/Swift & Mach-O behavior mapping"),
+        blurb: t("Map ViewControllers, URL schemes, ObjC/Swift classes, and Mach-O system sinks."),
+        icon: WaypointsIcon,
+        accent: "text-indigo-600 dark:text-indigo-400 bg-indigo-500/10",
+        description: t(
+          "Map core feature chains of this iOS IPA/Mach-O target: UIViewControllers, AppDelegate/URL schemes, Swift/ObjC business logic, C/C++ native cores, and system sinks (Keychain, network, crypto, privacy, anti-jailbreak). Write nodes, edges, and flows into the RevLab call graph.",
+        ),
+        goal: t(
+          "The RevLab call graph holds end-to-end feature flows from iOS UI/URL entry to system behavior sinks with evidence.",
+        ),
+      },
+      {
+        id: "protocol_crypto",
+        title: t("Network protocol & crypto/signature recovery"),
+        blurb: t("Find NSURLSession/CFNetwork builders, recover signing/encryption and tie to :8788 traffic."),
+        icon: NetworkIcon,
+        accent: "text-sky-600 dark:text-sky-400 bg-sky-500/10",
+        description: t(
+          "Locate NSURLSession / Alamofire / custom socket request assembly, recover signing and encryption algorithms (CommonCrypto/CryptoKit/native), correlate with :8788 traffic, and record the chain in the call graph.",
+        ),
+        goal: t(
+          "A runnable reimplementation (Python) reproducing captured requests plus the call-graph flow from action to network sink.",
+        ),
+      },
+      {
+        id: "native_deep",
+        title: t("Mach-O / Swift / ObjC deep dive"),
+        blurb: t("IDA Pro / Ghidra / class-dump / ipsw + LLDB/Unicorn to recover native algorithms."),
+        icon: BinaryIcon,
+        accent: "text-rose-600 dark:text-rose-400 bg-rose-500/10",
+        description: t(
+          "Deep-dive into the Mach-O binary and embedded frameworks: inspect Swift/ObjC metadata, check cryptid/anti-debug guards, deobfuscate key routines, emulate isolated functions with Unicorn, and record offsets in the call graph.",
+        ),
+        goal: t(
+          "Core Mach-O/Swift/ObjC routines documented with module!offset, recovered logic, and verification evidence in the call graph.",
+        ),
+      },
+      {
+        id: "security_audit",
+        title: t("iOS security compliance & MASVS audit"),
+        blurb: t("OWASP MASTG / MASVS: Keychain, ATS/SSL pinning, jailbreak detection, privacy & exfiltration."),
+        icon: ShieldAlertIcon,
+        accent: "text-amber-600 dark:text-amber-400 bg-amber-500/10",
+        description: t(
+          "Audit this iOS app against OWASP MASVS / MASTG: entitlements, Keychain/NSUserDefaults storage, ATS & SSL pinning, jailbreak/debugger detection, privacy APIs, and network exfiltration endpoints.",
+        ),
+        goal: t(
+          "Each risky behavior reported with its MASVS control, severity, entry-to-sink chain, and concrete code or runtime evidence.",
+        ),
+      },
+      {
+        id: "custom",
+        title: t("Custom analysis goal"),
+        blurb: t("Start from the sample context and write your own objective."),
+        icon: PencilLineIcon,
+        accent: "text-neutral-600 dark:text-neutral-300 bg-neutral-500/10",
+        description: "",
+        goal: "",
+      },
+    ];
+  }
+
+  // Android / default mobile template set
   return [
     {
       id: "full_mapping",
@@ -107,9 +330,13 @@ function templates(): TemplateMeta[] {
       blurb: t("Every core feature chain, cross-layer call and system behavior, written into the call graph."),
       icon: WaypointsIcon,
       accent: "text-indigo-600 dark:text-indigo-400 bg-indigo-500/10",
-      description: t(
-        "Map every core feature chain of this sample end to end: entry points (Activities, services, receivers, exported components, URL schemes), app business logic, JNI / reflection / IPC bridges, native cores and the system behaviors they reach (memory, process, hooks, network, crypto, storage, device privacy, rendering, kernel / driver). Keep writing nodes, edges and feature flows into the RevLab call graph with revlab_callgraph_upsert, filling semantic_name, summary, layer, behavior and static_evidence for each node.",
-      ),
+      description: isAndroid
+        ? t(
+            "Map every core feature chain of this sample end to end: entry points (Activities, services, receivers, exported components, URL schemes), app business logic, JNI / reflection / IPC bridges, native cores and the system behaviors they reach (memory, process, hooks, network, crypto, storage, device privacy, rendering, kernel / driver). Keep writing nodes, edges and feature flows into the RevLab call graph with revlab_callgraph_upsert, filling semantic_name, summary, layer, behavior and static_evidence for each node.",
+          )
+        : t(
+            "Map every core feature chain of this sample end to end: entry points, business logic, cross-layer bridges, native cores, and system behavior sinks. Write nodes, edges, and feature flows into the RevLab call graph with revlab_callgraph_upsert.",
+          ),
       goal: t(
         "The RevLab call graph holds one feature flow per core feature, each running from its entry to its system-behavior sink with ordered steps, and every sink node carries static or runtime evidence.",
       ),
@@ -200,6 +427,8 @@ function targetKindLabel(kind: RevlabTarget["kind"] | string): string {
       return t("Unity IL2CPP Binary");
     case "flutter_aot":
       return t("Flutter AOT Snapshot");
+    case "firmware":
+      return t("Firmware Image");
     default:
       return String(kind ?? "?").toUpperCase();
   }
@@ -286,8 +515,13 @@ export function LaunchTaskDialog({
   onCreated,
 }: LaunchTaskDialogProps) {
   const router = useRouter();
-  const tpls = React.useMemo(templates, []);
+  const tpls = React.useMemo(() => templatesForTarget(target), [target]);
+  const mobile = isMobileTarget(target);
   const onlineDevices = React.useMemo(() => devices.filter((d) => d.online), [devices]);
+  const compatibleDevices = React.useMemo(
+    () => (target ? onlineDevices.filter((d) => isDeviceCompatibleWithTarget(d, target)) : onlineDevices),
+    [onlineDevices, target],
+  );
   const [templateId, setTemplateId] = React.useState<LaunchTemplateId>(initialTemplate ?? "full_mapping");
   const [selectedDeviceKey, setSelectedDeviceKey] = React.useState<string>("none");
   const [name, setName] = React.useState("");
@@ -318,13 +552,13 @@ export function LaunchTaskDialog({
   );
 
   // Every open starts from a fresh template fill; edits from a previous open are stale context.
+  // NEVER auto-select an incompatible-OS device (e.g. Android emulator for Windows PE / Linux ELF / macOS Mach-O / Firmware).
   // biome-ignore lint/correctness/useExhaustiveDependencies: only (re)opening resets the form
   React.useEffect(() => {
     if (!open) return;
     const preferred =
-      onlineDevices.find((d) => deviceKey(d) === initialDeviceKey) ??
-      onlineDevices.find((d) => d.platform === target?.platform) ??
-      onlineDevices[0];
+      compatibleDevices.find((d) => deviceKey(d) === initialDeviceKey) ??
+      (mobile ? compatibleDevices[0] : undefined);
     const key = preferred ? deviceKey(preferred) : "none";
     setSelectedDeviceKey(key);
     setCreated(null);
@@ -455,9 +689,9 @@ export function LaunchTaskDialog({
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="none" className="text-xs">
-                    {t("No device (static analysis only)")}
+                    {mobile ? t("No device (static analysis only)") : t("No mobile device (host / static / emulation)")}
                   </SelectItem>
-                  {onlineDevices.map((d) => (
+                  {compatibleDevices.map((d) => (
                     <SelectItem key={deviceKey(d)} value={deviceKey(d)} className="text-xs">
                       <SmartphoneIcon className="size-3" />
                       <span className="truncate">{d.name}</span>

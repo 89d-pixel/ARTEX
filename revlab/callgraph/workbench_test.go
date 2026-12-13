@@ -917,18 +917,14 @@ func TestProtectionMapCalibrationAndPrecision(t *testing.T) {
 		"jni:libxt_guard.so!RegisterNatives":                               {"anti_hook", 0.80},
 		"native:libxt_guard.so!0xb0180":                                    {"anti_hook", 0.80},
 		"native:libguard.so!scan_frida_maps":                               {"anti_hook", 0.80},
-		"jni:libxt_guard.so!JNI_OnLoad":                                    {"packer_vm", 0.78},
 		"Lcom/xt/launcher/account/NativeGuard;->b(Landroid/content/Context;)Z": {"packer_vm", 0.78},
 		"Lcom/xt/launcher/account/NativeGuard;-><clinit>()V":               {"packer_vm", 0.78},
 		"Lcom/xt/launcher/account/NativeGuard;->nativeExtractRtAsset(Landroid/content/res/AssetManager;Ljava/lang/String;Ljava/lang/String;)Z": {"packer_vm", 0.78},
-		"native:libxt_guard.so!dl_iterate_phdr":                            {"packer_vm", 0.78},
 		"native:libguard.so!ollvm_cff_dispatcher":                          {"packer_vm", 0.78},
 		"native:libxt_guard.so!0x9a934":                                    {"packer_vm", 0.78},
-		"java:java.lang.System.loadLibrary":                                {"packer_vm", 0.78},
 		"Lcom/xt/launcher/account/NativeGuard;->nativeVerifyAuthoritySig([B[B)Z": {"integrity_sink", 0.78},
 		"Lcom/xt/launcher/account/NativeGuard;->nativeVerifyReleaseSig([B[B)Z":   {"integrity_sink", 0.78},
 		"Lcom/xt/launcher/account/NativeGuard;->nativeVerifyFileSha256(Ljava/lang/String;Ljava/lang/String;)Z": {"integrity_sink", 0.78},
-		"Lcom/jccnh/core/CardRecord;->decode([B)Lcom/jccnh/core/CardRecord;": {"integrity_sink", 0.78},
 		"Lx/ov0;->b(Landroid/content/Context;)Lx/sv0;":                     {"integrity_sink", 0.78},
 		"Lx/ib0;->B(Ljava/lang/String;Ljava/lang/String;)Lorg/json/JSONObject;": {"integrity_sink", 0.78},
 	}
@@ -950,8 +946,12 @@ func TestProtectionMapCalibrationAndPrecision(t *testing.T) {
 		}
 	}
 
-	// Unrelated UI / Compose / AndroidX / business nodes MUST NOT be highlighted.
+	// Unrelated UI / Compose / AndroidX / business / ordinary loader & crypto nodes MUST NOT be highlighted.
 	wantUnhighlighted := []string{
+		"jni:libxt_guard.so!JNI_OnLoad",
+		"native:libxt_guard.so!dl_iterate_phdr",
+		"java:java.lang.System.loadLibrary",
+		"Lcom/jccnh/core/CardRecord;->decode([B)Lcom/jccnh/core/CardRecord;",
 		"Lx/e;->h(Ljava/lang/Object;)Ljava/lang/Object;",
 		"Lx/x1;->a()Ljava/lang/Object;",
 		"Lx/o;->e(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",

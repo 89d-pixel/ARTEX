@@ -84,8 +84,54 @@ func parseHexBytes(hexStr string) ([]byte, error) {
 	return data, nil
 }
 
+// NormalizeStructFieldType maps common short type aliases (u8/u16/u32/u64,
+// i8/i16/i32/i64, f32/f64, cstr/str) to canonical RevLab struct field types
+// while preserving unknown custom types gracefully.
+func NormalizeStructFieldType(t string) string {
+	trimmed := strings.TrimSpace(t)
+	if trimmed == "" {
+		return ""
+	}
+	switch strings.ToLower(trimmed) {
+	case "u8", "uint8", "byte":
+		return "uint8"
+	case "u16", "uint16":
+		return "uint16"
+	case "u32", "uint32":
+		return "uint32"
+	case "u64", "uint64":
+		return "uint64"
+	case "i8", "int8":
+		return "int8"
+	case "i16", "int16":
+		return "int16"
+	case "i32", "int32":
+		return "int32"
+	case "i64", "int64":
+		return "int64"
+	case "f32", "float32", "float":
+		return "float32"
+	case "f64", "float64", "double":
+		return "float64"
+	case "bool", "boolean":
+		return "bool"
+	case "ptr", "pointer", "uintptr":
+		return "ptr"
+	case "cstr", "str", "cstring", "string":
+		return "cstring"
+	case "bytes", "raw":
+		return "bytes"
+	case "protobuf", "proto":
+		return "protobuf"
+	case "tlv":
+		return "tlv"
+	default:
+		return trimmed
+	}
+}
+
 func fieldByteSize(f StructField, remaining int) int {
-	t := strings.ToLower(strings.TrimSpace(f.Type))
+	t := NormalizeStructFieldType(f.Type)
 	switch t {
 	case "int8", "uint8", "bool":
 		return 1
@@ -143,10 +189,11 @@ func DecodeHexBytes(def StructDef, hexStr string) ([]DecodedField, error) {
 
 	out := make([]DecodedField, 0, len(fields))
 	for _, f := range fields {
-		t := strings.ToLower(strings.TrimSpace(f.Type))
+		t := NormalizeStructFieldType(f.Type)
 		if t == "" {
 			t = "uint32"
 		}
+		f.Type = t
 		name := strings.TrimSpace(f.Name)
 		if name == "" {
 			name = fmt.Sprintf("field_%x", f.Offset)
@@ -557,13 +604,38 @@ func formatBytesOrText(b []byte) string {
 	return "0x" + truncateRunes(hex.EncodeToString(b), 32)
 }
 
+// InferStructOptions configures endianness and pointer width for
+// InferStructFieldsWithOptions.
+type InferStructOptions struct {
+	Endianness string `json:"endianness,omitempty"` // "little" (default) | "big"
+	PtrSize    int    `json:"ptr_size,omitempty"`   // 4 | 8 (default 8)
+}
+
 // InferStructFields performs one-click heuristic layout inference from a raw
-// hex dump, identifying Protobuf payloads, NUL-terminated C strings, 64-bit
-// userland pointers, plausible IEEE754 float32s, and integer scalars.
+// hex dump using little-endian byte order and 64-bit pointers.
 func InferStructFields(hexStr string) []StructField {
+	return InferStructFieldsWithOptions(hexStr, InferStructOptions{
+		Endianness: "little",
+		PtrSize:    8,
+	})
+}
+
+// InferStructFieldsWithOptions performs heuristic layout inference from a raw
+// hex dump with configurable endianness ("little"|"big") and pointer width (4|8).
+func InferStructFieldsWithOptions(hexStr string, opts InferStructOptions) []StructField {
 	data, err := parseHexBytes(hexStr)
 	if err != nil || len(data) == 0 {
 		return nil
+	}
+
+	endian := "little"
+	if isBigEndian(opts.Endianness) {
+		endian = "big"
+	}
+	bo := byteOrder(endian)
+	ptrSize := 8
+	if opts.PtrSize == 4 {
+		ptrSize = 4
 	}
 
 	// Whole-buffer Protobuf detection when buffer starts with a clean wire tag
@@ -575,10 +647,25 @@ func InferStructFields(hexStr string) []StructField {
 				Name:    "pb_payload",
 				Type:    "protobuf",
 				Size:    len(data),
-				Endian:  "little",
+				Endian:  endian,
 				Comment: "auto-inferred protobuf wire message",
 			},
 		}
+	}
+
+	isLikelyPtrAt := func(buf []byte) (uint64, bool) {
+		if ptrSize == 4 {
+			if len(buf) < 4 {
+				return 0, false
+			}
+			v32 := bo.Uint32(buf[:4])
+			return uint64(v32), isLikelyUserlandPtr32(v32)
+		}
+		if len(buf) < 8 {
+			return 0, false
+		}
+		v64 := bo.Uint64(buf[:8])
+		return v64, isLikelyUserlandPtr(v64)
 	}
 
 	var fields []StructField
@@ -594,60 +681,58 @@ func InferStructFields(hexStr string) []StructField {
 				Name:    fmt.Sprintf("str_%x", off),
 				Type:    "cstring",
 				Size:    total,
-				Endian:  "little",
+				Endian:  endian,
 				Comment: fmt.Sprintf("auto-inferred cstring (%d bytes)", total),
 			})
 			off += total
 			// Re-align after variable-length C strings so struct alignment
-			// padding does not misalign subsequent 4/8-byte scalars or 64-bit
-			// pointers.
-			if off < len(data) && off%8 != 0 {
-				aligned8 := (off + 7) &^ 7
+			// padding does not misalign subsequent scalars or pointers.
+			if off < len(data) && off%ptrSize != 0 {
+				alignedPtr := (off + ptrSize - 1) &^ (ptrSize - 1)
 				aligned4 := (off + 3) &^ 3
-				if aligned8+8 <= len(data) && isAllZeroBytes(data[off:aligned8]) &&
-					isLikelyUserlandPtr(binary.LittleEndian.Uint64(data[aligned8:aligned8+8])) {
-					off = aligned8
+				_, nextIsPtr := false, false
+				if alignedPtr+ptrSize <= len(data) {
+					_, nextIsPtr = isLikelyPtrAt(data[alignedPtr : alignedPtr+ptrSize])
+				}
+				if alignedPtr+ptrSize <= len(data) && isAllZeroBytes(data[off:alignedPtr]) && nextIsPtr {
+					off = alignedPtr
 				} else if off%4 != 0 && aligned4 <= len(data) && isAllZeroBytes(data[off:aligned4]) {
 					off = aligned4
-				} else if aligned8+8 <= len(data) &&
-					isLikelyUserlandPtr(binary.LittleEndian.Uint64(data[aligned8:aligned8+8])) {
-					// Non-zero alignment bytes before a clear 8-byte aligned pointer:
-					// emit them as a raw bytes gap instead of consuming into the pointer.
-					gap := aligned8 - off
+				} else if alignedPtr+ptrSize <= len(data) && nextIsPtr {
+					gap := alignedPtr - off
 					fields = append(fields, StructField{
 						Offset:  off,
 						Name:    fmt.Sprintf("pad_%x", off),
 						Type:    "bytes",
 						Size:    gap,
-						Endian:  "little",
+						Endian:  endian,
 						Comment: fmt.Sprintf("alignment padding (%d bytes)", gap),
 					})
-					off = aligned8
+					off = alignedPtr
 				}
 			}
 			continue
 		}
 
-		// 2. 8-byte aligned userland pointer heuristic.
-		if off%8 == 0 && len(rem) >= 8 {
-			v64 := binary.LittleEndian.Uint64(rem[:8])
-			if isLikelyUserlandPtr(v64) {
+		// 2. Pointer-aligned userland pointer heuristic (64-bit or 32-bit).
+		if off%ptrSize == 0 && len(rem) >= ptrSize {
+			if addr, ok := isLikelyPtrAt(rem); ok {
 				fields = append(fields, StructField{
 					Offset:  off,
 					Name:    fmt.Sprintf("ptr_%x", off),
 					Type:    "ptr",
-					Size:    8,
-					Endian:  "little",
-					Comment: fmt.Sprintf("auto-inferred 64-bit pointer (0x%x)", v64),
+					Size:    ptrSize,
+					Endian:  endian,
+					Comment: fmt.Sprintf("auto-inferred %d-bit pointer (0x%x)", ptrSize*8, addr),
 				})
-				off += 8
+				off += ptrSize
 				continue
 			}
 		}
 
 		// 3. 4-byte float32 or uint32.
 		if len(rem) >= 4 {
-			u32 := binary.LittleEndian.Uint32(rem[:4])
+			u32 := bo.Uint32(rem[:4])
 			f32 := math.Float32frombits(u32)
 			if isPlausibleFloat32(u32, f32) {
 				fields = append(fields, StructField{
@@ -655,7 +740,7 @@ func InferStructFields(hexStr string) []StructField {
 					Name:    fmt.Sprintf("f32_%x", off),
 					Type:    "float32",
 					Size:    4,
-					Endian:  "little",
+					Endian:  endian,
 					Comment: fmt.Sprintf("auto-inferred float32 (~%g)", f32),
 				})
 			} else {
@@ -664,7 +749,7 @@ func InferStructFields(hexStr string) []StructField {
 					Name:    fmt.Sprintf("u32_%x", off),
 					Type:    "uint32",
 					Size:    4,
-					Endian:  "little",
+					Endian:  endian,
 					Comment: fmt.Sprintf("auto-inferred uint32 (%d / 0x%08x)", u32, u32),
 				})
 			}
@@ -674,13 +759,13 @@ func InferStructFields(hexStr string) []StructField {
 
 		// 4. 2-byte uint16.
 		if len(rem) >= 2 {
-			u16 := binary.LittleEndian.Uint16(rem[:2])
+			u16 := bo.Uint16(rem[:2])
 			fields = append(fields, StructField{
 				Offset:  off,
 				Name:    fmt.Sprintf("u16_%x", off),
 				Type:    "uint16",
 				Size:    2,
-				Endian:  "little",
+				Endian:  endian,
 				Comment: fmt.Sprintf("auto-inferred uint16 (%d)", u16),
 			})
 			off += 2
@@ -698,7 +783,7 @@ func InferStructFields(hexStr string) []StructField {
 			Name:   fmt.Sprintf("u8_%x", off),
 			Type:   t,
 			Size:   1,
-			Endian: "little",
+			Endian: endian,
 		})
 		off++
 	}
@@ -781,6 +866,15 @@ func isLikelyUserlandPtr(v uint64) bool {
 		return false
 	}
 	return v >= 0x0000000100000000 && v <= 0x00007fffffffffff
+}
+
+func isLikelyUserlandPtr32(v uint32) bool {
+	// Typical 32-bit PE/ELF/ARM32/MIPS userland pointers (4-byte aligned,
+	// avoiding small integers and the dense IEEE754 float32 exponent band 0x38..0x4f).
+	if v&0x3 != 0 {
+		return false
+	}
+	return (v >= 0x00400000 && v <= 0x37ffffff) || (v >= 0x70000000 && v <= 0x7ffffffc) || (v >= 0x80000000 && v <= 0xbffffffc)
 }
 
 func isPlausibleFloat32(bits uint32, f float32) bool {
@@ -931,7 +1025,7 @@ func ExportCHeader(def StructDef) string {
 }
 
 func cFieldDecl(f StructField, name string, sz int) string {
-	switch strings.ToLower(strings.TrimSpace(f.Type)) {
+	switch NormalizeStructFieldType(f.Type) {
 	case "int8":
 		return "int8_t " + name
 	case "uint8":
@@ -1065,7 +1159,7 @@ func isBigEndian(endian string) bool {
 }
 
 func isMultiByteEndianType(t string) bool {
-	switch strings.ToLower(strings.TrimSpace(t)) {
+	switch NormalizeStructFieldType(t) {
 	case "int16", "uint16", "int32", "uint32", "int64", "uint64", "float32", "float64", "ptr":
 		return true
 	default:
@@ -1089,7 +1183,7 @@ func pyCTypeForBase(f StructField, sz int, baseIsBE bool) string {
 }
 
 func pyCType(f StructField, sz int) string {
-	switch strings.ToLower(strings.TrimSpace(f.Type)) {
+	switch NormalizeStructFieldType(f.Type) {
 	case "int8":
 		return "ctypes.c_int8"
 	case "uint8":

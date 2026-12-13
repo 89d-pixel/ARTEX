@@ -115,12 +115,30 @@ type ProtectionDimension struct {
 	RelatedGapIDs         []string `json:"related_gap_ids,omitempty"`
 }
 
-// ProtectionPostureSummary aggregates the 7-dimension protection posture view.
+// DetectedProtectionTechnique represents one specific protection technique,
+// packer, obfuscator, or runtime defense actually discovered on this target.
+// Unlike the fixed 7-dimension macro rollup, DetectedTechniques is strictly
+// data-driven: only techniques with actual evidence on this sample appear.
+type DetectedProtectionTechnique struct {
+	ID                    string   `json:"id"`
+	Label                 string   `json:"label"`
+	Group                 string   `json:"group"`  // packer | obfuscation | anti_debug | anti_hook | integrity | risk_reporting
+	Status                string   `json:"status"` // detected | suspected
+	EvidenceNodeCount     int      `json:"evidence_node_count"`
+	DynamicVerifiedCount  int      `json:"dynamic_verified_count"`
+	RepresentativeNodeIDs []string `json:"representative_node_ids,omitempty"`
+	MatchedSignals        []string `json:"matched_signals,omitempty"`
+}
+
+// ProtectionPostureSummary aggregates both the backward-compatible 7-dimension
+// macro posture view and the data-driven DetectedTechniques discovered on this
+// target.
 type ProtectionPostureSummary struct {
-	DetectedCount  int                   `json:"detected_count"`
-	SuspectedCount int                   `json:"suspected_count"`
-	NotFoundCount  int                   `json:"not_found_count"`
-	Dimensions     []ProtectionDimension `json:"dimensions"`
+	DetectedCount      int                           `json:"detected_count"`
+	SuspectedCount     int                           `json:"suspected_count"`
+	NotFoundCount      int                           `json:"not_found_count"`
+	Dimensions         []ProtectionDimension         `json:"dimensions"`
+	DetectedTechniques []DetectedProtectionTechnique `json:"detected_techniques,omitempty"`
 }
 
 // TopicProjectionOptions configures ProjectTopicGraphWithOptions with reviewed
@@ -176,10 +194,12 @@ type GapAnchor struct {
 }
 
 // TopicNode is a graph node enriched with swimlane placement, granularity,
-// lens relevance, protection categories, and non-mutually-exclusive evidence flags.
+// lens relevance, protection categories, detected protection techniques, and
+// non-mutually-exclusive evidence flags.
 type TopicNode struct {
 	Node
 	SemanticName         string          `json:"semantic_name,omitempty"`
+	Origin               string          `json:"origin,omitempty"`
 	Layer                NodeLayer       `json:"layer"`
 	Swimlane             string          `json:"swimlane"`
 	Granularity          EdgeGranularity `json:"granularity"`
@@ -187,6 +207,7 @@ type TopicNode struct {
 	Relevance            float64         `json:"relevance"`
 	Highlight            bool            `json:"highlight,omitempty"`
 	ProtectionCategories []string        `json:"protection_categories,omitempty"`
+	DetectedTechniques   []string        `json:"detected_techniques,omitempty"`
 }
 
 // TopicEdge is a directed edge enriched with granularity isolation and
@@ -386,11 +407,13 @@ func ProjectTopicGraphWithOptions(g *Graph, lens TopicLens, opts TopicProjection
 		}
 
 		swimlane, rel := classifyNodeForLens(n, layer, lens)
-		protCats := ClassifyNodeProtectionCategories(n)
+		protCats, protTechs := classifyNodeProtections(n, layer)
+		origin := ClassifyNodeOrigin(&n)
 		isCore := rel >= 0.7
 		tn := TopicNode{
 			Node:                 n,
 			SemanticName:         metaString(n.Meta, "semantic_name"),
+			Origin:               origin,
 			Layer:                layer,
 			Swimlane:             swimlane,
 			Granularity:          gran,
@@ -398,6 +421,7 @@ func ProjectTopicGraphWithOptions(g *Graph, lens TopicLens, opts TopicProjection
 			Relevance:            rel,
 			Highlight:            isCore || ev.Conflict,
 			ProtectionCategories: protCats,
+			DetectedTechniques:   protTechs,
 		}
 		topicNodes = append(topicNodes, tn)
 		topicNodeByID[n.ID] = tn
@@ -529,24 +553,41 @@ func inferEdgeGranularity(e Edge, srcGran, dstGran EdgeGranularity) EdgeGranular
 	return GranularityFunction
 }
 
+func hasInferredEvidenceFlag(m map[string]any) bool {
+	for _, f := range metaStrings(m, "evidence_flags") {
+		if strings.EqualFold(strings.TrimSpace(f), "inferred") {
+			return true
+		}
+	}
+	return false
+}
+
 func buildNodeEvidence(n Node, reviewed map[string]bool) EvidenceFlags {
-	source := strings.ToLower(metaString(n.Meta, "source"))
-	isStatic := source == "static_extract" ||
+	source := strings.ToLower(strings.TrimSpace(metaString(n.Meta, "source")))
+	provKind := strings.ToLower(strings.TrimSpace(metaString(n.Meta, "provenance_kind")))
+
+	isDeterministicToolSource := source == "static_extract" ||
 		source == "decompiler" ||
 		source == "ida" ||
 		source == "ghidra" ||
 		source == "jadx" ||
+		source == "neverd" ||
 		source == "adapter" ||
+		provKind == "tool_observed"
+
+	hasToolEvidence := isDeterministicToolSource ||
 		metaBool(n.Meta, "static_fact") ||
 		metaString(n.Meta, "runtime_dump_source") != "" ||
-		len(metaStrings(n.Meta, "static_evidence")) > 0 ||
-		n.Addr != "" ||
-		n.FilePath != "" ||
-		strings.HasPrefix(n.ID, "entry:") ||
-		strings.HasPrefix(n.ID, "dex:") ||
-		strings.HasPrefix(n.ID, "module:") ||
-		strings.HasPrefix(n.ID, "jni:") ||
-		strings.HasPrefix(n.ID, "sink:")
+		metaString(n.Meta, "evidence_ref") != "" ||
+		len(metaStrings(n.Meta, "static_evidence")) > 0
+
+	isAIAuthored := source == "ai" ||
+		source == "llm" ||
+		source == "inferred" ||
+		source == "heuristic" ||
+		provKind == "ai_inferred" ||
+		metaBool(n.Meta, "inferred") ||
+		hasInferredEvidenceFlag(n.Meta)
 
 	isDyn := n.HitCount > 0 ||
 		metaBool(n.Meta, "dynamic_verified") ||
@@ -556,19 +597,37 @@ func buildNodeEvidence(n Node, reviewed map[string]bool) EvidenceFlags {
 		source == "packet_backtrace" ||
 		len(metaStrings(n.Meta, "trace_samples")) > 0
 
-	isInferred := metaBool(n.Meta, "inferred") ||
-		source == "ai" ||
-		source == "llm" ||
-		source == "inferred" ||
-		source == "heuristic"
+	isInferred := isAIAuthored && !isDeterministicToolSource && provKind != "human_reviewed"
 
-	// If a node has no explicit source or dynamic hits, treat it as static fact
-	// unless it was explicitly marked inferred.
-	if !isStatic && !isDyn && !isInferred {
-		isStatic = true
+	var isStatic bool
+	if isAIAuthored {
+		// AI-authored nodes only earn StaticFact when backed by deterministic
+		// tool provenance (e.g. tool_observed / evidence_ref / static_evidence
+		// / runtime_dump_source / explicit static_fact). Never silently promote
+		// an AI-only node to StaticFact just because it carries an Addr or prefix.
+		isStatic = hasToolEvidence
+		if !isStatic && !isDyn {
+			isInferred = true
+		}
+	} else {
+		isStatic = hasToolEvidence ||
+			n.Addr != "" ||
+			n.FilePath != "" ||
+			strings.HasPrefix(n.ID, "entry:") ||
+			strings.HasPrefix(n.ID, "dex:") ||
+			strings.HasPrefix(n.ID, "module:") ||
+			strings.HasPrefix(n.ID, "jni:") ||
+			strings.HasPrefix(n.ID, "sink:")
+		// Legacy / deterministic nodes with no explicit source or dynamic hits
+		// remain StaticFact for backward compatibility.
+		if !isStatic && !isDyn && !isInferred {
+			isStatic = true
+		}
 	}
 
-	isReviewed := metaBool(n.Meta, "symbol_reviewed") || metaBool(n.Meta, "human_reviewed")
+	isReviewed := metaBool(n.Meta, "symbol_reviewed") ||
+		metaBool(n.Meta, "human_reviewed") ||
+		provKind == "human_reviewed"
 	if !isReviewed && len(reviewed) > 0 {
 		if reviewed[n.ID] || reviewed[NormalizeNodeID(n.ID)] ||
 			(n.Name != "" && (reviewed[n.Name] || reviewed[NormalizeJNIDescriptor(n.Name)])) {
@@ -595,9 +654,18 @@ func buildNodeEvidence(n Node, reviewed map[string]bool) EvidenceFlags {
 }
 
 func buildEdgeEvidence(e Edge, nodeByID map[string]Node, reviewed map[string]bool) EvidenceFlags {
-	isStatic := e.Kind != EdgeDynamic
+	source := strings.ToLower(strings.TrimSpace(metaString(e.Meta, "source")))
+	provKind := strings.ToLower(strings.TrimSpace(metaString(e.Meta, "provenance_kind")))
+	hasToolEvidence := provKind == "tool_observed" ||
+		metaBool(e.Meta, "static_fact") ||
+		metaString(e.Meta, "evidence_ref") != ""
+	isAIInferred := (source == "ai" || source == "llm" || source == "inferred" ||
+		provKind == "ai_inferred" || metaBool(e.Meta, "inferred") || hasInferredEvidenceFlag(e.Meta)) &&
+		!hasToolEvidence
+
+	isStatic := e.Kind != EdgeDynamic && !isAIInferred
 	isDyn := e.HitCount > 0 || e.Kind == EdgeDynamic || e.FirstHitAt != nil
-	isInferred := e.Kind == EdgeReflect || e.Kind == EdgeVMHandler || e.Kind == EdgeDeobfRecovered
+	isInferred := isAIInferred || e.Kind == EdgeReflect || e.Kind == EdgeVMHandler || e.Kind == EdgeDeobfRecovered
 
 	srcReviewed := isSymbolReviewed(nodeByID[e.SrcID], reviewed)
 	dstReviewed := isSymbolReviewed(nodeByID[e.DstID], reviewed)
@@ -866,39 +934,661 @@ func classifyNodeForLens(n Node, layer NodeLayer, lens TopicLens) (swimlane stri
 }
 
 // ---------------------------------------------------------------------------
-// Protection-map classification & 7-dimension protection category matching
+// Dynamic protection & packer taxonomy + 7-dimension macro rollup
 // ---------------------------------------------------------------------------
 
-type protMatch struct {
-	category string
-	signal   string
-	strong   bool // true if backed by concrete static/symbol/flag evidence rather than weak heuristic
+// Protection technique groups for UI grouping and macro category rollup.
+const (
+	TechGroupPacker        = "packer"
+	TechGroupObfuscation   = "obfuscation"
+	TechGroupAntiDebug     = "anti_debug"
+	TechGroupAntiHook      = "anti_hook"
+	TechGroupIntegrity     = "integrity"
+	TechGroupRiskReporting = "risk_reporting"
+)
+
+type techDef struct {
+	id            string
+	label         string
+	group         string
+	macroCategory string
 }
 
-// ClassifyNodeProtectionCategories returns the sorted canonical protection
-// posture categories matched by n (empty for non-protection or boilerplate nodes).
-func ClassifyNodeProtectionCategories(n Node) []string {
-	matches := matchNodeProtectionSignals(n, InferLayer(n))
-	if len(matches) == 0 {
-		return nil
+type techMatch struct {
+	id            string
+	label         string
+	group         string
+	macroCategory string
+	signal        string
+	strong        bool // true if backed by concrete static/symbol/flag evidence rather than weak heuristic
+}
+
+var knownProtectionTechniques = map[string]techDef{
+	// Android commercial packers
+	"packer:bangcle":      {id: "packer:bangcle", label: "梆梆加固", group: TechGroupPacker, macroCategory: ProtCommercialPacker},
+	"packer:ijiami":       {id: "packer:ijiami", label: "爱加密", group: TechGroupPacker, macroCategory: ProtCommercialPacker},
+	"packer:360jiagu":     {id: "packer:360jiagu", label: "360 加固", group: TechGroupPacker, macroCategory: ProtCommercialPacker},
+	"packer:tencent_legu": {id: "packer:tencent_legu", label: "腾讯乐固", group: TechGroupPacker, macroCategory: ProtCommercialPacker},
+	"packer:yidun":        {id: "packer:yidun", label: "网易易盾", group: TechGroupPacker, macroCategory: ProtCommercialPacker},
+	"packer:ali_security": {id: "packer:ali_security", label: "阿里聚安全", group: TechGroupPacker, macroCategory: ProtCommercialPacker},
+	"packer:naga":         {id: "packer:naga", label: "娜迦加固", group: TechGroupPacker, macroCategory: ProtCommercialPacker},
+	"packer:baidu":        {id: "packer:baidu", label: "百度加固", group: TechGroupPacker, macroCategory: ProtCommercialPacker},
+	"packer:dexprotector": {id: "packer:dexprotector", label: "DexProtector", group: TechGroupPacker, macroCategory: ProtCommercialPacker},
+
+	// x86 / x64 / Native packers & VM protectors
+	"packer:upx":       {id: "packer:upx", label: "UPX 加壳", group: TechGroupPacker, macroCategory: ProtCommercialPacker},
+	"packer:vmprotect": {id: "packer:vmprotect", label: "VMProtect", group: TechGroupPacker, macroCategory: ProtCommercialPacker},
+	"packer:themida":   {id: "packer:themida", label: "Themida / WinLicense", group: TechGroupPacker, macroCategory: ProtCommercialPacker},
+	"packer:enigma":    {id: "packer:enigma", label: "Enigma Protector", group: TechGroupPacker, macroCategory: ProtCommercialPacker},
+	"packer:aspack":    {id: "packer:aspack", label: "ASPack", group: TechGroupPacker, macroCategory: ProtCommercialPacker},
+	"packer:armadillo": {id: "packer:armadillo", label: "Armadillo", group: TechGroupPacker, macroCategory: ProtCommercialPacker},
+	"packer:mpress":    {id: "packer:mpress", label: "MPRESS", group: TechGroupPacker, macroCategory: ProtCommercialPacker},
+	"packer:obsidium":  {id: "packer:obsidium", label: "Obsidium", group: TechGroupPacker, macroCategory: ProtCommercialPacker},
+	"packer:pecompact": {id: "packer:pecompact", label: "PECompact", group: TechGroupPacker, macroCategory: ProtCommercialPacker},
+	"packer:safengine": {id: "packer:safengine", label: "Safengine", group: TechGroupPacker, macroCategory: ProtCommercialPacker},
+	"packer:generic":   {id: "packer:generic", label: "自定义加壳 / 保护壳", group: TechGroupPacker, macroCategory: ProtCommercialPacker},
+
+	// Obfuscators & specific passes
+	"obf:ollvm_cff":         {id: "obf:ollvm_cff", label: "OLLVM 控制流平坦化", group: TechGroupObfuscation, macroCategory: ProtOLLVMObfuscation},
+	"obf:ollvm_bcf":         {id: "obf:ollvm_bcf", label: "OLLVM 虚假控制流", group: TechGroupObfuscation, macroCategory: ProtOLLVMObfuscation},
+	"obf:ollvm_sub":         {id: "obf:ollvm_sub", label: "OLLVM 指令替换", group: TechGroupObfuscation, macroCategory: ProtOLLVMObfuscation},
+	"obf:ollvm":             {id: "obf:ollvm", label: "OLLVM 混淆", group: TechGroupObfuscation, macroCategory: ProtOLLVMObfuscation},
+	"obf:hikari":            {id: "obf:hikari", label: "Hikari 混淆", group: TechGroupObfuscation, macroCategory: ProtOLLVMObfuscation},
+	"obf:r8_proguard":       {id: "obf:r8_proguard", label: "R8 / ProGuard 混淆", group: TechGroupObfuscation, macroCategory: ProtOLLVMObfuscation},
+	"obf:dexguard":          {id: "obf:dexguard", label: "DexGuard", group: TechGroupObfuscation, macroCategory: ProtOLLVMObfuscation},
+	"obf:string_encryption": {id: "obf:string_encryption", label: "字符串加密", group: TechGroupObfuscation, macroCategory: ProtStringEncryption},
+	"obf:generic":           {id: "obf:generic", label: "代码混淆", group: TechGroupObfuscation, macroCategory: ProtOLLVMObfuscation},
+
+	// Runtime defenses
+	"anti_debug":          {id: "anti_debug", label: "反调试检测", group: TechGroupAntiDebug, macroCategory: ProtAntiDebug},
+	"anti_emulator":       {id: "anti_emulator", label: "模拟器/环境检测", group: TechGroupAntiDebug, macroCategory: ProtAntiDebug},
+	"anti_hook":           {id: "anti_hook", label: "反 Hook / Frida 检测", group: TechGroupAntiHook, macroCategory: ProtAntiHook},
+	"integrity_signature": {id: "integrity_signature", label: "签名与完整性校验", group: TechGroupIntegrity, macroCategory: ProtIntegritySignature},
+	"root_detect":         {id: "root_detect", label: "Root / Magisk 检测", group: TechGroupIntegrity, macroCategory: ProtIntegritySignature},
+	"ssl_pinning":         {id: "ssl_pinning", label: "SSL Pinning", group: TechGroupIntegrity, macroCategory: ProtIntegritySignature},
+	"risk_reporting":      {id: "risk_reporting", label: "风控/异常上报", group: TechGroupRiskReporting, macroCategory: ProtRiskReporting},
+}
+
+var packerSlugAliases = map[string]string{
+	"bangcle":      "packer:bangcle",
+	"secneo":       "packer:bangcle",
+	"libsecmain":   "packer:bangcle",
+	"libsecexe":    "packer:bangcle",
+	"梆梆":           "packer:bangcle",
+	"梆梆加固":         "packer:bangcle",
+	"ijiami":       "packer:ijiami",
+	"爱加密":          "packer:ijiami",
+	"360jiagu":     "packer:360jiagu",
+	"360_jiagu":    "packer:360jiagu",
+	"jiagu":        "packer:360jiagu",
+	"libjiagu":     "packer:360jiagu",
+	"360加固":        "packer:360jiagu",
+	"tencent_legu": "packer:tencent_legu",
+	"legu":         "packer:tencent_legu",
+	"libshella":    "packer:tencent_legu",
+	"libshellx":    "packer:tencent_legu",
+	"腾讯乐固":         "packer:tencent_legu",
+	"乐固":           "packer:tencent_legu",
+	"yidun":        "packer:yidun",
+	"libnesec":     "packer:yidun",
+	"网易易盾":         "packer:yidun",
+	"易盾":           "packer:yidun",
+	"ali_security": "packer:ali_security",
+	"ali":          "packer:ali_security",
+	"alisecurity":  "packer:ali_security",
+	"aliprotect":   "packer:ali_security",
+	"sgmain":       "packer:ali_security",
+	"libsgmain":    "packer:ali_security",
+	"libmobisec":   "packer:ali_security",
+	"聚安全":          "packer:ali_security",
+	"阿里聚安全":        "packer:ali_security",
+	"naga":         "packer:naga",
+	"娜迦":           "packer:naga",
+	"娜迦加固":         "packer:naga",
+	"baidu":        "packer:baidu",
+	"baiduprotect": "packer:baidu",
+	"baidu_protect": "packer:baidu",
+	"libbaiduprotect": "packer:baidu",
+	"百度加固":         "packer:baidu",
+	"dexprotector": "packer:dexprotector",
+	"upx":          "packer:upx",
+	"vmprotect":    "packer:vmprotect",
+	"vmp":          "packer:vmprotect",
+	"themida":      "packer:themida",
+	"winlicense":   "packer:themida",
+	"enigma":       "packer:enigma",
+	"enigmaprotector": "packer:enigma",
+	"aspack":       "packer:aspack",
+	"armadillo":    "packer:armadillo",
+	"mpress":       "packer:mpress",
+	"obsidium":     "packer:obsidium",
+	"pecompact":    "packer:pecompact",
+	"safengine":    "packer:safengine",
+	"se_shield":    "packer:safengine",
+	"shield_vm":    "packer:safengine",
+	"shielden":     "packer:safengine",
+	"generic":      "packer:generic",
+}
+
+var obfSlugAliases = map[string]string{
+	"ollvm_cff":         "obf:ollvm_cff",
+	"ollvm_fla":         "obf:ollvm_cff",
+	"cff":               "obf:ollvm_cff",
+	"fla":               "obf:ollvm_cff",
+	"ollvm_bcf":         "obf:ollvm_bcf",
+	"bcf":               "obf:ollvm_bcf",
+	"ollvm_sub":         "obf:ollvm_sub",
+	"ollvm":             "obf:ollvm",
+	"obfuscator_llvm":   "obf:ollvm",
+	"hikari":            "obf:hikari",
+	"r8_proguard":       "obf:r8_proguard",
+	"r8":                "obf:r8_proguard",
+	"proguard":          "obf:r8_proguard",
+	"dexguard":          "obf:dexguard",
+	"string_encryption": "obf:string_encryption",
+	"string_enc":        "obf:string_encryption",
+	"str_enc":           "obf:string_encryption",
+	"generic":           "obf:generic",
+}
+
+func isNegativeIndicatorValue(raw string) bool {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	switch s {
+	case "", "none", "false", "no", "null", "nil", "n/a", "unknown",
+		"unpacked", "not_packed", "not-packed", "not_found", "not-found",
+		"无", "未加壳", "无壳", "无混淆", "未混淆", "protection-map", "protection_map":
+		return true
 	}
-	seen := make(map[string]bool, len(matches))
-	out := make([]string, 0, len(matches))
-	for _, m := range matches {
-		if !seen[m.category] {
-			seen[m.category] = true
-			out = append(out, m.category)
+	return isProtectionDisclaimer(s)
+}
+
+func sanitizeTechSlug(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	lastUnderscore := false
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || (r > 127 && (unicode.IsLetter(r) || unicode.IsDigit(r))) {
+			b.WriteRune(r)
+			lastUnderscore = false
+		} else if r == '_' || r == '-' || r == ' ' || r == '/' || r == '.' {
+			if !lastUnderscore && b.Len() > 0 {
+				b.WriteByte('_')
+				lastUnderscore = true
+			}
 		}
 	}
-	sort.Strings(out)
+	return strings.Trim(b.String(), "_")
+}
+
+func formatCustomTechLabel(prefix, rawSuffix string) string {
+	display := strings.TrimSpace(rawSuffix)
+	if display == "" {
+		return prefix
+	}
+	switch prefix {
+	case "packer":
+		return display + " (加壳)"
+	case "obf":
+		return display + " (混淆)"
+	default:
+		return display
+	}
+}
+
+func inferCustomAntiGroup(slug string) (string, string) {
+	switch {
+	case containsAny(slug, "hook", "frida", "xposed", "inject", "substrate", "dobby"):
+		return TechGroupAntiHook, ProtAntiHook
+	case containsAny(slug, "tamper", "sig", "root", "ssl", "cert", "integrity"):
+		return TechGroupIntegrity, ProtIntegritySignature
+	case containsAny(slug, "cheat", "fraud", "risk", "ban", "telemetry"):
+		return TechGroupRiskReporting, ProtRiskReporting
+	default:
+		return TechGroupAntiDebug, ProtAntiDebug
+	}
+}
+
+func inferCustomProtectionGroup(slug string) (string, string) {
+	switch {
+	case containsAny(slug, "pack", "vmp", "shell", "jiagu", "themida", "upx", "shield", "cryptor"):
+		return TechGroupPacker, ProtCommercialPacker
+	case containsAny(slug, "obf", "ollvm", "cff", "bcf", "hikari", "proguard", "dexguard"):
+		return TechGroupObfuscation, ProtOLLVMObfuscation
+	case containsAny(slug, "hook", "frida", "xposed", "inject"):
+		return TechGroupAntiHook, ProtAntiHook
+	case containsAny(slug, "debug", "ptrace", "emu", "vm", "sandbox", "dump"):
+		return TechGroupAntiDebug, ProtAntiDebug
+	case containsAny(slug, "risk", "cheat", "telemetry", "ban"):
+		return TechGroupRiskReporting, ProtRiskReporting
+	default:
+		return TechGroupIntegrity, ProtIntegritySignature
+	}
+}
+
+func resolveKnownTech(id, sig string, strong bool) techMatch {
+	def := knownProtectionTechniques[id]
+	return techMatch{
+		id:            def.id,
+		label:         def.label,
+		group:         def.group,
+		macroCategory: def.macroCategory,
+		signal:        sig,
+		strong:        strong,
+	}
+}
+
+// CanonicalizeProtectionFilterID maps user/API protection_category filter values
+// (including aliases such as "packer:vmp" or "obf:ollvm-cff" or custom
+// "packer:custom-vmp-x86") to their canonical technique or macro category ID.
+func CanonicalizeProtectionFilterID(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return ""
+	}
+	if strings.HasPrefix(s, "packer:") {
+		slug := sanitizeTechSlug(strings.TrimPrefix(s, "packer:"))
+		if slug == "" {
+			return ""
+		}
+		if canon, ok := packerSlugAliases[slug]; ok {
+			return canon
+		}
+		return "packer:" + slug
+	}
+	if strings.HasPrefix(s, "obf:") || strings.HasPrefix(s, "obfuscator:") {
+		suffix := strings.TrimPrefix(strings.TrimPrefix(s, "obfuscator:"), "obf:")
+		slug := sanitizeTechSlug(suffix)
+		if slug == "" {
+			return ""
+		}
+		if canon, ok := obfSlugAliases[slug]; ok {
+			return canon
+		}
+		return "obf:" + slug
+	}
+	if strings.HasPrefix(s, "protection:") {
+		slug := sanitizeTechSlug(strings.TrimPrefix(s, "protection:"))
+		if slug == "" {
+			return ""
+		}
+		if _, ok := knownProtectionTechniques[slug]; ok {
+			return slug
+		}
+		return "protection:" + slug
+	}
+	norm := strings.ReplaceAll(s, "-", "_")
+	if _, ok := knownProtectionTechniques[norm]; ok {
+		return norm
+	}
+	if canon, ok := packerSlugAliases[norm]; ok {
+		return canon
+	}
+	if canon, ok := obfSlugAliases[norm]; ok {
+		return canon
+	}
+	return norm
+}
+
+// matchTagOrIndicator resolves one explicit tag, indicator, or structured
+// metadata value (from opts.StaticIndicators, opts.ObfuscationTags,
+// node.Meta["tags"], node.Meta["packer"], node.Meta["obfuscator"], or
+// node.Meta["protection_techniques"]) into concrete techMatch entries.
+// Supports open-ended dynamic pass-through for packer:<name>, obf:<name>,
+// anti_<name>, and protection:<name>.
+func matchTagOrIndicator(rawTag string, defaultNamespace string) []techMatch {
+	trimmed := strings.TrimSpace(rawTag)
+	if isNegativeIndicatorValue(trimmed) {
+		return nil
+	}
+	lower := strings.ToLower(trimmed)
+	// Strip hook-candidate workflow tags so they never pollute anti_hook.
+	if lower == "approved-dynamic-hook-candidate" || lower == "dynamic-hook-candidate" || lower == "hook-candidate" {
+		return nil
+	}
+	sig := "indicator:" + lower
+
+	// 1. Explicit namespaced tags or explicit meta["packer"] / meta["obfuscator"] values.
+	switch {
+	case strings.HasPrefix(lower, "packer:") || defaultNamespace == "packer":
+		rawSuffix := trimmed
+		if strings.HasPrefix(lower, "packer:") {
+			rawSuffix = strings.TrimSpace(trimmed[len("packer:"):])
+		}
+		if isNegativeIndicatorValue(rawSuffix) {
+			return nil
+		}
+		slug := sanitizeTechSlug(rawSuffix)
+		if slug == "" {
+			return nil
+		}
+		if canon, ok := packerSlugAliases[slug]; ok {
+			return []techMatch{resolveKnownTech(canon, sig, true)}
+		}
+		id := "packer:" + slug
+		return []techMatch{{
+			id:            id,
+			label:         formatCustomTechLabel("packer", rawSuffix),
+			group:         TechGroupPacker,
+			macroCategory: ProtCommercialPacker,
+			signal:        sig,
+			strong:        true,
+		}}
+
+	case strings.HasPrefix(lower, "obf:") || strings.HasPrefix(lower, "obfuscator:") || defaultNamespace == "obf":
+		rawSuffix := trimmed
+		if strings.HasPrefix(lower, "obfuscator:") {
+			rawSuffix = strings.TrimSpace(trimmed[len("obfuscator:"):])
+		} else if strings.HasPrefix(lower, "obf:") {
+			rawSuffix = strings.TrimSpace(trimmed[len("obf:"):])
+		}
+		if isNegativeIndicatorValue(rawSuffix) {
+			return nil
+		}
+		slug := sanitizeTechSlug(rawSuffix)
+		if slug == "" {
+			return nil
+		}
+		if canon, ok := obfSlugAliases[slug]; ok {
+			return []techMatch{resolveKnownTech(canon, sig, true)}
+		}
+		id := "obf:" + slug
+		return []techMatch{{
+			id:            id,
+			label:         formatCustomTechLabel("obf", rawSuffix),
+			group:         TechGroupObfuscation,
+			macroCategory: ProtOLLVMObfuscation,
+			signal:        sig,
+			strong:        true,
+		}}
+
+	case strings.HasPrefix(lower, "protection:"):
+		rawSuffix := strings.TrimSpace(trimmed[len("protection:"):])
+		if isNegativeIndicatorValue(rawSuffix) {
+			return nil
+		}
+		slug := sanitizeTechSlug(rawSuffix)
+		if slug == "" {
+			return nil
+		}
+		if _, ok := knownProtectionTechniques[slug]; ok {
+			return []techMatch{resolveKnownTech(slug, sig, true)}
+		}
+		if canon, ok := packerSlugAliases[slug]; ok {
+			return []techMatch{resolveKnownTech(canon, sig, true)}
+		}
+		if canon, ok := obfSlugAliases[slug]; ok {
+			return []techMatch{resolveKnownTech(canon, sig, true)}
+		}
+		grp, macro := inferCustomProtectionGroup(slug)
+		return []techMatch{{
+			id:            "protection:" + slug,
+			label:         formatCustomTechLabel("protection", rawSuffix),
+			group:         grp,
+			macroCategory: macro,
+			signal:        sig,
+			strong:        true,
+		}}
+	}
+
+	// 2. Explicit anti_<name> / anti-<name> tags (known + open-ended pass-through).
+	if strings.HasPrefix(lower, "anti_") || strings.HasPrefix(lower, "anti-") {
+		slug := sanitizeTechSlug(lower)
+		switch slug {
+		case "anti_debug", "anti_analysis":
+			return []techMatch{resolveKnownTech("anti_debug", sig, true)}
+		case "anti_emulator":
+			return []techMatch{resolveKnownTech("anti_emulator", sig, true)}
+		case "anti_hook":
+			return []techMatch{resolveKnownTech("anti_hook", sig, true)}
+		case "anti_cheat":
+			return []techMatch{resolveKnownTech("risk_reporting", sig, true)}
+		default:
+			if slug != "" && slug != "anti" {
+				grp, macro := inferCustomAntiGroup(slug)
+				return []techMatch{{
+					id:            slug,
+					label:         trimmed,
+					group:         grp,
+					macroCategory: macro,
+					signal:        sig,
+					strong:        true,
+				}}
+			}
+		}
+	}
+
+	// 3. Unprefixed explicit indicators / tags.
+	toks := tokenizeStructured(lower)
+	var out []techMatch
+	addKnown := func(id string) {
+		out = append(out, resolveKnownTech(id, sig, true))
+	}
+
+	// Specific packers
+	out = append(out, matchSpecificPackersFromText(toks, lower, sig)...)
+	// Generic packed indicator only when no specific packer matched and not unpacked.
+	if len(out) == 0 && !containsWord(lower, "unpacked") &&
+		(hasToken(toks, "packer", "packed") || containsAny(lower, "加壳", "脱壳")) {
+		addKnown("packer:generic")
+	}
+
+	// Specific obfuscators & passes
+	hasSpecificOLLVM := false
+	if hasToken(toks, "cff", "fla") || containsAny(lower, "ollvm_cff", "ollvm-cff", "ollvm_fla", "ollvm-fla", "控制流平坦化") {
+		addKnown("obf:ollvm_cff")
+		hasSpecificOLLVM = true
+	}
+	if hasToken(toks, "bcf") || containsAny(lower, "ollvm_bcf", "ollvm-bcf", "虚假控制流", "不透明谓词") {
+		addKnown("obf:ollvm_bcf")
+		hasSpecificOLLVM = true
+	}
+	if containsAny(lower, "ollvm_sub", "ollvm-sub", "指令替换", "instruction substitution") {
+		addKnown("obf:ollvm_sub")
+		hasSpecificOLLVM = true
+	}
+	if !hasSpecificOLLVM && (hasToken(toks, "ollvm") || containsAny(lower, "obfuscator-llvm", "控制流混淆")) {
+		addKnown("obf:ollvm")
+	}
+	if hasToken(toks, "hikari") {
+		addKnown("obf:hikari")
+	}
+	if hasToken(toks, "proguard", "r8") || containsAny(lower, "r8_proguard", "r8-proguard") {
+		addKnown("obf:r8_proguard")
+	}
+	if hasToken(toks, "dexguard") {
+		addKnown("obf:dexguard")
+	}
+	if (hasToken(toks, "string", "str") && hasToken(toks, "enc", "encrypt", "encrypted", "encryption", "obfusc")) ||
+		containsAny(lower, "string_enc", "string_encryption", "字符串加密") {
+		addKnown("obf:string_encryption")
+	} else if !hasSpecificOLLVM && !hasToken(toks, "ollvm", "hikari", "proguard", "r8", "dexguard") &&
+		(hasToken(toks, "obfusc", "obfuscate", "obfuscated", "obfuscation") || strings.Contains(lower, "混淆")) {
+		addKnown("obf:generic")
+	}
+
+	// Runtime defenses
+	if hasToken(toks, "ptrace", "antidebug", "tracerpid", "debugger", "isdebuggerconnected") ||
+		containsAny(lower, "反调试", "调试检测") {
+		addKnown("anti_debug")
+	}
+	if hasToken(toks, "emulator", "qemu", "goldfish") || containsAny(lower, "environment-probe", "模拟器检测") {
+		addKnown("anti_emulator")
+	}
+	if hasToken(toks, "frida", "xposed", "lsposed", "antihook", "dobby", "substrate", "shadowhook", "sandhook", "zygisk") ||
+		containsAny(lower, "反hook", "反 hook", "hook检测", "jni-register") {
+		addKnown("anti_hook")
+	}
+	if hasToken(toks, "root", "magisk", "kernelsu", "apatch", "jailbreak", "isrooted", "checkroot") ||
+		containsAny(lower, "root_detect", "root-detect") {
+		addKnown("root_detect")
+	}
+	if hasToken(toks, "sslpinning", "certpinning", "certificatepinner") ||
+		containsAny(lower, "ssl_pinning", "ssl-pinning", "证书固定") {
+		addKnown("ssl_pinning")
+	}
+	if hasToken(toks, "integrity", "tamper", "safetynet", "playintegrity", "signature", "attestation") ||
+		containsAny(lower, "签名校验", "完整性") {
+		addKnown("integrity_signature")
+	}
+	if hasToken(toks, "telemetry", "risk", "anticheat", "fraud") ||
+		containsAny(lower, "report_debug", "risk_report", "risk_reporting", "风控", "封禁", "异常上报") {
+		addKnown("risk_reporting")
+	}
 	return out
 }
 
-func matchNodeProtectionSignals(n Node, layer NodeLayer) []protMatch {
+// matchSpecificPackersFromText matches ONLY genuine commercial / binary packer
+// signatures (NEVER ordinary JNI_OnLoad, dlopen, dlsym, System.loadLibrary,
+// DexClassLoader, or generic ELF/asset loaders).
+func matchSpecificPackersFromText(toks map[string]bool, blob string, sig string) []techMatch {
+	var out []techMatch
+	add := func(id string) {
+		out = append(out, resolveKnownTech(id, sig, true))
+	}
+
+	// Android commercial packers
+	if hasToken(toks, "bangcle", "secneo", "libsecmain", "libsecexe", "libdexhelper") || containsAny(blob, "梆梆") {
+		add("packer:bangcle")
+	}
+	if hasToken(toks, "ijiami", "libijm", "ijmdata") || containsAny(blob, "爱加密") {
+		add("packer:ijiami")
+	}
+	if hasToken(toks, "360jiagu", "jiagu", "libjiagu") || containsAny(blob, "360加固", "360 加固", "奇虎加固") {
+		add("packer:360jiagu")
+	}
+	if hasToken(toks, "legu", "libshella", "libshellx", "txshell") || containsAny(blob, "tencent_legu", "腾讯乐固", "乐固") {
+		add("packer:tencent_legu")
+	}
+	if hasToken(toks, "yidun", "libnesec") || containsAny(blob, "网易易盾", "易盾") {
+		add("packer:yidun")
+	}
+	if hasToken(toks, "sgmain", "libsgmain", "libmobisec", "aliprotect", "alisecurity") ||
+		containsAny(blob, "ali_security", "聚安全", "阿里聚安全", "阿里加固") {
+		add("packer:ali_security")
+	}
+	if hasToken(toks, "naga", "libddog", "libfdog", "libchaosvmp") || containsAny(blob, "娜迦") {
+		add("packer:naga")
+	}
+	if hasToken(toks, "baiduprotect", "libbaiduprotect") || containsAny(blob, "baidu_protect", "百度加固") {
+		add("packer:baidu")
+	}
+	if hasToken(toks, "dexprotector") {
+		add("packer:dexprotector")
+	}
+
+	// x86 / x64 / Native packers & VMs
+	if hasToken(toks, "upx", "upx0", "upx1") {
+		add("packer:upx")
+	}
+	if hasToken(toks, "vmprotect", "vmp", "vmp0", "vmp1", "vmp2") {
+		add("packer:vmprotect")
+	}
+	if hasToken(toks, "themida", "winlicense", "winlice", "oreans") {
+		add("packer:themida")
+	}
+	if hasToken(toks, "enigma", "enigmaprotector") {
+		add("packer:enigma")
+	}
+	if hasToken(toks, "aspack") {
+		add("packer:aspack")
+	}
+	if hasToken(toks, "armadillo") {
+		add("packer:armadillo")
+	}
+	if hasToken(toks, "mpress") {
+		add("packer:mpress")
+	}
+	if hasToken(toks, "obsidium") {
+		add("packer:obsidium")
+	}
+	if hasToken(toks, "pecompact") {
+		add("packer:pecompact")
+	}
+	if hasToken(toks, "safengine", "shielden") || containsAny(blob, "se_shield", "shield_vm") {
+		add("packer:safengine")
+	}
+	return out
+}
+
+// ClassifyNodeProtectionCategories returns the sorted canonical macro protection
+// posture categories matched by n (empty for non-protection or boilerplate nodes).
+func ClassifyNodeProtectionCategories(n Node) []string {
+	cats, _ := classifyNodeProtections(n, InferLayer(n))
+	return cats
+}
+
+// ClassifyNodeProtectionTechniques returns the sorted dynamic protection
+// technique IDs matched by n (e.g. "packer:ijiami", "obf:ollvm_cff",
+// "packer:custom_vmp_x86", "anti_debug").
+func ClassifyNodeProtectionTechniques(n Node) []string {
+	_, techs := classifyNodeProtections(n, InferLayer(n))
+	return techs
+}
+
+func classifyNodeProtections(n Node, layer NodeLayer) (categories []string, techniques []string) {
+	matches := matchNodeProtectionTechniques(n, layer)
+	if len(matches) == 0 {
+		return nil, nil
+	}
+	seenCat := make(map[string]bool, len(matches))
+	seenTech := make(map[string]bool, len(matches))
+	for _, m := range matches {
+		if m.macroCategory != "" && !seenCat[m.macroCategory] {
+			seenCat[m.macroCategory] = true
+			categories = append(categories, m.macroCategory)
+		}
+		if m.id != "" && !seenTech[m.id] {
+			seenTech[m.id] = true
+			techniques = append(techniques, m.id)
+		}
+	}
+	sort.Strings(categories)
+	sort.Strings(techniques)
+	return categories, techniques
+}
+
+func hasNodePackerTechnique(n Node, layer NodeLayer) bool {
+	for _, m := range matchNodeProtectionTechniques(n, layer) {
+		if m.group == TechGroupPacker {
+			return true
+		}
+	}
+	return false
+}
+
+func stripExplicitTaxonomyTags(tags []string) []string {
+	if len(tags) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(tags))
+	for _, raw := range tags {
+		l := strings.ToLower(strings.TrimSpace(raw))
+		if strings.HasPrefix(l, "packer:") ||
+			strings.HasPrefix(l, "obf:") ||
+			strings.HasPrefix(l, "obfuscator:") ||
+			strings.HasPrefix(l, "protection:") ||
+			strings.HasPrefix(l, "anti_") ||
+			strings.HasPrefix(l, "anti-") {
+			continue
+		}
+		out = append(out, raw)
+	}
+	return out
+}
+
+func matchNodeProtectionTechniques(n Node, layer NodeLayer) []techMatch {
 	if isSupersededNode(n) {
 		return nil
 	}
-	sanitizedTags := sanitizeAnalysisTags(metaStrings(n.Meta, "tags"))
+	rawTags := metaStrings(n.Meta, "tags")
+	// Exclude explicit namespaced taxonomy tags (handled authoritatively in Step A)
+	// from heuristic tokenization so custom tags like "packer:custom_vmp_x86" do
+	// not bleed sub-tokens ("vmp") into unrelated built-in rules like VMProtect.
+	sanitizedTags := sanitizeAnalysisTags(stripExplicitTaxonomyTags(rawTags))
 	symbolBlob := strings.ToLower(strings.Join([]string{n.ID, n.Name, n.Pkg}, " "))
 	semName := metaString(n.Meta, "semantic_name")
 	identBlob := strings.ToLower(strings.Join([]string{n.ID, n.Name, n.Pkg, semName, sanitizedTags}, " "))
@@ -910,121 +1600,321 @@ func matchNodeProtectionSignals(n Node, layer NodeLayer) []protMatch {
 
 	identTokens := tokenizeStructured(n.ID, n.Name, n.Pkg, semName, sanitizedTags)
 	summaryTokens := tokenizeStructured(summaryClean)
+	tagTokens := tokenizeStructured(sanitizedTags)
+	tagBlob := strings.ToLower(sanitizedTags)
 
-	var out []protMatch
-	add := func(cat, sig string, strong bool) {
-		out = append(out, protMatch{category: cat, signal: sig, strong: strong})
+	var out []techMatch
+	seen := make(map[string]bool)
+	addMatch := func(m techMatch) {
+		if m.id == "" || seen[m.id] {
+			return
+		}
+		seen[m.id] = true
+		out = append(out, m)
+	}
+	addKnown := func(id, sig string, strong bool) {
+		addMatch(resolveKnownTech(id, sig, strong))
 	}
 
-	// 1. OLLVM / Control-Flow Obfuscation
-	if metaBool(n.Meta, "is_obfuscated") ||
-		hasToken(identTokens, "ollvm", "obfusc", "obfuscate", "obfuscated", "obfuscation", "cff", "bcf", "fla", "llvm") ||
-		containsAny(identBlob, "控制流平坦化", "控制流混淆", "不透明谓词", "虚假控制流", "混淆") ||
-		hasToken(summaryTokens, "ollvm", "cff", "bcf", "fla") ||
-		containsAny(summaryClean, "控制流平坦化", "控制流混淆", "不透明谓词") {
-		add(ProtOLLVMObfuscation, "ollvm/obfuscation", true)
+	// A. Explicit structured metadata fields & tags (with open-ended pass-through).
+	for _, v := range metaStrings(n.Meta, "packer") {
+		for _, m := range matchTagOrIndicator(v, "packer") {
+			addMatch(m)
+		}
+	}
+	for _, v := range metaStrings(n.Meta, "obfuscator") {
+		for _, m := range matchTagOrIndicator(v, "obf") {
+			addMatch(m)
+		}
+	}
+	for _, v := range metaStrings(n.Meta, "protection_techniques") {
+		for _, m := range matchTagOrIndicator(v, "") {
+			addMatch(m)
+		}
+	}
+	for _, tag := range rawTags {
+		for _, m := range matchTagOrIndicator(tag, "") {
+			addMatch(m)
+		}
+	}
+	// Also honor explicit namespaced prefixes embedded in node ID or Name (e.g. packer:custom_vmp_x86).
+	for _, cand := range []string{n.ID, n.Name} {
+		lc := strings.ToLower(strings.TrimSpace(cand))
+		if strings.HasPrefix(lc, "packer:") || strings.HasPrefix(lc, "obf:") || strings.HasPrefix(lc, "protection:") {
+			for _, m := range matchTagOrIndicator(cand, "") {
+				addMatch(m)
+			}
+		}
 	}
 
-	// 2. String / Asset / Payload Encryption
+	// B. Genuine Commercial / Binary Packers (strictly NO JNI_OnLoad / dlopen / dlsym / System.loadLibrary / DexClassLoader!).
+	isUnpacked := metaBool(n.Meta, "unpacked") || containsWord(identBlob, "unpacked") || containsWord(summaryClean, "unpacked")
+	for _, m := range matchSpecificPackersFromText(identTokens, identBlob, "packer/signature") {
+		addMatch(m)
+	}
+	for _, m := range matchSpecificPackersFromText(summaryTokens, summaryClean, "packer/summary") {
+		addMatch(m)
+	}
+	hasSpecificPacker := false
+	for _, m := range out {
+		if m.group == TechGroupPacker && m.id != "packer:generic" {
+			hasSpecificPacker = true
+			break
+		}
+	}
+	if !hasSpecificPacker && !isUnpacked && (metaBool(n.Meta, "is_packed") ||
+		hasToken(tagTokens, "packer", "packed") ||
+		containsAny(tagBlob, "加壳", "脱壳") ||
+		hasToken(identTokens, "packer")) {
+		addKnown("packer:generic", "packer/is_packed", true)
+	}
+
+	// C. Obfuscators & Specific Passes.
+	if hasToken(identTokens, "cff", "fla") ||
+		containsAny(identBlob, "ollvm_cff", "ollvm-cff", "ollvm_fla", "ollvm-fla", "控制流平坦化") ||
+		hasToken(summaryTokens, "cff", "fla") ||
+		containsAny(summaryClean, "控制流平坦化") {
+		addKnown("obf:ollvm_cff", "obf/ollvm-cff", true)
+	}
+	if hasToken(identTokens, "bcf") ||
+		containsAny(identBlob, "ollvm_bcf", "ollvm-bcf", "虚假控制流", "不透明谓词") ||
+		hasToken(summaryTokens, "bcf") ||
+		containsAny(summaryClean, "虚假控制流", "不透明谓词") {
+		addKnown("obf:ollvm_bcf", "obf/ollvm-bcf", true)
+	}
+	if containsAny(identBlob, "ollvm_sub", "ollvm-sub", "指令替换", "instruction substitution") ||
+		containsAny(summaryClean, "ollvm_sub", "ollvm-sub", "指令替换", "instruction substitution") {
+		addKnown("obf:ollvm_sub", "obf/ollvm-sub", true)
+	}
+	if hasToken(identTokens, "hikari") || hasToken(summaryTokens, "hikari") {
+		addKnown("obf:hikari", "obf/hikari", true)
+	}
+	if hasToken(identTokens, "proguard") ||
+		containsAny(identBlob, "r8_proguard", "r8-proguard", "r8/proguard") ||
+		hasToken(summaryTokens, "proguard") {
+		addKnown("obf:r8_proguard", "obf/r8-proguard", true)
+	}
+	if hasToken(identTokens, "dexguard") || hasToken(summaryTokens, "dexguard") {
+		addKnown("obf:dexguard", "obf/dexguard", true)
+	}
+	hasSpecificOLLVM := seen["obf:ollvm_cff"] || seen["obf:ollvm_bcf"] || seen["obf:ollvm_sub"]
+	if !hasSpecificOLLVM && (hasToken(identTokens, "ollvm", "llvm") ||
+		containsAny(identBlob, "obfuscator-llvm", "控制流混淆") ||
+		hasToken(summaryTokens, "ollvm") ||
+		containsAny(summaryClean, "控制流混淆")) {
+		addKnown("obf:ollvm", "obf/ollvm", true)
+	}
+	hasSpecificObf := false
+	for _, m := range out {
+		if m.group == TechGroupObfuscation && m.id != "obf:string_encryption" && m.id != "obf:generic" {
+			hasSpecificObf = true
+			break
+		}
+	}
+	if !hasSpecificObf && (metaBool(n.Meta, "is_obfuscated") ||
+		hasToken(identTokens, "obfusc", "obfuscate", "obfuscated", "obfuscation") ||
+		containsAny(identBlob, "混淆")) {
+		addKnown("obf:generic", "obf/generic", true)
+	}
+
+	// D. String / Asset / Payload Encryption.
 	if !isUI && (hasToken(identTokens, "decrypt", "decryption", "cipher", "aes", "gcm", "chacha", "rc4", "xor") &&
 		(hasToken(identTokens, "str", "string", "strings", "asset", "assets", "pak", "res", "resource", "config", "payload", "dex", "key", "keystore") ||
 			containsAny(identBlob, "字符串加密", "字符串解密", "资源加密", "资源解密", "配置解密")) ||
 		containsAny(identBlob, "字符串加密", "字符串解密", "资源解密", "资源释放") ||
 		containsAny(summaryClean, "字符串加密", "字符串解密") ||
 		(hasToken(identTokens, "extract", "unpack", "decrypt") && hasToken(identTokens, "asset", "assets", "pak", "resource", "payload"))) {
-		add(ProtStringEncryption, "string/asset-encryption", true)
+		addKnown("obf:string_encryption", "string/asset-encryption", true)
 	}
 
-	// 3. Anti-Debug / Anti-Emulator / Environment Probe
+	// E. Anti-Debug & Anti-Emulator / Environment Probe.
+	// Note: ordinary kill()/sysctl()/prctl() without anti-debug context and
+	// generic sink:device nodes must NOT trigger false-positive detections.
 	if metaBool(n.Meta, "anti_debug") ||
 		hasToken(identTokens,
 			"ptrace", "tracerpid", "antidebug", "isdebuggerconnected", "isdebugger", "debugger",
-			"qemu", "emulator", "goldfish", "getauxval", "destroyforcibly", "sigtrap", "seccomp",
-			"rdtsc", "sysctl", "csops", "prctl", "sigkill", "killprocess", "tgkill", "tkill",
-			"hwcap", "kill", "timing",
+			"isdebuggerpresent", "checkremotedebuggerpresent", "ntqueryinformationprocess",
+			"destroyforcibly", "sigtrap", "seccomp", "rdtsc", "csops",
 		) ||
+		(hasToken(identTokens, "kill", "sigkill", "killprocess", "tgkill", "tkill") &&
+			hasToken(identTokens, "debug", "debugger", "anti", "tamper", "guard", "frida", "hook", "self")) ||
 		containsAny(identBlob,
-			"anti_debug", "anti-debug", "ro.debuggable", "ro.kernel.qemu", "proc/self/status",
-			"__system_property_get", "clock_gettime", "gettimeofday", "environment-probe",
-			"ro.arch", "anti_analysis", "反调试", "调试检测", "模拟器检测", "环境异常", "进程内存读取",
+			"anti_debug", "anti-debug", "ro.debuggable", "proc/self/status",
+			"pt_deny_attach", "p_traced", "anti_analysis", "反调试", "调试检测", "进程内存读取",
 		) ||
 		containsAny(summaryClean,
 			"ptrace", "tracerpid", "antidebug", "anti_debug", "anti-debug",
-			"isdebuggerconnected", "ro.debuggable", "ro.kernel.qemu", "proc/self/status",
-			"反调试", "调试检测", "模拟器检测",
-		) || n.ID == "sink:device" {
-		add(ProtAntiDebug, "anti-debug/env-probe", true)
+			"isdebuggerconnected", "isdebuggerpresent", "ro.debuggable", "proc/self/status", "反调试", "调试检测",
+		) {
+		addKnown("anti_debug", "anti-debug", true)
+	}
+	if hasEmulatorArtifactSignals(identTokens, identBlob, summaryClean) {
+		addKnown("anti_emulator", "anti-emulator/env-probe", true)
 	}
 
-	// 4. Anti-Hook / Frida / Xposed / GOT-PLT / Inline-Hook / RegisterNatives
-	if metaBool(n.Meta, "anti_hook") ||
-		hasToken(identTokens,
-			"frida", "xposed", "lsposed", "substrate", "dobby", "whale",
-			"shadowhook", "sandhook", "zygisk", "antihook", "inlinehook",
-			"registernatives", "artmethod", "ishooked", "checkhook",
-			"got", "plt", "maps", "hook",
-		) ||
-		containsAny(identBlob,
-			"gum-js-loop", "anti_hook", "anti-hook", "method_hook", "inline_hook", "inline-hook", "inline hook",
-			"got_hook", "plt_hook", "got/plt", "proc/self/maps", "jni-register",
-			"hook_detect", "detect_hook", "反hook", "反 hook", "hook检测", "hook 检测",
-		) ||
-		containsAny(summaryClean,
-			"frida", "xposed", "lsposed", "substrate", "dobby", "shadowhook", "sandhook",
-			"gum-js-loop", "antihook", "anti_hook", "anti-hook", "proc/self/maps",
-			"inline hook", "inline_hook", "got_hook", "plt_hook", "反hook", "反 hook", "hook检测",
-		) || func() bool { bk, ok := NodeBehavior(n); return ok && bk == BehaviorHook }() {
-		add(ProtAntiHook, "anti-hook/injection", true)
+	// F. Anti-Hook / Frida / Xposed / GOT-PLT / Inline-Hook.
+	// Note: bare "got", "plt", "maps", or "hook" without anti-hook context must
+	// NOT trigger false-positive anti_hook posture.
+	if hasAntiHookSignals(n, identTokens, identBlob, summaryClean) {
+		addKnown("anti_hook", "anti-hook/injection", true)
 	}
 
-	// 5. Commercial Packer / Shell / VMP / Dynamic Native Loader
-	isExplicitPacker := metaBool(n.Meta, "is_packed") ||
-		hasToken(identTokens, "packer", "upx", "vmprotect", "themida", "jiagu", "bangcle", "secneo", "vmp", "shield") ||
-		containsAny(identBlob, "packer:", "加壳", "脱壳", "vm_handler", "dexclassloader", "inmemorydexclassloader", "pathclassloader") ||
-		containsAny(summaryClean, "vmprotect", "dexclassloader", "inmemorydexclassloader")
-	isNativeLoader := !isUI && (hasToken(identTokens, "dlopen", "dlsym", "loadlibrary", "phdr") ||
-		containsAny(identBlob, "jni_onload", "dl_iterate_phdr", "system.load", ".init_array") ||
-		(hasToken(identTokens, "guard") && (layer == LayerBridge || layer == LayerNative || strings.Contains(identBlob, "<clinit>"))))
-	if isExplicitPacker {
-		add(ProtCommercialPacker, "packer/vmp/dynamic-dex", true)
-	} else if isNativeLoader {
-		add(ProtCommercialPacker, "native-loader/jni-init", true)
+	// G. Root / Magisk Detection, SSL Pinning, and Signature / Integrity Verification.
+	// Note: generic sink:crypto / ordinary sha256/aes without integrity/signature
+	// context must NOT trigger integrity_signature.
+	if !isUI {
+		if hasToken(identTokens, "magisk", "kernelsu", "apatch", "superuser", "jailbreak", "cydia", "isrooted", "checkroot") ||
+			(hasToken(identTokens, "root") && (hasToken(identTokens, "detect", "check", "guard", "probe", "anti", "su", "env") || containsAny(identBlob, "root检测", "root 检测", "root 环境"))) ||
+			containsAny(identBlob, "root_detect", "root-detect", "/bin/su", "/xbin/su", "which su", "root检测", "root 检测", "root 环境") {
+			addKnown("root_detect", "root/magisk-detect", true)
+		}
+		if hasToken(identTokens, "sslpinning", "certpinning", "certificatepinner") ||
+			containsAny(identBlob, "ssl_pinning", "ssl-pinning", "cert_pinning", "cert_pin", "certpin", "证书固定", "证书绑定") ||
+			(hasToken(identTokens, "pinning", "pin") && hasToken(identTokens, "ssl", "tls", "cert", "certificate", "http", "https")) {
+			addKnown("ssl_pinning", "ssl-pinning", true)
+		}
+		if hasIntegritySignatureSignals(identTokens, identBlob, summaryClean) {
+			addKnown("integrity_signature", "integrity/signature", true)
+		}
 	}
 
-	// 6. Integrity / Signature / SHA-256 / Tamper / Root / Keystore / AES-GCM
-	if !isUI && (hasVerifySigTokens(identTokens, identBlob) ||
-		hasToken(identTokens,
-			"sha256", "signature", "checksum", "crc32", "crc16", "crc", "hmac",
-			"tamper", "integrity", "authenticity",
-			"magisk", "kernelsu", "apatch", "superuser", "jailbreak", "cydia",
-			"safetynet", "playintegrity", "attest", "attestation", "sslpinning",
-			"keystore", "aesgcm", "x509", "certificate", "cert",
-			"isrooted", "checkroot", "root", "safety",
-		) ||
-		(hasToken(identTokens, "aes") && hasToken(identTokens, "gcm")) ||
-		containsAny(identBlob,
-			"sha-256", "aes-gcm", "aes_gcm", "完整性", "root_detect",
-			"/bin/su", "/xbin/su", "which su", "sink:crypto", "sink:kernel_driver",
-		) ||
-		(layer == LayerSink && func() bool { bk, ok := NodeBehavior(n); return ok && bk == BehaviorCrypto }())) {
-		add(ProtIntegritySignature, "integrity/signature/root", true)
-	}
-
-	// 7. Risk Reporting / Ban / Telemetry / Debug Reporting
+	// H. Risk Reporting / Ban / Telemetry / Debug Reporting.
 	if !isUI && (hasToken(identTokens, "telemetry", "ban", "banned", "risk", "fraud", "cheat", "anticheat") ||
 		containsAny(identBlob, "report_debug", "risk_report", "anti_cheat", "风控", "封禁", "调试上报", "异常上报", "风险上报") ||
 		containsAny(summaryClean, "风控上报", "封禁", "调试上报", "risk telemetry")) {
-		add(ProtRiskReporting, "risk-reporting/telemetry", true)
+		addKnown("risk_reporting", "risk-reporting/telemetry", true)
 	}
 
 	return out
 }
 
-func hasVerifySigTokens(toks map[string]bool, blob string) bool {
-	if containsAny(blob, "签名校验", "签名验证", "授权签名", "校验签名") {
+func hasEmulatorArtifactSignals(identTokens map[string]bool, identBlob, summaryClean string) bool {
+	return hasToken(identTokens,
+		"qemu", "emulator", "goldfish", "vbox", "virtualbox", "genymotion",
+		"cpuid", "hypervisor", "vmware", "bluestacks", "nox", "ldplayer", "antiemulator",
+	) ||
+		containsAny(identBlob,
+			"anti_emulator", "anti-emulator", "ro.kernel.qemu", "ro.hardware.goldfish",
+			"ro.product.model.emulator", "qemu_pipe", "environment-probe",
+			"模拟器检测", "环境异常",
+		) ||
+		containsAny(summaryClean,
+			"ro.kernel.qemu", "qemu", "goldfish", "virtualbox", "genymotion", "hypervisor", "cpuid", "模拟器检测",
+		)
+}
+
+func hasAntiHookSignals(n Node, identTokens map[string]bool, identBlob, summaryClean string) bool {
+	if metaBool(n.Meta, "anti_hook") {
 		return true
 	}
-	if hasToken(toks, "verifysig", "verifysignature", "sigverify", "signatureverify") {
+	if bk, ok := NodeBehavior(n); ok && bk == BehaviorHook {
+		return true
+	}
+	if hasToken(identTokens,
+		"frida", "xposed", "lsposed", "substrate", "dobby", "whale",
+		"shadowhook", "sandhook", "zygisk", "antihook", "inlinehook",
+		"artmethod", "ishooked", "checkhook",
+	) {
+		return true
+	}
+	// Require hook/scan/check/integrity context for got/plt/maps/hook so
+	// ordinary ELF PLT stubs, HashMap/maps helpers, or UI hooks never fire.
+	if hasToken(identTokens, "got", "plt") && hasToken(identTokens, "hook", "check", "verify", "scan", "tamper", "integrity", "guard", "anti", "detect") {
+		return true
+	}
+	if hasToken(identTokens, "maps") && hasToken(identTokens, "scan", "check", "frida", "hook", "anti", "detect", "guard", "proc", "self") {
+		return true
+	}
+	if containsAny(identBlob,
+		"gum-js-loop", "anti_hook", "anti-hook", "method_hook", "inline_hook", "inline-hook", "inline hook",
+		"got_hook", "plt_hook", "got/plt", "proc/self/maps", "jni-register",
+		"hook_detect", "detect_hook", "反hook", "反 hook", "hook检测", "hook 检测",
+	) {
+		return true
+	}
+	return containsAny(summaryClean,
+		"frida", "xposed", "lsposed", "substrate", "dobby", "shadowhook", "sandhook",
+		"gum-js-loop", "antihook", "anti_hook", "anti-hook", "proc/self/maps",
+		"inline hook", "inline_hook", "got_hook", "plt_hook", "反hook", "反 hook", "hook检测",
+	)
+}
+
+func hasIntegritySignatureSignals(identTokens map[string]bool, identBlob, summaryClean string) bool {
+	if hasVerifySigTokens(identTokens, identBlob) {
+		return true
+	}
+	if hasToken(identTokens,
+		"getsignatures", "signinginfo", "winverifytrust", "seccodecheckvalidity",
+		"apksignature", "codesign", "codesigning",
+		"tamper", "antitamper", "integrity", "authenticity",
+		"safetynet", "playintegrity", "attest", "attestation",
+		"certpin", "sigcheck", "selfcheck",
+	) {
+		return true
+	}
+	if (hasToken(identTokens, "crc32", "crc16", "checksum") &&
+		hasToken(identTokens, "self", "code", "text", "elf", "apk", "dex", "section", "binary", "tamper", "integrity", "verify", "check", "guard")) {
+		return true
+	}
+	if containsAny(identBlob,
+		"get_signatures", "apk_signature", "cert_pin", "self_check", "self-check",
+		"winverifytrust", "seccodecheckvalidity", "signinginfo",
+		"完整性", "防篡改", "签名校验", "签名验证",
+	) {
+		return true
+	}
+	return containsAny(summaryClean,
+		"get_signatures", "apk_signature", "winverifytrust", "seccodecheckvalidity",
+		"完整性校验", "防篡改", "签名校验", "签名验证", "self-check",
+	)
+}
+
+func isMultiPlatformStartupEntry(n Node, symbolBlob string, identTokens map[string]bool) bool {
+	if strings.HasPrefix(n.ID, "entry:") {
+		return true
+	}
+	if metaBool(n.Meta, "is_entry") {
+		if bk, ok := NodeBehavior(n); !ok || bk != BehaviorUIRender {
+			return true
+		}
+	}
+	// Android lifecycle bootstrap
+	if containsAny(symbolBlob,
+		"mainactivity", "attachbasecontext",
+		"application.oncreate", "application;->oncreate",
+		"contentprovider.oncreate", "contentprovider;->oncreate",
+		"activity.oncreate", "activity;->oncreate",
+		"activity.onresume", "activity;->onresume",
+		"->oncreate(", ".oncreate", "->onresume(", ".onresume",
+	) {
+		return true
+	}
+	// Windows PE startup entrypoints
+	if hasToken(identTokens, "winmain", "wwinmain", "dllmain", "driverentry", "tlscallback", "maincrtstartup", "winmaincrtstartup", "dllmaincrtstartup") ||
+		containsAny(symbolBlob, "tls_callback", "tlscallback", "driverentry", "dllmain", "winmain") {
+		return true
+	}
+	// ELF / Firmware startup entrypoints
+	nameLower := strings.ToLower(strings.TrimSpace(n.Name))
+	if nameLower == "_start" || nameLower == "main" || nameLower == "reset_handler" || nameLower == "reset_isr" ||
+		strings.Contains(symbolBlob, ".init_array") ||
+		strings.HasSuffix(symbolBlob, "!_start") || strings.HasSuffix(symbolBlob, "!main") ||
+		strings.HasSuffix(symbolBlob, "::main") || strings.Contains(symbolBlob, "reset_handler") {
+		return true
+	}
+	// iOS / macOS startup entrypoints
+	if containsAny(symbolBlob, "didfinishlaunchingwithoptions", "willfinishlaunchingwithoptions", "lc_main") ||
+		nameLower == "+load" || (strings.HasPrefix(nameLower, "+[") && strings.HasSuffix(nameLower, " load]")) {
+		return true
+	}
+	return false
+}
+
+func hasVerifySigTokens(toks map[string]bool, blob string) bool {
+	if containsAny(blob, "签名校验", "签名验证", "授权签名", "校验签名", "release 签名") {
+		return true
+	}
+	if hasToken(toks, "verifysig", "verifysignature", "sigverify", "signatureverify", "checksig", "checksignature") {
 		return true
 	}
 	return hasToken(toks, "verify", "check", "validate") &&
@@ -1034,7 +1924,7 @@ func hasVerifySigTokens(toks map[string]bool, blob string) bool {
 // classifyProtectionMapNode classifies a node strictly for the protection-map
 // (自我保护全景) lens using generic protection heuristics (zero single-sample
 // overfitting literals). Only genuine protection, anti-debug, anti-hook,
-// packer/obfuscation/JNI-loader, integrity/root, and core bootstrap entry nodes
+// packer/obfuscation/VM, integrity/root, and core bootstrap entry nodes
 // earn Highlight=true (relevance >= 0.70); unrelated UI/Compose/business/AndroidX
 // nodes remain unhighlighted at low relevance (0.25-0.35).
 func classifyProtectionMapNode(n Node, layer NodeLayer) (string, float64) {
@@ -1048,19 +1938,10 @@ func classifyProtectionMapNode(n Node, layer NodeLayer) (string, float64) {
 
 	isAndroidX, isUI := isAndroidXOrUIBoilerplate(n, identBlob, symbolBlob)
 
-	// 0. Explicit app entrypoints & core Android lifecycle bootstrap methods
-	// take precedence over incidental keywords in semantic names.
-	if strings.HasPrefix(n.ID, "entry:") {
-		return "entry", 0.80
-	}
-	if !strings.HasPrefix(n.ID, "ui:") && !isAndroidX && containsAny(symbolBlob,
-		"mainactivity", "attachbasecontext",
-		"application.oncreate", "application;->oncreate",
-		"contentprovider.oncreate", "contentprovider;->oncreate",
-		"activity.oncreate", "activity;->oncreate",
-		"activity.onresume", "activity;->onresume",
-		"->oncreate(", ".oncreate", "->onresume(", ".onresume",
-	) {
+	// 0. Multi-platform startup entrypoints (Android, Windows PE, ELF/Firmware,
+	// iOS/macOS, and explicit meta["is_entry"]) take precedence over incidental
+	// keywords in semantic names.
+	if !strings.HasPrefix(n.ID, "ui:") && !isAndroidX && isMultiPlatformStartupEntry(n, symbolBlob, identTokens) {
 		return "entry", 0.80
 	}
 
@@ -1068,98 +1949,80 @@ func classifyProtectionMapNode(n Node, layer NodeLayer) (string, float64) {
 	if !isAndroidX && (metaBool(n.Meta, "anti_debug") ||
 		hasToken(identTokens,
 			"ptrace", "tracerpid", "antidebug", "isdebuggerconnected", "isdebugger", "debugger",
-			"qemu", "emulator", "goldfish", "getauxval", "destroyforcibly", "sigtrap", "seccomp",
-			"rdtsc", "sysctl", "csops", "prctl", "sigkill", "killprocess", "tgkill", "tkill",
-			"hwcap", "kill", "timing",
+			"isdebuggerpresent", "checkremotedebuggerpresent", "ntqueryinformationprocess",
+			"destroyforcibly", "sigtrap", "seccomp", "rdtsc", "csops",
 		) ||
+		(hasToken(identTokens, "kill", "sigkill", "killprocess", "tgkill", "tkill") &&
+			hasToken(identTokens, "debug", "debugger", "anti", "tamper", "guard", "frida", "hook", "self")) ||
 		containsAny(identBlob,
-			"anti_debug", "anti-debug", "ro.debuggable", "ro.kernel.qemu", "proc/self/status",
-			"__system_property_get", "clock_gettime", "gettimeofday", "environment-probe",
-			"ro.arch", "anti_analysis", "反调试", "调试检测", "模拟器检测", "调试上报", "环境异常", "进程内存读取",
+			"anti_debug", "anti-debug", "ro.debuggable", "proc/self/status",
+			"pt_deny_attach", "p_traced", "anti_analysis", "反调试", "调试检测", "调试上报", "进程内存读取",
 		) ||
 		containsAny(summaryClean,
 			"ptrace", "tracerpid", "antidebug", "anti_debug", "anti-debug",
-			"isdebuggerconnected", "ro.debuggable", "ro.kernel.qemu", "proc/self/status",
-			"反调试", "调试检测", "模拟器检测", "调试上报",
-		) || n.ID == "sink:device") {
+			"isdebuggerconnected", "isdebuggerpresent", "ro.debuggable", "proc/self/status",
+			"反调试", "调试检测", "调试上报",
+		) ||
+		hasEmulatorArtifactSignals(identTokens, identBlob, summaryClean)) {
 		return "anti_debug", 0.90
 	}
 
-	// 2. Anti-hook / Frida / Xposed / GOT-PLT / inline-hook / RegisterNatives.
-	if !isAndroidX && (metaBool(n.Meta, "anti_hook") ||
-		hasToken(identTokens,
-			"frida", "xposed", "lsposed", "substrate", "dobby", "whale",
-			"shadowhook", "sandhook", "zygisk", "antihook", "inlinehook",
-			"registernatives", "artmethod", "ishooked", "checkhook",
-			"got", "plt", "maps", "hook",
-		) ||
-		containsAny(identBlob,
-			"gum-js-loop", "anti_hook", "anti-hook", "method_hook", "inline_hook", "inline-hook", "inline hook",
-			"got_hook", "plt_hook", "got/plt", "proc/self/maps", "jni-register",
-			"hook_detect", "detect_hook", "反hook", "反 hook", "hook检测", "hook 检测",
-		) ||
-		containsAny(summaryClean,
-			"frida", "xposed", "lsposed", "substrate", "dobby", "shadowhook", "sandhook",
-			"gum-js-loop", "antihook", "anti_hook", "anti-hook", "proc/self/maps",
-			"inline hook", "inline_hook", "got_hook", "plt_hook", "反hook", "反 hook", "hook检测",
-		)) {
+	// 2. Anti-hook / Frida / Xposed / GOT-PLT / inline-hook.
+	if !isAndroidX && hasAntiHookSignals(n, identTokens, identBlob, summaryClean) {
 		return "anti_hook", 0.90
 	}
-	if bk, ok := NodeBehavior(n); ok && bk == BehaviorHook {
-		return "anti_hook", 0.88
-	}
 
-	// 3a. Primary packer / obfuscation / VM / dynamic loader / JNI_OnLoad / asset extraction signals
-	// (checked before integrity_sink so explicit loader/packer/asset-extract methods stay in packer_vm).
+	// 3a. Primary genuine packer / obfuscation / VM / encrypted-asset signals
+	// (ordinary dlopen / dlsym / JNI_OnLoad / .init_array / System.loadLibrary
+	// MUST NOT be placed here with high relevance unless genuine packer/VM/obf signals exist).
 	if !isAndroidX && (metaBool(n.Meta, "is_packed") || metaBool(n.Meta, "is_obfuscated") ||
 		hasToken(identTokens,
-			"packer", "unpack", "upx", "vmprotect", "themida", "jiagu", "bangcle", "secneo",
-			"ollvm", "obfusc", "obfuscate", "obfuscated", "obfuscation",
-			"dlopen", "dlsym", "phdr", "loadlibrary",
-			"vmp", "llvm", "cff", "bcf", "fla", "shell", "shield",
+			"packer", "unpack", "upx", "vmprotect", "themida", "winlicense",
+			"jiagu", "360jiagu", "bangcle", "secneo", "ijiami", "legu", "yidun",
+			"sgmain", "naga", "baiduprotect", "dexprotector",
+			"enigma", "aspack", "armadillo", "mpress", "obsidium", "pecompact", "safengine",
+			"ollvm", "hikari", "dexguard", "proguard",
+			"obfusc", "obfuscate", "obfuscated", "obfuscation",
+			"vmp", "llvm", "cff", "bcf", "fla", "shield",
 		) ||
-		(hasToken(identTokens, "extract", "unpack") && hasToken(identTokens, "asset", "assets", "pak", "resource", "payload")) ||
-		(hasToken(identTokens, "native") && hasToken(identTokens, "init", "getconfig")) ||
+		(hasToken(identTokens, "extract", "unpack", "decrypt") && hasToken(identTokens, "asset", "assets", "pak", "resource", "payload")) ||
 		containsAny(identBlob,
-			"vm_handler", "控制流平坦化", "字符串加密", "混淆", "加壳",
-			"jni_onload", "dl_iterate_phdr",
-			"dexclassloader", "inmemorydexclassloader", "pathclassloader",
-			"system.load", ".init_array",
+			"packer:", "obf:", "vm_handler", "控制流平坦化", "字符串加密", "混淆", "加壳",
+			"inmemorydexclassloader",
 		) ||
-		hasToken(summaryTokens, "vmprotect", "ollvm") ||
-		containsAny(summaryClean, "控制流平坦化", "控制流混淆", "字符串加密", "dexclassloader", "inmemorydexclassloader")) {
+		hasToken(summaryTokens, "vmprotect", "ollvm", "ijiami", "bangcle", "themida", "hikari") ||
+		containsAny(summaryClean, "控制流平坦化", "控制流混淆", "字符串加密", "inmemorydexclassloader")) {
 		return "packer_vm", 0.88
 	}
 
-	// 4. Integrity / signature / SHA-256 / tamper / root-env / keystore / AES-GCM / crypto sink / ban telemetry.
-	if !isUI && (hasVerifySigTokens(identTokens, identBlob) ||
+	// 4. Integrity / signature / tamper / root-env / SSL pinning / ban telemetry.
+	if !isUI && (hasIntegritySignatureSignals(identTokens, identBlob, summaryClean) ||
 		hasToken(identTokens,
-			"sha256", "signature", "checksum", "crc32", "crc16", "crc", "hmac",
-			"tamper", "integrity", "authenticity",
 			"magisk", "kernelsu", "apatch", "superuser", "jailbreak", "cydia",
-			"safetynet", "playintegrity", "attest", "attestation", "sslpinning",
-			"keystore", "aesgcm", "cipher", "x509", "certificate", "cert",
-			"isrooted", "checkroot", "root", "safety", "ban", "telemetry",
+			"sslpinning", "certpinning", "certificatepinner",
+			"isrooted", "checkroot", "ban", "telemetry", "anticheat",
 		) ||
-		(hasToken(identTokens, "aes") && hasToken(identTokens, "gcm")) ||
+		(hasToken(identTokens, "root") && (hasToken(identTokens, "detect", "check", "guard", "probe", "anti", "su", "env") || containsAny(identBlob, "root检测", "root 检测", "root 环境"))) ||
 		containsAny(identBlob,
-			"sha-256", "aes-gcm", "aes_gcm", "完整性", "root_detect",
-			"/bin/su", "/xbin/su", "which su",
+			"root_detect", "root-detect", "/bin/su", "/xbin/su", "which su", "root检测", "root 检测", "root 环境",
+			"ssl_pinning", "ssl-pinning", "cert_pinning", "cert_pin",
 			"风控", "封禁", "report_debug",
-			"sink:crypto", "sink:kernel_driver",
-		) ||
-		(layer == LayerSink && func() bool { bk, ok := NodeBehavior(n); return ok && bk == BehaviorCrypto }())) {
+		)) {
 		return "integrity_sink", 0.85
 	}
 
-	// 3b. Secondary guard / native loader / decrypt / guard <clinit> signals
-	// (checked after integrity_sink so Guard signature/SHA-256 methods land in integrity_sink).
-	if !isUI && (hasToken(identTokens, "guard", "decrypt") ||
-		(strings.Contains(identBlob, "<clinit>") && hasToken(identTokens, "guard", "loader", "native", "jni", "shield", "pack", "protect"))) {
+	// 3b. Secondary explicit guard / decrypt helper signals (excluding ordinary
+	// JNI_OnLoad / dlopen / dlsym / .init_array loaders).
+	nameLower := strings.ToLower(strings.TrimSpace(n.Name))
+	isOrdinaryLoader := nameLower == "jni_onload" || nameLower == "jni_onunload" ||
+		nameLower == "dlopen" || nameLower == "dlsym" || nameLower == "dl_iterate_phdr" ||
+		strings.Contains(nameLower, ".init_array")
+	if !isUI && !isAndroidX && !isOrdinaryLoader && (hasToken(identTokens, "guard", "decrypt") ||
+		(strings.Contains(identBlob, "<clinit>") && hasToken(identTokens, "guard", "shield", "pack", "protect"))) {
 		return "packer_vm", 0.82
 	}
 
-	// 5. Explicit non-UI entry nodes (e.g. meta is_entry=true without ui_render).
+	// 5. Explicit non-UI entry nodes.
 	if layer == LayerEntry && !isUI {
 		if bk, ok := NodeBehavior(n); !ok || bk != BehaviorUIRender {
 			return "entry", 0.75
@@ -1180,14 +2043,74 @@ func classifyProtectionMapNode(n Node, layer NodeLayer) (string, float64) {
 	}
 }
 
-// buildProtectionPostureSummary adjudicates all 7 canonical protection
-// categories under strict 3-state semantics (detected | suspected | not_found).
+func techGroupOrder(group string) int {
+	switch group {
+	case TechGroupPacker:
+		return 0
+	case TechGroupObfuscation:
+		return 1
+	case TechGroupAntiDebug:
+		return 2
+	case TechGroupAntiHook:
+		return 3
+	case TechGroupIntegrity:
+		return 4
+	case TechGroupRiskReporting:
+		return 5
+	default:
+		return 6
+	}
+}
+
+func rankRepresentativeNodeIDs(nodes []TopicNode, limit int) []string {
+	if len(nodes) == 0 || limit <= 0 {
+		return nil
+	}
+	ranked := append([]TopicNode(nil), nodes...)
+	sort.Slice(ranked, func(i, j int) bool {
+		ni, nj := ranked[i], ranked[j]
+		if ni.Evidence.DynamicVerified != nj.Evidence.DynamicVerified {
+			return ni.Evidence.DynamicVerified
+		}
+		if ni.Evidence.HumanReviewed != nj.Evidence.HumanReviewed {
+			return ni.Evidence.HumanReviewed
+		}
+		if ni.HitCount != nj.HitCount {
+			return ni.HitCount > nj.HitCount
+		}
+		if ni.Relevance != nj.Relevance {
+			return ni.Relevance > nj.Relevance
+		}
+		return ni.ID < nj.ID
+	})
+	repLimit := minInt(len(ranked), limit)
+	repIDs := make([]string, repLimit)
+	for i := 0; i < repLimit; i++ {
+		repIDs[i] = ranked[i].ID
+	}
+	return repIDs
+}
+
+// buildProtectionPostureSummary adjudicates both the backward-compatible
+// 7-dimension macro posture view (detected | suspected | not_found) and the
+// data-driven DetectedTechniques list containing ONLY techniques actually
+// discovered on this target.
 func buildProtectionPostureSummary(nodes []TopicNode, gaps []GapAnchor, opts TopicProjectionOptions) *ProtectionPostureSummary {
 	type dimAcc struct {
 		nodes      []TopicNode
 		dynCount   int
 		signals    map[string]bool
 		gapIDs     map[string]bool
+		hasStrong  bool
+		hasSuspect bool
+	}
+	type techAcc struct {
+		id         string
+		label      string
+		group      string
+		nodes      []TopicNode
+		dynCount   int
+		signals    map[string]bool
 		hasStrong  bool
 		hasSuspect bool
 	}
@@ -1198,6 +2121,20 @@ func buildProtectionPostureSummary(nodes []TopicNode, gaps []GapAnchor, opts Top
 			signals: make(map[string]bool),
 			gapIDs:  make(map[string]bool),
 		}
+	}
+	techAccs := make(map[string]*techAcc)
+	getTech := func(m techMatch) *techAcc {
+		ta, ok := techAccs[m.id]
+		if !ok {
+			ta = &techAcc{
+				id:      m.id,
+				label:   m.label,
+				group:   m.group,
+				signals: make(map[string]bool),
+			}
+			techAccs[m.id] = ta
+		}
+		return ta
 	}
 
 	// 1. Target-level explicit metadata indicators.
@@ -1212,74 +2149,81 @@ func buildProtectionPostureSummary(nodes []TopicNode, gaps []GapAnchor, opts Top
 		a.signals["target:is_obfuscated"] = true
 	}
 	for _, rawTag := range append(append([]string(nil), opts.ObfuscationTags...), opts.StaticIndicators...) {
-		tag := strings.ToLower(strings.TrimSpace(rawTag))
-		if tag == "" || isProtectionDisclaimer(tag) {
-			continue
-		}
-		toks := tokenizeStructured(tag)
-		switch {
-		case hasToken(toks, "ollvm", "cff", "bcf", "fla") || strings.Contains(tag, "obfusc"):
-			accs[ProtOLLVMObfuscation].hasStrong = true
-			accs[ProtOLLVMObfuscation].signals["indicator:"+tag] = true
-		case strings.Contains(tag, "packer:") || hasToken(toks, "upx", "vmprotect", "themida", "jiagu", "bangcle", "secneo", "vmp"):
-			accs[ProtCommercialPacker].hasStrong = true
-			accs[ProtCommercialPacker].signals["indicator:"+tag] = true
-		case hasToken(toks, "string", "str") && hasToken(toks, "encrypt", "encrypted", "encryption", "obfusc"):
-			accs[ProtStringEncryption].hasStrong = true
-			accs[ProtStringEncryption].signals["indicator:"+tag] = true
-		case hasToken(toks, "ptrace", "antidebug", "tracerpid", "debugger", "emulator") || strings.Contains(tag, "anti_debug") || strings.Contains(tag, "anti-debug"):
-			accs[ProtAntiDebug].hasStrong = true
-			accs[ProtAntiDebug].signals["indicator:"+tag] = true
-		case hasToken(toks, "frida", "xposed", "lsposed", "antihook", "dobby", "substrate") || strings.Contains(tag, "anti_hook") || strings.Contains(tag, "anti-hook"):
-			accs[ProtAntiHook].hasStrong = true
-			accs[ProtAntiHook].signals["indicator:"+tag] = true
-		case hasToken(toks, "integrity", "tamper", "root", "magisk", "safetynet", "sslpinning", "signature"):
-			accs[ProtIntegritySignature].hasStrong = true
-			accs[ProtIntegritySignature].signals["indicator:"+tag] = true
-		case hasToken(toks, "telemetry", "risk", "anticheat") || strings.Contains(tag, "report_debug"):
-			accs[ProtRiskReporting].hasStrong = true
-			accs[ProtRiskReporting].signals["indicator:"+tag] = true
+		for _, m := range matchTagOrIndicator(rawTag, "") {
+			if a, ok := accs[m.macroCategory]; ok {
+				if m.strong {
+					a.hasStrong = true
+				} else {
+					a.hasSuspect = true
+				}
+				a.signals[m.signal] = true
+			}
+			ta := getTech(m)
+			if m.strong {
+				ta.hasStrong = true
+			} else {
+				ta.hasSuspect = true
+			}
+			ta.signals[m.signal] = true
 		}
 	}
 
 	// 2. Node-level protection evidence.
 	for _, tn := range nodes {
-		if len(tn.ProtectionCategories) == 0 {
+		matches := matchNodeProtectionTechniques(tn.Node, tn.Layer)
+		if len(matches) == 0 {
 			continue
 		}
-		matches := matchNodeProtectionSignals(tn.Node, tn.Layer)
 		seenCat := make(map[string]bool, len(matches))
+		seenTech := make(map[string]bool, len(matches))
 		for _, m := range matches {
-			a, ok := accs[m.category]
-			if !ok {
-				continue
-			}
-			a.signals[m.signal] = true
-			if !seenCat[m.category] {
-				seenCat[m.category] = true
-				a.nodes = append(a.nodes, tn)
-				if tn.Evidence.DynamicVerified {
-					a.dynCount++
+			isStrong := tn.Evidence.DynamicVerified || tn.Evidence.HumanReviewed || (m.strong && tn.Evidence.StaticFact && !tn.Evidence.Inferred)
+
+			if a, ok := accs[m.macroCategory]; ok {
+				a.signals[m.signal] = true
+				if !seenCat[m.macroCategory] {
+					seenCat[m.macroCategory] = true
+					a.nodes = append(a.nodes, tn)
+					if tn.Evidence.DynamicVerified {
+						a.dynCount++
+					}
+				}
+				if isStrong {
+					a.hasStrong = true
+				} else {
+					a.hasSuspect = true
 				}
 			}
-			// Strong detection requires: explicit static fact (not purely inferred),
-			// human review, or dynamic verification (HitCount > 0 / dynamic_verified).
-			if tn.Evidence.DynamicVerified || tn.Evidence.HumanReviewed || (m.strong && tn.Evidence.StaticFact && !tn.Evidence.Inferred) {
-				a.hasStrong = true
+
+			ta := getTech(m)
+			ta.signals[m.signal] = true
+			if !seenTech[m.id] {
+				seenTech[m.id] = true
+				ta.nodes = append(ta.nodes, tn)
+				if tn.Evidence.DynamicVerified {
+					ta.dynCount++
+				}
+			}
+			if isStrong {
+				ta.hasStrong = true
 			} else {
-				a.hasSuspect = true
+				ta.hasSuspect = true
 			}
 		}
 	}
 
 	// 3. Gap anchors can contribute suspected clues & related_gap_ids.
+	hasPackedGap := false
+	hasObfGap := false
 	for _, gap := range gaps {
 		var cat string
 		switch gap.Reason {
 		case GapPacked:
 			cat = ProtCommercialPacker
+			hasPackedGap = true
 		case GapObfuscated:
 			cat = ProtOLLVMObfuscation
+			hasObfGap = true
 		case GapPermission:
 			cat = ProtAntiDebug
 		}
@@ -1290,6 +2234,40 @@ func buildProtectionPostureSummary(nodes []TopicNode, gaps []GapAnchor, opts Top
 				a.hasSuspect = true
 			}
 			a.signals["gap:"+gap.Reason] = true
+		}
+	}
+
+	// 4. Generic fallback techniques ONLY when target-level flags/gaps indicate
+	// packing or obfuscation without any more specific vendor/pass detected.
+	hasSpecificPacker := false
+	hasSpecificObf := false
+	for id, ta := range techAccs {
+		if ta.group == TechGroupPacker && id != "packer:generic" {
+			hasSpecificPacker = true
+		}
+		if ta.group == TechGroupObfuscation && id != "obf:string_encryption" && id != "obf:generic" {
+			hasSpecificObf = true
+		}
+	}
+	if !hasSpecificPacker && (opts.TargetIsPacked || hasPackedGap) {
+		ta := getTech(resolveKnownTech("packer:generic", "target:is_packed", opts.TargetIsPacked))
+		if opts.TargetIsPacked {
+			ta.hasStrong = true
+			ta.signals["target:is_packed"] = true
+		}
+		if hasPackedGap {
+			ta.hasSuspect = true
+			ta.signals["gap:packed"] = true
+		}
+	}
+	if !hasSpecificObf && (opts.TargetIsObfuscated || hasObfGap) {
+		ta := getTech(resolveKnownTech("obf:generic", "target:is_obfuscated", false))
+		ta.hasSuspect = true
+		if opts.TargetIsObfuscated {
+			ta.signals["target:is_obfuscated"] = true
+		}
+		if hasObfGap {
+			ta.signals["gap:obfuscated"] = true
 		}
 	}
 
@@ -1310,31 +2288,7 @@ func buildProtectionPostureSummary(nodes []TopicNode, gaps []GapAnchor, opts Top
 			summary.NotFoundCount++
 		}
 
-		// Rank representative nodes: DynamicVerified > HumanReviewed > HitCount > Relevance > ID.
-		sort.Slice(a.nodes, func(i, j int) bool {
-			ni, nj := a.nodes[i], a.nodes[j]
-			if ni.Evidence.DynamicVerified != nj.Evidence.DynamicVerified {
-				return ni.Evidence.DynamicVerified
-			}
-			if ni.Evidence.HumanReviewed != nj.Evidence.HumanReviewed {
-				return ni.Evidence.HumanReviewed
-			}
-			if ni.HitCount != nj.HitCount {
-				return ni.HitCount > nj.HitCount
-			}
-			if ni.Relevance != nj.Relevance {
-				return ni.Relevance > nj.Relevance
-			}
-			return ni.ID < nj.ID
-		})
-		repLimit := minInt(len(a.nodes), 8)
-		var repIDs []string
-		if repLimit > 0 {
-			repIDs = make([]string, repLimit)
-			for i := 0; i < repLimit; i++ {
-				repIDs[i] = a.nodes[i].ID
-			}
-		}
+		repIDs := rankRepresentativeNodeIDs(a.nodes, 8)
 
 		var sigs []string
 		for s := range a.signals {
@@ -1359,6 +2313,53 @@ func buildProtectionPostureSummary(nodes []TopicNode, gaps []GapAnchor, opts Top
 			RelatedGapIDs:         relGaps,
 		})
 	}
+
+	// Build data-driven DetectedTechniques (strictly NEVER includes not_found).
+	if len(techAccs) > 0 {
+		techs := make([]DetectedProtectionTechnique, 0, len(techAccs))
+		for _, ta := range techAccs {
+			if !ta.hasStrong && !ta.hasSuspect {
+				continue
+			}
+			status := ProtectionStatusSuspected
+			if ta.hasStrong {
+				status = ProtectionStatusDetected
+			}
+			var sigs []string
+			for s := range ta.signals {
+				sigs = append(sigs, s)
+			}
+			sort.Strings(sigs)
+			techs = append(techs, DetectedProtectionTechnique{
+				ID:                    ta.id,
+				Label:                 ta.label,
+				Group:                 ta.group,
+				Status:                status,
+				EvidenceNodeCount:     len(ta.nodes),
+				DynamicVerifiedCount:  ta.dynCount,
+				RepresentativeNodeIDs: rankRepresentativeNodeIDs(ta.nodes, 8),
+				MatchedSignals:        sigs,
+			})
+		}
+		sort.Slice(techs, func(i, j int) bool {
+			gi, gj := techGroupOrder(techs[i].Group), techGroupOrder(techs[j].Group)
+			if gi != gj {
+				return gi < gj
+			}
+			if techs[i].Status != techs[j].Status {
+				return techs[i].Status == ProtectionStatusDetected
+			}
+			if techs[i].EvidenceNodeCount != techs[j].EvidenceNodeCount {
+				return techs[i].EvidenceNodeCount > techs[j].EvidenceNodeCount
+			}
+			if techs[i].DynamicVerifiedCount != techs[j].DynamicVerifiedCount {
+				return techs[i].DynamicVerifiedCount > techs[j].DynamicVerifiedCount
+			}
+			return techs[i].ID < techs[j].ID
+		})
+		summary.DetectedTechniques = techs
+	}
+
 	return summary
 }
 
@@ -1506,8 +2507,8 @@ func detectNodeGaps(
 	isUnpacked := metaBool(n.Meta, "unpacked") || metaString(n.Meta, "runtime_dump_source") != "" ||
 		containsWord(blob, "unpacked")
 	if !isUnpacked && (metaBool(n.Meta, "is_packed") ||
-		containsAny(blob, "packer:", "upx", "vmprotect", "themida", "jiagu", "bangcle", "secneo") ||
-		containsWord(blob, "packed")) {
+		containsWord(blob, "packed") ||
+		hasNodePackerTechnique(n, layer)) {
 		addGap(
 			n.ID,
 			GapPacked,

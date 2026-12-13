@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 import zipfile
+import zlib
 from pathlib import Path
 
 
@@ -15,6 +16,12 @@ SERVER_PATH = Path(__file__).with_name("server.py")
 SPEC = importlib.util.spec_from_file_location("revlab_static_server", SERVER_PATH)
 server = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(server)
+
+UNICORN_RUNNER_PATH = Path(__file__).resolve().parents[1] / "hostd" / "assets" / "unicorn_runner.py"
+UNICORN_SPEC = importlib.util.spec_from_file_location("revlab_unicorn_runner", UNICORN_RUNNER_PATH)
+unicorn_runner = importlib.util.module_from_spec(UNICORN_SPEC)
+UNICORN_SPEC.loader.exec_module(unicorn_runner)
+HAS_UNICORN = importlib.util.find_spec("unicorn") is not None
 
 
 class RevlabStaticServerTests(unittest.TestCase):
@@ -373,6 +380,279 @@ class RevlabStaticServerTests(unittest.TestCase):
             data, truncated = server.read_zip_member_bounded(zf, "big.txt", 1024)
         self.assertTrue(truncated)
         self.assertEqual(len(data), 1024)
+
+    def test_expanded_crypto_constants_mapped_to_section_and_va(self):
+        # Build a synthetic ELF64 with .rodata at VA 0x402000 containing TEA delta, SM3 IV,
+        # SHA-512 IV, SHA-1 IV, MD5 sine prefix, validated Zlib stream, and Gzip header.
+        zlib_blob = zlib.compress(b"ARTEX RevLab compressed payload 1234567890")
+        gzip_blob = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03hello"
+        rodata = (
+            b"\x00" * 16
+            + server.TEA_DELTA_LE
+            + b"\x00" * 12
+            + server.SM3_IV_BE
+            + server.SHA512_IV_BE
+            + server.SHA1_IV_LE
+            + server.MD5_SINE_LE
+            + zlib_blob
+            + gzip_blob
+        )
+        shstrtab = b"\x00.rodata\x00.shstrtab\x00"
+        rodata_offset = 64 + 3 * 64
+        rodata_va = 0x402000
+        shstrtab_offset = rodata_offset + len(rodata)
+        ident = b"\x7fELF" + bytes([2, 1, 1, 0]) + bytes(8)
+        header = struct.pack(
+            "<16sHHIQQQIHHHHHH",
+            ident, 3, 62, 1, 0, 0, 64, 0, 64, 56, 0, 64, 3, 2,
+        )
+        null_sec = bytes(64)
+        rodata_sec = struct.pack(
+            "<IIQQQQIIQQ", 1, 1, 2, rodata_va, rodata_offset, len(rodata), 0, 0, 16, 0
+        )
+        shstr_sec = struct.pack(
+            "<IIQQQQIIQQ", 9, 3, 0, 0, shstrtab_offset, len(shstrtab), 0, 0, 1, 0
+        )
+        sample = self.workspace / "crypto_sample.so"
+        sample.write_bytes(header + null_sec + rodata_sec + shstr_sec + rodata + shstrtab)
+
+        result, payload = self.call_tool("revlab_static_binary_info", {"path": "crypto_sample.so"})
+        self.assertFalse(result["isError"])
+        by_algo = {item["algorithm"]: item for item in payload["crypto_constants"]}
+        for expected in (
+            "TEA_XTEA_XXTEA_DELTA_LE",
+            "SM3_IV_BE",
+            "SHA512_IV_BE",
+            "SHA1_IV_LE",
+            "MD5_SINE_TABLE_LE",
+            "ZLIB_STREAM",
+            "GZIP_HEADER",
+        ):
+            self.assertIn(expected, by_algo, f"missing {expected} in {list(by_algo)}")
+            locs = by_algo[expected].get("locations") or []
+            self.assertTrue(locs, f"missing locations for {expected}")
+            self.assertEqual(locs[0]["section"], ".rodata")
+            self.assertEqual(
+                int(locs[0]["va"], 16),
+                rodata_va + (int(locs[0]["file_offset"], 16) - rodata_offset),
+            )
+
+    def test_multiplatform_signature_registry_and_entropy_summary(self):
+        blob = (
+            b"UPX! "
+            b"libsecmain "
+            b"libexecmain.so "
+            b"libjiagu "
+            b"libshella "
+            b"libnesec "
+            b"Themida "
+            b"DexProtector "
+            b"Hikari "
+            b"com.android.tools.r8 "
+            b"GameAssembly "
+            b"_kDartVmSnapshotData "
+            b"libhermes "
+            b"ELECTRON_RUN_AS_NODE "
+            b"mscoree.dll "
+            b"Go build ID: "
+            b"rust_begin_unwind "
+            b"libswiftCore "
+            b"objc_msgSend "
+            b"pyi-runtime-tmpdir "
+        )
+        sample = self.workspace / "multi_sigs.bin"
+        sample.write_bytes(blob)
+
+        result, payload = self.call_tool("revlab_static_binary_info", {"path": "multi_sigs.bin"})
+        self.assertFalse(result["isError"])
+        self.assertIn("section_entropy_summary", payload)
+        packers = set(payload["detected_packers"])
+        for p in ("UPX", "Bangcle/SecNeo", "Ijiami", "360 Jiagu", "Tencent Legu", "NetEase Yidun", "Themida/WinLicense", "DexProtector"):
+            self.assertIn(p, packers)
+        obfs = set(payload["detected_obfuscators"])
+        self.assertIn("Hikari", obfs)
+        self.assertIn("R8/ProGuard", obfs)
+        runtimes = set(payload["detected_runtimes"])
+        for rt in ("Unity IL2CPP", "Flutter Dart", "React Native Hermes", "Electron", ".NET CLR", "Go", "Rust", "Swift", "Objective-C", "PyInstaller"):
+            self.assertIn(rt, runtimes)
+
+    def test_unpack_framework_persistent_dir_and_platform_neutral_names(self):
+        # 1. Auto-detect platform-neutral Unity & Flutter names
+        game_asm = self.workspace / "GameAssembly.dll"
+        game_asm.write_bytes(b"MZ" + b"\x00" * 64 + b"il2cpp_init")
+        meta = self.workspace / "global-metadata.dat"
+        meta.write_bytes(struct.pack("<II", server.UNITY_METADATA_MAGIC, 29) + b"\x00" * 32)
+
+        ios_unity = self.workspace / "UnityFramework"
+        ios_unity.write_bytes(b"\xcf\xfa\xed\xfe" + b"\x00" * 32)
+        ios_flutter_dir = self.workspace / "App.framework"
+        ios_flutter_dir.mkdir()
+        ios_flutter = ios_flutter_dir / "App"
+        ios_flutter.write_bytes(b"\xcf\xfa\xed\xfe" + b"_kDartVmSnapshotInstructions")
+
+        # Install fake Il2CppDumper & blutter scripts on PATH to verify persistent output!
+        fake_bin = self.base / "fake_bin"
+        fake_bin.mkdir()
+        fake_il2cpp = fake_bin / "Il2CppDumper"
+        fake_il2cpp.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, pathlib, sys\n"
+            "out = pathlib.Path(sys.argv[3])\n"
+            "(out / 'dump.cs').write_text('public class Signer {}')\n"
+            "(out / 'script.json').write_text(json.dumps({'ScriptMethod': [{'Name': 'Signer$$Gen', 'Address': 4096}]}))\n",
+            encoding="utf-8",
+        )
+        fake_il2cpp.chmod(0o755)
+        fake_blutter = fake_bin / "blutter"
+        fake_blutter.write_text(
+            "#!/usr/bin/env python3\n"
+            "import pathlib, sys\n"
+            "out = pathlib.Path(sys.argv[2])\n"
+            "out.mkdir(parents=True, exist_ok=True)\n"
+            "(out / 'objs.txt').write_text('class Signer\\n')\n"
+            "(out / 'ida_script').mkdir(exist_ok=True)\n"
+            "(out / 'ida_script' / 'addNames.py').write_text('# addNames')\n",
+            encoding="utf-8",
+        )
+        fake_blutter.chmod(0o755)
+
+        old_path = os.environ.get("PATH", "")
+        os.environ["PATH"] = f"{fake_bin}{os.pathsep}{old_path}"
+        try:
+            res_u, pay_u = self.call_tool(
+                "revlab_static_unpack_framework",
+                {"path": "GameAssembly.dll", "metadata_path": "global-metadata.dat"},
+            )
+            self.assertFalse(res_u["isError"])
+            self.assertEqual(pay_u["detected_framework"], "unity")
+            self.assertTrue(pay_u["output_dir"].startswith(".revlab-unpacked/"))
+            # Persisted files MUST still exist after tool returns!
+            out_u = self.workspace / pay_u["output_dir"]
+            self.assertTrue((out_u / "dump.cs").is_file())
+            self.assertTrue((out_u / "script.json").is_file())
+            self.assertTrue(any(p.endswith("dump.cs") for p in pay_u["persisted_artifacts"]))
+            self.assertEqual(pay_u["symbols_sample"][0]["Name"], "Signer$$Gen")
+
+            res_f, pay_f = self.call_tool(
+                "revlab_static_unpack_framework",
+                {"path": "App.framework/App"},
+            )
+            self.assertFalse(res_f["isError"])
+            self.assertEqual(pay_f["detected_framework"], "flutter")
+            out_f = self.workspace / pay_f["output_dir"]
+            self.assertTrue((out_f / "objs.txt").is_file())
+            self.assertTrue(any(p.endswith("objs.txt") for p in pay_f["persisted_artifacts"]))
+            self.assertEqual(pay_f["symbols_sample"], ["class Signer"])
+
+            # Verify UnityFramework auto-detection
+            res_uf, pay_uf = self.call_tool(
+                "revlab_static_unpack_framework",
+                {"path": "UnityFramework"},
+            )
+            self.assertFalse(res_uf["isError"])
+            self.assertEqual(pay_uf["detected_framework"], "unity")
+        finally:
+            os.environ["PATH"] = old_path
+
+
+@unittest.skipUnless(HAS_UNICORN, "unicorn not installed")
+class UnicornRunnerTests(unittest.TestCase):
+    def test_thumb_mode_and_mips_emulation(self):
+        # Thumb: adds r0, r0, r1 (40 18); bx lr (70 47)
+        res = unicorn_runner.emulate_snippet(
+            bytes.fromhex("40187047"),
+            arch="thumb",
+            regs_in={"arg0": 19, "arg1": 23},
+        )
+        self.assertFalse(res["fault"], res)
+        self.assertEqual(res["arch"], "thumb")
+        self.assertEqual(res["return_value"], 42)
+
+        # MIPSEL: addu $v0, $a0, $a1; jr $ra; nop
+        res_el = unicorn_runner.emulate_snippet(
+            bytes.fromhex("211085000800e00300000000"),
+            arch="mipsel",
+            regs_in={"arg0": 100, "arg1": 55},
+        )
+        self.assertFalse(res_el["fault"], res_el)
+        self.assertEqual(res_el["return_value"], 155)
+
+        # MIPS BE: addu $v0, $a0, $a1; jr $ra; nop
+        res_be = unicorn_runner.emulate_snippet(
+            bytes.fromhex("0085102103e0000800000000"),
+            arch="mips",
+            regs_in={"arg0": 7, "arg1": 8},
+        )
+        self.assertFalse(res_be["fault"], res_be)
+        self.assertEqual(res_be["return_value"], 15)
+
+    def test_win64_abi_registers_shadow_space_and_stack_spill(self):
+        # mov rax, rcx; add rax, rdx; add rax, r8; add rax, r9; add rax, [rsp+0x28]; ret
+        code = bytes.fromhex("4889c84801d04c01c04c01c84803442428c3")
+        res = unicorn_runner.emulate_snippet(
+            code,
+            arch="x86_64",
+            abi="win64",
+            regs_in={"arg0": 10, "arg1": 20, "arg2": 30, "arg3": 40, "arg4": 5},
+        )
+        self.assertFalse(res["fault"], res)
+        self.assertEqual(res["abi"], "win64")
+        self.assertEqual(res["return_value"], 105)
+
+    def test_elf64_segment_loader_maps_rodata_at_real_va(self):
+        # .text @ 0x401000: mov eax, [rip + 0xffa] (reads 0x402000); ret
+        code_seg = bytes.fromhex("8b05fa0f0000c3")
+        rodata_seg = struct.pack("<I", 0xCAFEBABE)
+        ehdr_sz, phdr_sz = 64, 56
+        code_off, rodata_off = 0x1000, 0x2000
+        ident = b"\x7fELF" + bytes([2, 1, 1, 0]) + bytes(8)
+        ehdr = struct.pack(
+            "<16sHHIQQQIHHHHHH",
+            ident, 2, 62, 1, 0x401000, ehdr_sz, 0, 0, ehdr_sz, phdr_sz, 2, 0, 0, 0,
+        )
+        ph1 = struct.pack("<IIQQQQQQ", 1, 5, code_off, 0x401000, 0x401000, len(code_seg), len(code_seg), 0x1000)
+        ph2 = struct.pack("<IIQQQQQQ", 1, 4, rodata_off, 0x402000, 0x402000, len(rodata_seg), len(rodata_seg), 0x1000)
+        blob = bytearray(0x2100)
+        blob[0:64] = ehdr
+        blob[64:120] = ph1
+        blob[120:176] = ph2
+        blob[code_off : code_off + len(code_seg)] = code_seg
+        blob[rodata_off : rodata_off + len(rodata_seg)] = rodata_seg
+
+        res = unicorn_runner.emulate_snippet(bytes(blob), arch="x86_64")
+        self.assertFalse(res["fault"], res)
+        self.assertEqual(res["loader_format"], "ELF")
+        self.assertEqual(res["return_value"], 0xCAFEBABE)
+        self.assertEqual(len(res["memory_layout"]["segments"]), 2)
+
+    def test_libc_stubs_and_unmapped_fault_diagnostic(self):
+        # Virtual heap + malloc + strlen stubs
+        prog = bytearray(0x60)
+        body = bytes.fromhex("48c7c720000000e834000000c60041c6400142c64002004889c7e831000000c3")
+        prog[: len(body)] = body
+        prog[0x40] = 0x90
+        prog[0x50] = 0x90
+        res = unicorn_runner.emulate_snippet(
+            bytes(prog),
+            arch="x86_64",
+            libc_stubs={"malloc": 0x400040, "strlen": 0x400050},
+        )
+        self.assertFalse(res["fault"], res)
+        self.assertEqual(res["return_value"], 2)
+        self.assertEqual([c["func"] for c in res["libc_calls"]], ["malloc", "strlen"])
+
+        # UC_HOOK_MEM_UNMAPPED diagnostic report
+        fault_res = unicorn_runner.emulate_snippet(
+            bytes.fromhex("488b07c3"),  # mov rax, [rdi]; ret
+            arch="x86_64",
+            regs_in={"rdi": 0xDEAD0000},
+        )
+        self.assertTrue(fault_res["fault"])
+        diag = fault_res.get("fault_diagnostic")
+        self.assertIsNotNone(diag)
+        self.assertEqual(diag["access_type"], "READ_UNMAPPED")
+        self.assertEqual(diag["fault_addr"], "0xdead0000")
+        self.assertEqual(diag["pc"], "0x400000")
 
 
 if __name__ == "__main__":

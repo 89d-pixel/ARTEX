@@ -65,6 +65,7 @@ import type {
   RevlabDiffCandidate,
   RevlabPlaybook,
   RevlabRegressionResult,
+  RevlabReportQualityAssessment,
   RevlabSearchResponse,
   RevlabSearchResult,
   RevlabStructDecodeResult,
@@ -190,6 +191,7 @@ let callGraphRouteLegacy = false;
 export async function getCallGraph(targetId: string, opts?: CallGraphQueryOptions): Promise<CallGraphData> {
   const params = new URLSearchParams();
   if (opts?.dynamicOnly) params.set("dynamic_only", "true");
+  if (opts?.hideNoise) params.set("hide_noise", "true");
   if (opts?.language && opts.language !== "all") params.set("language", opts.language);
   if (opts?.packagePrefix?.trim()) params.set("package", opts.packagePrefix.trim());
   if (opts?.search?.trim()) params.set("q", opts.search.trim());
@@ -1205,6 +1207,8 @@ export async function upsertTargetStruct(
     name: string;
     base_addr?: string;
     protocol_hint?: string;
+    endian?: "little" | "big";
+    pointer_size?: 4 | 8;
     fields: RevlabStructField[];
   },
 ): Promise<RevlabStructRecord> {
@@ -1224,6 +1228,8 @@ export async function decodeTargetStruct(
     struct_id?: string;
     struct_def?: Partial<RevlabStructRecord>;
     hex: string;
+    endian?: "little" | "big";
+    pointer_size?: 4 | 8;
     auto_infer?: boolean;
   },
 ): Promise<RevlabStructDecodeResult> {
@@ -1407,8 +1413,18 @@ export async function exportAudienceReport(
   return r.text();
 }
 
-export async function listRevlabPlaybooks(): Promise<RevlabPlaybook[]> {
-  const res = await revlabJson<{ playbooks?: RevlabPlaybook[] }>("/playbooks");
+export async function getReportQualityAssessment(
+  targetId: string,
+  projectId?: string,
+): Promise<RevlabReportQualityAssessment> {
+  const params = new URLSearchParams({ audience: "security" });
+  if (projectId?.trim()) params.set("project_id", projectId.trim());
+  return revlabJson<RevlabReportQualityAssessment>(`/targets/${enc(targetId)}/export-report?${params.toString()}`);
+}
+
+export async function listRevlabPlaybooks(targetId?: string): Promise<RevlabPlaybook[]> {
+  const qs = targetId?.trim() ? `?target_id=${enc(targetId.trim())}` : "";
+  const res = await revlabJson<{ playbooks?: RevlabPlaybook[] }>(`/playbooks${qs}`);
   return (res.playbooks ?? []).map((pb) => ({
     ...pb,
     title: pb.title || pb.name || pb.id,
@@ -1506,5 +1522,6 @@ export const revlabApi = {
   createBaseline,
   runRegressionAgainstBaseline,
   exportAudienceReport,
+  getReportQualityAssessment,
   listRevlabPlaybooks,
 };

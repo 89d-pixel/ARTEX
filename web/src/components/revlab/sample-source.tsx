@@ -20,9 +20,13 @@ import type { RevlabDevice, RevlabTarget } from "./types";
 
 export type SampleSource = "device" | "upload";
 
-/** "device" when an Android device is online, otherwise "upload". */
-export function defaultSampleSource(devices: RevlabDevice[]): SampleSource {
-  return devices.some(isAppPickableDevice) ? "device" : "upload";
+/**
+ * Default to local sample upload so non-Android workflows (PE/ELF/Mach-O/Firmware/IPA)
+ * are never forced into an Android emulator picker unless explicitly requested.
+ */
+export function defaultSampleSource(devices: RevlabDevice[], opts?: { preferAndroidDevice?: boolean }): SampleSource {
+  if (opts?.preferAndroidDevice && devices.some(isAppPickableDevice)) return "device";
+  return "upload";
 }
 
 interface SampleSourcePanelProps {
@@ -69,6 +73,10 @@ export function SampleSourcePanel({
   return (
     <Tabs value={active} onValueChange={change} className={cn("flex min-w-0 flex-col gap-3", className)}>
       <TabsList className="w-full sm:w-fit">
+        <TabsTrigger value="upload" className="gap-1.5">
+          <UploadCloudIcon className="size-3.5" />
+          {t("Upload local sample")}
+        </TabsTrigger>
         <TabsTrigger value="device" className="gap-1.5">
           <PackageSearchIcon className="size-3.5" />
           {t("Pick APK from emulator")}
@@ -77,10 +85,6 @@ export function SampleSourcePanel({
               {pickableCount}
             </Badge>
           )}
-        </TabsTrigger>
-        <TabsTrigger value="upload" className="gap-1.5">
-          <UploadCloudIcon className="size-3.5" />
-          {t("Upload local sample")}
         </TabsTrigger>
       </TabsList>
       <TabsContent value="device" className="mt-0 min-w-0">

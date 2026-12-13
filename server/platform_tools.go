@@ -36,7 +36,8 @@ var platformToolKeys = []string{
 	"create_custom_tool", "update_custom_tool",
 	"create_mcp", "update_mcp",
 	"delete_assets_by_host",
-	"revlab_callgraph_analyze_static", "revlab_callgraph_summary", "revlab_callgraph_upsert", "revlab_callgraph_paths",
+	"revlab_callgraph_analyze_static", "revlab_callgraph_summary", "revlab_callgraph_search", "revlab_node_get",
+	"revlab_callgraph_upsert", "revlab_callgraph_paths",
 	"revlab_research_append", "revlab_symbols_query",
 	"revlab_struct_upsert", "revlab_structs_query",
 }

@@ -2568,16 +2568,31 @@ func (g *Graph) ToMarkdownReport(targetLabel string, flows []FeatureFlow, flowID
 			}
 		}
 	}
-	b.WriteString("## 2. 五层泳道统计\n\n| 层 | 节点数 | 动态命中 | 代表节点 |\n| --- | --- | --- | --- |\n")
+	activeLayers := 0
 	for _, l := range AllNodeLayers() {
-		acc := layers[l]
-		if acc == nil {
-			acc = &layerAcc{}
+		if acc := layers[l]; acc != nil && acc.count > 0 {
+			activeLayers++
 		}
-		fmt.Fprintf(&b, "| %s (`%s`) | %d | %d | %s |\n", layerLabelZH[l], l, acc.count, acc.hits,
-			mdCell(strings.Join(acc.samples, "、")))
 	}
-	b.WriteString("\n")
+	if activeLayers == len(AllNodeLayers()) {
+		b.WriteString("## 2. 五层泳道统计\n\n")
+	} else {
+		b.WriteString("## 2. 分层泳道统计\n\n")
+	}
+	if activeLayers == 0 {
+		b.WriteString("_暂无节点。_\n\n")
+	} else {
+		b.WriteString("| 层 | 节点数 | 动态命中 | 代表节点 |\n| --- | --- | --- | --- |\n")
+		for _, l := range AllNodeLayers() {
+			acc := layers[l]
+			if acc == nil || acc.count == 0 {
+				continue
+			}
+			fmt.Fprintf(&b, "| %s (`%s`) | %d | %d | %s |\n", layerLabelZH[l], l, acc.count, acc.hits,
+				mdCell(strings.Join(acc.samples, "、")))
+		}
+		b.WriteString("\n")
+	}
 
 	// 3. Behavior sinks.
 	if len(behaviors) > 0 {
@@ -2714,7 +2729,7 @@ func (g *Graph) ToMarkdownReport(targetLabel string, flows []FeatureFlow, flowID
 				}
 				code := strings.Join(lines, "\n")
 				fence := codeFence(code)
-				lang := "c"
+				lang := markdownLangForNode(n.Lang)
 				if d := metaString(n.Meta, "decompiler"); d != "" {
 					fmt.Fprintf(&b, "- 反编译器：%s\n", d)
 				}
@@ -2966,6 +2981,7 @@ type SubgraphFilter struct {
 	IntentID             int64    `json:"intent_id,omitempty"`
 	ProtectionCategories []string `json:"protection_categories,omitempty"`
 	IncludeContextHops   int      `json:"include_context_hops,omitempty"`
+	HideNoise            bool     `json:"hide_noise,omitempty"`
 }
 
 // SubgraphMeta reports match statistics and legacy attribution state for a
@@ -3012,8 +3028,11 @@ func (g *Graph) FilterSubgraph(opts SubgraphFilter) (*Graph, SubgraphMeta) {
 	if opts.TaskID <= 0 && opts.IntentID <= 0 && len(cats) == 0 {
 		out := New(snap.TargetID)
 		out.MergeStatic(snap.Nodes, snap.Edges)
-		meta.MatchedNodes = len(snap.Nodes)
-		meta.MatchedEdges = len(snap.Edges)
+		if opts.HideNoise {
+			out = out.PruneNoise(true)
+		}
+		meta.MatchedNodes = out.NodeCount()
+		meta.MatchedEdges = out.EdgeCount()
 		return out, meta
 	}
 
@@ -3022,9 +3041,12 @@ func (g *Graph) FilterSubgraph(opts SubgraphFilter) (*Graph, SubgraphMeta) {
 		nodeByID[n.ID] = n
 	}
 
-	catSet := make(map[string]bool, len(cats))
+	catSet := make(map[string]bool, len(cats)*2)
 	for _, c := range cats {
 		catSet[c] = true
+		if canon := CanonicalizeProtectionFilterID(c); canon != "" {
+			catSet[canon] = true
+		}
 	}
 	nodeMatchesProt := func(n Node) bool {
 		if len(catSet) == 0 {
@@ -3032,6 +3054,11 @@ func (g *Graph) FilterSubgraph(opts SubgraphFilter) (*Graph, SubgraphMeta) {
 		}
 		for _, c := range ClassifyNodeProtectionCategories(n) {
 			if catSet[c] {
+				return true
+			}
+		}
+		for _, t := range ClassifyNodeProtectionTechniques(n) {
+			if catSet[t] {
 				return true
 			}
 		}
@@ -3246,6 +3273,9 @@ func (g *Graph) FilterSubgraph(opts SubgraphFilter) (*Graph, SubgraphMeta) {
 
 	sub := New(snap.TargetID)
 	sub.MergeStatic(outNodes, outEdges)
+	if opts.HideNoise {
+		sub = sub.PruneNoise(true)
+	}
 	meta.MatchedNodes = sub.NodeCount()
 	meta.MatchedEdges = sub.EdgeCount()
 	return sub, meta
@@ -3374,4 +3404,284 @@ func normalizeFilterCategories(in []string) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+func markdownLangForNode(lang MethodLang) string {
+	switch strings.ToLower(strings.TrimSpace(string(lang))) {
+	case "java":
+		return "java"
+	case "kotlin", "kt":
+		return "kotlin"
+	case "objc", "objective-c", "objective_c":
+		return "objc"
+	case "swift":
+		return "swift"
+	case "csharp", "c#", "cs":
+		return "csharp"
+	case "dart":
+		return "dart"
+	case "js", "javascript":
+		return "javascript"
+	case "ts", "typescript":
+		return "typescript"
+	case "lua":
+		return "lua"
+	case "python", "py":
+		return "python"
+	case "go", "golang":
+		return "go"
+	case "rust", "rs":
+		return "rust"
+	default:
+		return "c"
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Node origin classification (FLIRT / SDK / System Library / Compiler Stub)
+// and non-mutating noise pruning
+// ---------------------------------------------------------------------------
+
+const (
+	OriginAppCode       = "app_code"
+	OriginThirdPartySDK = "third_party_sdk"
+	OriginSystemLib     = "system_lib"
+	OriginCompilerStub  = "compiler_stub"
+)
+
+func isValidNodeOrigin(s string) bool {
+	switch s {
+	case OriginAppCode, OriginThirdPartySDK, OriginSystemLib, OriginCompilerStub:
+		return true
+	}
+	return false
+}
+
+var compilerStubPrefixes = []string{
+	".plt", "__plt_", "j_", "__imp_", "__stub_", "__cxa_", "__stack_chk",
+	"__security_check_cookie", "__gshandlercheck", "_rtc_", "__aeabi_",
+	"__gnu_", "__chkstk", "___chkstk", "__asan_", "__ubsan_", "__sanitizer_",
+}
+
+var compilerStubExact = map[string]bool{
+	"_init": true, "_fini": true,
+	"register_tm_clones": true, "deregister_tm_clones": true,
+	"__do_global_dtors_aux": true, "frame_dummy": true,
+	"__libc_csu_init": true, "__libc_csu_fini": true,
+	"__tmaincrtstartup": true, "__scrt_common_main": true,
+}
+
+var systemLibPatterns = []string{
+	// Java / Android OS runtime
+	"java.", "javax.", "android.", "dalvik.", "sun.", "com.android.",
+	"org.xml.", "org.w3c.", "ljava/", "ljavax/", "landroid/", "ldalvik/",
+	// Linux / Android NDK libc & C++ stdlib
+	"libc.so", "libc++.so", "libc++_shared.so", "libstdc++.so", "libm.so",
+	"libdl.so", "liblog.so", "libz.so", "libandroid.so", "libart.so",
+	"libbinder.so", "libpthread.so", "libgcc_s.so", "ld-linux", "linker64", "libbionic",
+	// Windows OS DLLs & MSVC CRT
+	"kernel32.dll", "kernelbase.dll", "ntdll.dll", "user32.dll", "advapi32.dll",
+	"gdi32.dll", "ws2_32.dll", "shell32.dll", "ole32.dll", "oleaut32.dll",
+	"crypt32.dll", "bcrypt.dll", "winhttp.dll", "wininet.dll", "rpcrt4.dll",
+	"ucrtbase.dll", "msvcrt.dll", "vcruntime", "msvcp", "api-ms-win-", "libcmt",
+	// Apple Foundation / UIKit / Swift stdlib / libSystem
+	"libsystem", "libobjc", "libdispatch", "libdyld", "libswiftcore",
+	"libswiftfoundation", "foundation.framework", "corefoundation.framework",
+	"uikit.framework", "appkit.framework", "security.framework", "cfnetwork.framework",
+	"foundation.", "corefoundation.", "uikit.", "appkit.", "swift.",
+}
+
+var thirdPartySDKPatterns = []string{
+	// AndroidX / Jetpack / Kotlin / JetBrains
+	"androidx.", "libandroidx.", "kotlin.", "kotlinx.", "org.jetbrains.", "org.intellij.",
+	"com.google.android.material.", "com.google.android.gms.", "com.google.firebase.",
+	"com.google.common.", "com.google.gson.", "com.google.protobuf.", "google::protobuf",
+	// Networking / Serialization / UI / Reactive
+	"okhttp3.", "okio.", "retrofit2.", "com.squareup.", "com.bumptech.glide.",
+	"io.reactivex.", "io.netty.", "org.apache.", "org.slf4j.", "ch.qos.logback.",
+	"org.json.", "com.fasterxml.jackson.", "org.bouncycastle.",
+	// Cross-platform & Game Engines
+	"io.flutter.", "libflutter.so", "flutter.", "unityengine.", "com.unity3d.", "libunity.so",
+	// Native crypto/transport/media/storage SDKs
+	"openssl", "boringssl", "libcrypto.so", "libssl.so", "libcurl",
+	"libpng", "libjpeg", "libwebp", "libzstd", "libsqlite",
+	// Common mobile third-party SDKs
+	"com.facebook.", "com.alibaba.", "com.tencent.mmkv", "com.tencent.bugly",
+	"com.umeng.", "com.bytedance.", "com.appsflyer.", "io.sentry.",
+}
+
+// ClassifyNodeOrigin classifies a call graph node into one of four origins:
+// "app_code", "third_party_sdk", "system_lib", or "compiler_stub".
+// Explicit Meta["origin"], Meta["is_thunk"], and Meta["is_lib"] are honored first.
+func ClassifyNodeOrigin(n *Node) string {
+	if n == nil {
+		return OriginAppCode
+	}
+	if explicit := strings.ToLower(strings.TrimSpace(metaString(n.Meta, "origin"))); isValidNodeOrigin(explicit) {
+		return explicit
+	}
+	if metaBool(n.Meta, "is_thunk") {
+		return OriginCompilerStub
+	}
+
+	// Preserve top-level entry/sink/endpoint/dex container anchors as app_code
+	// unless explicitly marked otherwise.
+	if strings.HasPrefix(n.ID, "entry:") || strings.HasPrefix(n.ID, "sink:") || strings.HasPrefix(n.ID, "endpoint:") {
+		return OriginAppCode
+	}
+
+	nameLower := strings.ToLower(strings.TrimSpace(n.Name))
+	idLower := strings.ToLower(strings.TrimSpace(n.ID))
+	pkgLower := strings.ToLower(strings.TrimSpace(n.Pkg))
+	modLower := strings.ToLower(strings.TrimSpace(metaString(n.Meta, "module_name")))
+
+	// 1. Compiler stubs & PLT/IAT thunks.
+	if strings.HasSuffix(nameLower, "@plt") || strings.HasSuffix(idLower, "@plt") ||
+		compilerStubExact[nameLower] ||
+		strings.Contains(idLower, "!thunk_") || strings.HasPrefix(nameLower, "thunk_") {
+		return OriginCompilerStub
+	}
+	for _, pref := range compilerStubPrefixes {
+		if strings.HasPrefix(nameLower, pref) {
+			return OriginCompilerStub
+		}
+	}
+
+	// Build normalized target string for library/package matching.
+	fields := []string{pkgLower, modLower, idLower, nameLower}
+	matchesPatterns := func(patterns []string) bool {
+		for _, f := range fields {
+			if f == "" {
+				continue
+			}
+			// Strip common RevLab ID prefixes before prefix/contains checks.
+			clean := f
+			for _, pfx := range []string{"java:", "kotlin:", "native:", "pe:", "elf:", "macho:", "module:", "jni:", "bridge:", "class:", "il2cpp:", "manifest:"} {
+				clean = strings.TrimPrefix(clean, pfx)
+			}
+			for _, pat := range patterns {
+				if strings.HasPrefix(clean, pat) || strings.Contains(clean, "/"+pat) || strings.Contains(clean, ":"+pat) || strings.Contains(clean, "!"+pat) {
+					return true
+				}
+				// Shared library filenames & C++ namespaces can appear anywhere in pkg/module/id.
+				if strings.HasSuffix(pat, ".so") || strings.HasSuffix(pat, ".dll") ||
+					strings.HasSuffix(pat, ".framework") || strings.Contains(pat, "::") ||
+					pat == "openssl" || pat == "boringssl" || pat == "libcurl" ||
+					pat == "vcruntime" || pat == "msvcp" || pat == "api-ms-win-" ||
+					pat == "libsystem" || pat == "libobjc" || pat == "libdispatch" ||
+					pat == "libdyld" || pat == "libswiftcore" || pat == "libswiftfoundation" ||
+					pat == "libcmt" || pat == "libbionic" || pat == "ld-linux" || pat == "linker64" {
+					if strings.Contains(clean, pat) {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+
+	// 2. System libraries (libc, libc++, MSVC CRT, Apple Foundation/Swift stdlib, Android/Java core).
+	if matchesPatterns(systemLibPatterns) {
+		return OriginSystemLib
+	}
+
+	// 3. Third-party SDKs (AndroidX, Jetpack, Kotlin stdlib, OkHttp, Protobuf, Flutter, Unity, OpenSSL, etc.).
+	if matchesPatterns(thirdPartySDKPatterns) {
+		return OriginThirdPartySDK
+	}
+
+	// 4. Explicit is_lib marker (e.g. from IDA FLIRT / Ghidra FID) defaults to third_party_sdk.
+	if metaBool(n.Meta, "is_lib") {
+		return OriginThirdPartySDK
+	}
+
+	return OriginAppCode
+}
+
+func isCoreNonNoiseNode(n Node) bool {
+	if ClassifyNodeOrigin(&n) == OriginAppCode {
+		return true
+	}
+	l := InferLayer(n)
+	if l == LayerEntry || l == LayerSink {
+		return true
+	}
+	if metaBool(n.Meta, "is_entry") || metaBool(n.Meta, "is_sink") ||
+		metaBool(n.Meta, "is_server_rpc") || metaBool(n.Meta, "human_reviewed") ||
+		metaBool(n.Meta, "symbol_reviewed") {
+		return true
+	}
+	return false
+}
+
+// PruneNoise returns a new Graph with third-party SDK, system library, and
+// compiler stub noise folded away without mutating g. When keepBoundaryCalls
+// is true, noise nodes directly called by (or calling) app_code/core nodes are
+// preserved as boundary anchors while deep internal SDK/stdlib subgraphs
+// (noise -> noise) are omitted.
+func (g *Graph) PruneNoise(keepBoundaryCalls bool) *Graph {
+	if g == nil {
+		return New("")
+	}
+	snap := g.Snapshot()
+	core := make(map[string]bool, len(snap.Nodes))
+	nodeByID := make(map[string]Node, len(snap.Nodes))
+	for _, n := range snap.Nodes {
+		nodeByID[n.ID] = n
+		if isCoreNonNoiseNode(n) {
+			core[n.ID] = true
+		}
+	}
+
+	kept := make(map[string]bool, len(core))
+	boundary := make(map[string]bool)
+	for id := range core {
+		kept[id] = true
+	}
+
+	if keepBoundaryCalls {
+		for _, e := range snap.Edges {
+			if core[e.SrcID] && !core[e.DstID] {
+				kept[e.DstID] = true
+				boundary[e.DstID] = true
+			} else if !core[e.SrcID] && core[e.DstID] {
+				kept[e.SrcID] = true
+				boundary[e.SrcID] = true
+			}
+		}
+	}
+
+	outNodes := make([]Node, 0, len(kept))
+	for _, n := range snap.Nodes {
+		if !kept[n.ID] {
+			continue
+		}
+		cp := cloneNode(n)
+		if cp.Meta == nil {
+			cp.Meta = make(map[string]any, 2)
+		}
+		if _, ok := cp.Meta["origin"]; !ok {
+			cp.Meta["origin"] = ClassifyNodeOrigin(&cp)
+		}
+		if boundary[n.ID] {
+			cp.Meta["pruned_boundary"] = true
+		}
+		outNodes = append(outNodes, cp)
+	}
+
+	outEdges := make([]Edge, 0, len(snap.Edges))
+	for _, e := range snap.Edges {
+		if !kept[e.SrcID] || !kept[e.DstID] {
+			continue
+		}
+		// Fold internal noise -> noise edges even if both happen to be boundary nodes.
+		if !core[e.SrcID] && !core[e.DstID] {
+			continue
+		}
+		outEdges = append(outEdges, cloneEdge(e))
+	}
+
+	pruned := New(snap.TargetID)
+	pruned.MergeStatic(outNodes, outEdges)
+	return pruned
 }

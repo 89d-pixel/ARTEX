@@ -61,6 +61,10 @@ func (a *flexAddr) UnmarshalJSON(data []byte) error {
 }
 
 type il2cppScript struct {
+	ModuleName string `json:"module_name,omitempty"`
+	Module     string `json:"module,omitempty"`
+	Binary     string `json:"binary,omitempty"`
+	Platform   string `json:"platform,omitempty"`
 	ScriptMethod []struct {
 		Address       flexAddr `json:"Address"`
 		Name          string   `json:"Name"`
@@ -78,10 +82,46 @@ type il2cppScript struct {
 	} `json:"ScriptMetadataMethod"`
 }
 
+// IL2CPPOptions configures optional module/platform hints for ImportUnityIL2CPPWithOptions.
+type IL2CPPOptions struct {
+	ModuleName string
+	Platform   string
+	TargetKind string
+}
+
+func resolveIL2CPPModuleName(g *Graph, payload il2cppScript, opts IL2CPPOptions) string {
+	for _, cand := range []string{opts.ModuleName, payload.ModuleName, payload.Module, payload.Binary} {
+		if s := strings.TrimSpace(cand); s != "" {
+			return s
+		}
+	}
+	hint := strings.ToLower(strings.TrimSpace(opts.Platform + " " + opts.TargetKind + " " + payload.Platform))
+	switch {
+	case strings.Contains(hint, "win") || strings.Contains(hint, "pe") || strings.Contains(hint, "dll") || strings.Contains(hint, "exe"):
+		return "GameAssembly.dll"
+	case strings.Contains(hint, "ios") || strings.Contains(hint, "macos") || strings.Contains(hint, "ipa") || strings.Contains(hint, "macho") || strings.Contains(hint, "darwin"):
+		return "UnityFramework"
+	}
+	if g != nil {
+		for _, known := range []string{"GameAssembly.dll", "UnityFramework", "libil2cpp.so"} {
+			if _, ok := g.Node("module:" + known); ok {
+				return known
+			}
+		}
+	}
+	return "libil2cpp.so"
+}
+
 // ImportUnityIL2CPP parses an Il2CppDumper script.json payload and populates
 // LangCSharp managed method nodes, native RVA implementation nodes, metadata
 // method bridges, and string evidence sinks inside g.
 func ImportUnityIL2CPP(g *Graph, scriptJSON []byte) (*AdapterImportResult, error) {
+	return ImportUnityIL2CPPWithOptions(g, scriptJSON, IL2CPPOptions{})
+}
+
+// ImportUnityIL2CPPWithOptions parses an Il2CppDumper script.json payload using
+// dynamic module resolution (GameAssembly.dll / UnityFramework / libil2cpp.so).
+func ImportUnityIL2CPPWithOptions(g *Graph, scriptJSON []byte, opts IL2CPPOptions) (*AdapterImportResult, error) {
 	if g == nil {
 		return nil, errors.New("target graph is required")
 	}
@@ -97,13 +137,14 @@ func ImportUnityIL2CPP(g *Graph, scriptJSON []byte) (*AdapterImportResult, error
 	var nodes []Node
 	var edges []Edge
 
-	const il2cppModuleID = "module:libil2cpp.so"
+	moduleName := resolveIL2CPPModuleName(g, payload, opts)
+	il2cppModuleID := "module:" + moduleName
 	if len(payload.ScriptMethod) > 0 || len(payload.ScriptMetadataMethod) > 0 || len(payload.ScriptString) > 0 {
 		nodes = append(nodes, Node{
 			ID:   il2cppModuleID,
-			Name: "libil2cpp.so",
+			Name: moduleName,
 			Lang: LangNative,
-			Pkg:  "libil2cpp.so",
+			Pkg:  moduleName,
 			Meta: map[string]any{
 				"layer":   string(LayerNative),
 				"source":  "adapter",
@@ -179,7 +220,7 @@ func ImportUnityIL2CPP(g *Graph, scriptJSON []byte) (*AdapterImportResult, error
 				ID:   nativeID,
 				Name: name,
 				Lang: LangNative,
-				Pkg:  "libil2cpp.so",
+				Pkg:  moduleName,
 				Addr: normAddr,
 				Meta: map[string]any{
 					"layer":     string(LayerNative),
@@ -190,7 +231,13 @@ func ImportUnityIL2CPP(g *Graph, scriptJSON []byte) (*AdapterImportResult, error
 			}
 			nodes = append(nodes, nativeNode)
 			edges = append(edges,
-				Edge{SrcID: csID, DstID: nativeID, Kind: EdgeJNI, SampleArgs: "il2cpp_rva=" + normAddr},
+				Edge{
+					SrcID:      csID,
+					DstID:      nativeID,
+					Kind:       EdgeStatic,
+					SampleArgs: "il2cpp_rva=" + normAddr,
+					Meta:       map[string]any{"link_kind": "il2cpp_rva"},
+				},
 				Edge{SrcID: nativeID, DstID: il2cppModuleID, Kind: EdgeStatic},
 			)
 			methodByAddr[normAddr] = nativeID
@@ -249,14 +296,20 @@ func ImportUnityIL2CPP(g *Graph, scriptJSON []byte) (*AdapterImportResult, error
 
 		if norm := normalizeHexAddr(targetAddr); norm != "" && norm != "0x0" {
 			if targetID, ok := methodByAddr[norm]; ok {
-				edges = append(edges, Edge{SrcID: bridgeID, DstID: targetID, Kind: EdgeJNI, SampleArgs: "metadata_method=" + norm})
+				edges = append(edges, Edge{
+					SrcID:      bridgeID,
+					DstID:      targetID,
+					Kind:       EdgeStatic,
+					SampleArgs: "il2cpp_rva=" + norm,
+					Meta:       map[string]any{"link_kind": "il2cpp_rva"},
+				})
 			} else {
 				nativeID := "native:il2cpp!" + norm
 				nodes = append(nodes, Node{
 					ID:   nativeID,
 					Name: name,
 					Lang: LangNative,
-					Pkg:  "libil2cpp.so",
+					Pkg:  moduleName,
 					Addr: norm,
 					Meta: map[string]any{
 						"layer":   string(LayerNative),
@@ -264,7 +317,13 @@ func ImportUnityIL2CPP(g *Graph, scriptJSON []byte) (*AdapterImportResult, error
 						"adapter": "unity_il2cpp",
 					},
 				})
-				edges = append(edges, Edge{SrcID: bridgeID, DstID: nativeID, Kind: EdgeJNI, SampleArgs: "metadata_method=" + norm})
+				edges = append(edges, Edge{
+					SrcID:      bridgeID,
+					DstID:      nativeID,
+					Kind:       EdgeStatic,
+					SampleArgs: "il2cpp_rva=" + norm,
+					Meta:       map[string]any{"link_kind": "il2cpp_rva"},
+				})
 			}
 		}
 	}
@@ -833,19 +892,76 @@ func ExportToolBridge(g *Graph, tool string, symbols []BridgeSymbol) (*ToolBridg
 	return bundle, script, nil
 }
 
+// bridgeSymbolIdentAndComment resolves a safe ASCII identifier for disassembler
+// set_name / createLabel calls while preserving Unicode/Chinese semantic_name
+// in repeatable/plate comments so non-ASCII labels are never mangled to "____".
+func bridgeSymbolIdentAndComment(s BridgeSymbol, rvaHex string) (asciiIdent string, fullComment string) {
+	rawSem := stripControlChars(s.SemanticName)
+	rawCmt := stripControlChars(s.Comment)
+
+	hasNonASCII := false
+	for _, r := range rawSem {
+		if r > 0x7f {
+			hasNonASCII = true
+			break
+		}
+	}
+
+	if !hasNonASCII {
+		cand := sanitizeCIdent(rawSem)
+		if strings.Trim(cand, "_") != "" {
+			asciiIdent = cand
+		}
+	} else {
+		// Preserve full Unicode semantic_name in comment and synthesize a valid ASCII identifier.
+		var slug strings.Builder
+		lastUnderscore := false
+		for _, r := range rawSem {
+			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+				slug.WriteRune(r)
+				lastUnderscore = false
+			} else if !lastUnderscore && slug.Len() > 0 {
+				slug.WriteByte('_')
+				lastUnderscore = true
+			}
+		}
+		asciiSlug := strings.Trim(slug.String(), "_")
+		if len(asciiSlug) > 32 {
+			asciiSlug = asciiSlug[:32]
+		}
+		rvaTok := strings.TrimPrefix(strings.ToLower(rvaHex), "0x")
+		if rvaTok == "" {
+			rvaTok = "sym"
+		}
+		if asciiSlug != "" {
+			asciiIdent = fmt.Sprintf("revlab_%s_%s", rvaTok, asciiSlug)
+		} else {
+			asciiIdent = fmt.Sprintf("revlab_%s", rvaTok)
+		}
+	}
+
+	switch {
+	case hasNonASCII && rawSem != "" && rawCmt != "":
+		fullComment = rawSem + " | " + rawCmt
+	case hasNonASCII && rawSem != "":
+		fullComment = rawSem
+	default:
+		fullComment = rawCmt
+	}
+	return asciiIdent, fullComment
+}
+
 func renderToolBridgeScript(b *ToolBridgeBundle) string {
 	var sb strings.Builder
 	safeTargetID := stripControlChars(b.TargetID)
 	switch b.Tool {
 	case "ida":
 		sb.WriteString("# ARTEX RevLab -> IDA Pro Sync Script\n")
-		sb.WriteString("import idc\nimport ida_name\nimport ida_funcs\n\n")
+		sb.WriteString("import idc\nimport ida_name\nimport ida_funcs\nimport ida_nalt\n\n")
 		fmt.Fprintf(&sb, "TARGET_ID = %s\n\n", pyStringLiteral(safeTargetID))
 		sb.WriteString("def apply_revlab_symbols():\n")
 		emitted := false
 		for _, s := range b.Symbols {
-			semIdent := sanitizeCIdent(stripControlChars(s.SemanticName))
-			comment := stripControlChars(s.Comment)
 			origName := stripControlChars(s.OriginalName)
 			if s.Addr != "" {
 				addrExpr := pythonAddrExpr(s.Addr)
@@ -853,18 +969,29 @@ func renderToolBridgeScript(b *ToolBridgeBundle) string {
 					fmt.Fprintf(&sb, "    # skipped invalid address for symbol %s\n", stripControlChars(firstNonEmpty(s.OriginalName, s.ID, s.SemanticName)))
 					continue
 				}
+				semIdent, comment := bridgeSymbolIdentAndComment(s, addrExpr)
 				emitted = true
-				fmt.Fprintf(&sb, "    ea = %s\n", addrExpr)
+				fmt.Fprintf(&sb, "    ea = ida_nalt.get_imagebase() + %s\n", addrExpr)
 				if semIdent != "" {
 					fmt.Fprintf(&sb, "    idc.set_name(ea, %s, ida_name.SN_NOWARN | ida_name.SN_NOCHECK)\n", pyStringLiteral(semIdent))
 				}
 				if comment != "" {
-					fmt.Fprintf(&sb, "    idc.set_func_cmt(ea, %s, 0)\n", pyStringLiteral(comment))
+					fmt.Fprintf(&sb, "    idc.set_func_cmt(ea, %s, 1)\n", pyStringLiteral(comment))
 				}
-			} else if origName != "" && semIdent != "" {
+			} else if origName != "" {
+				semIdent, comment := bridgeSymbolIdentAndComment(s, "")
+				if semIdent == "" && comment == "" {
+					continue
+				}
 				emitted = true
 				fmt.Fprintf(&sb, "    ea = idc.get_name_ea_simple(%s)\n", pyStringLiteral(origName))
-				fmt.Fprintf(&sb, "    if ea != idc.BADADDR:\n        idc.set_name(ea, %s, ida_name.SN_NOWARN | ida_name.SN_NOCHECK)\n", pyStringLiteral(semIdent))
+				sb.WriteString("    if ea != idc.BADADDR:\n")
+				if semIdent != "" {
+					fmt.Fprintf(&sb, "        idc.set_name(ea, %s, ida_name.SN_NOWARN | ida_name.SN_NOCHECK)\n", pyStringLiteral(semIdent))
+				}
+				if comment != "" {
+					fmt.Fprintf(&sb, "        idc.set_func_cmt(ea, %s, 1)\n", pyStringLiteral(comment))
+				}
 			}
 		}
 		for _, bm := range b.Bookmarks {
@@ -875,7 +1002,7 @@ func renderToolBridgeScript(b *ToolBridgeBundle) string {
 			}
 			emitted = true
 			text := stripControlChars(fmt.Sprintf("[RevLab:%s] %s %s", bm.Category, bm.Label, bm.Comment))
-			fmt.Fprintf(&sb, "    idc.set_cmt(%s, %s, 0)\n", addrExpr, pyStringLiteral(text))
+			fmt.Fprintf(&sb, "    idc.set_cmt(ida_nalt.get_imagebase() + %s, %s, 1)\n", addrExpr, pyStringLiteral(text))
 		}
 		if !emitted {
 			sb.WriteString("    pass\n")
@@ -895,11 +1022,12 @@ func renderToolBridgeScript(b *ToolBridgeBundle) string {
 					fmt.Fprintf(&sb, "# skipped invalid address for symbol %s\n", stripControlChars(firstNonEmpty(s.OriginalName, s.ID, s.SemanticName)))
 					continue
 				}
-				fmt.Fprintf(&sb, "addr = toAddr(%s)\n", pyStringLiteral(addrExpr))
-				if semIdent := sanitizeCIdent(stripControlChars(s.SemanticName)); semIdent != "" {
+				semIdent, comment := bridgeSymbolIdentAndComment(s, addrExpr)
+				fmt.Fprintf(&sb, "addr = currentProgram.getImageBase().add(%s)\n", addrExpr)
+				if semIdent != "" {
 					fmt.Fprintf(&sb, "sym_table.createLabel(addr, %s, SourceType.USER_DEFINED)\n", pyStringLiteral(semIdent))
 				}
-				if comment := stripControlChars(s.Comment); comment != "" {
+				if comment != "" {
 					fmt.Fprintf(&sb, "setPlateComment(addr, %s)\n", pyStringLiteral(comment))
 				}
 			}
@@ -912,8 +1040,8 @@ func renderToolBridgeScript(b *ToolBridgeBundle) string {
 			}
 			cat := stripControlChars(firstNonEmpty(bm.Category, "RevLab"))
 			desc := stripControlChars(firstNonEmpty(bm.Comment, bm.Label))
-			fmt.Fprintf(&sb, "bm_mgr.setBookmark(toAddr(%s), 'Analysis', %s, %s)\n",
-				pyStringLiteral(addrExpr), pyStringLiteral(cat), pyStringLiteral(desc))
+			fmt.Fprintf(&sb, "bm_mgr.setBookmark(currentProgram.getImageBase().add(%s), 'Analysis', %s, %s)\n",
+				addrExpr, pyStringLiteral(cat), pyStringLiteral(desc))
 		}
 
 	case "jadx":
@@ -921,11 +1049,11 @@ func renderToolBridgeScript(b *ToolBridgeBundle) string {
 		fmt.Fprintf(&sb, "# Target: %s\n", safeTargetID)
 		for _, s := range b.Symbols {
 			orig := stripControlChars(firstNonEmpty(s.OriginalName, s.ID))
-			semIdent := sanitizeCIdent(stripControlChars(s.SemanticName))
+			semIdent, comment := bridgeSymbolIdentAndComment(s, pythonAddrExpr(s.Addr))
 			if orig != "" && semIdent != "" {
 				fmt.Fprintf(&sb, "m %s = %s\n", orig, semIdent)
 			}
-			if comment := stripControlChars(s.Comment); comment != "" {
+			if comment != "" {
 				fmt.Fprintf(&sb, "# comment %s: %s\n", orig, comment)
 			}
 		}

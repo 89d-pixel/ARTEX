@@ -71,7 +71,7 @@ const OS_META: Record<
 };
 
 const FEATURED_TOOL_META: Record<string, { label: string; tone: string }> = {
-  ida: { label: "IDA Pro 9.5", tone: "bg-violet-500/15 text-violet-700 dark:text-violet-300 border-violet-500/30" },
+  ida: { label: "IDA Pro", tone: "bg-violet-500/15 text-violet-700 dark:text-violet-300 border-violet-500/30" },
   ghidra: { label: "Ghidra", tone: "bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30" },
   mumu: { label: "MuMu", tone: "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30" },
   ldplayer: { label: "LDPlayer", tone: "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30" },
@@ -229,7 +229,7 @@ export function HostSelector({
               <p className="text-sm font-medium">{t("No revlab-hostd nodes connected")}</p>
               <p className="max-w-lg text-xs text-muted-foreground">
                 {t(
-                  "Start the RevLab desktop app (macOS / Windows) or run revlab-hostd to automatically register local IDA Pro 9.5, Ghidra, MuMu, LDPlayer, x64dbg, and Frida runtimes.",
+                  "Start the RevLab desktop app (macOS / Windows) or run revlab-hostd to automatically register local IDA Pro, Ghidra, MuMu, LDPlayer, x64dbg, and Frida runtimes.",
                 )}
               </p>
             </div>
@@ -377,6 +377,8 @@ export function HostSelector({
                       <div className="flex flex-wrap gap-1.5">
                         {visibleTools.map((toolId) => {
                           const meta = FEATURED_TOOL_META[toolId];
+                          const probedVersion = host.tool_versions?.[toolId]?.trim();
+                          const displayLabel = meta ? meta.label : toolId;
                           return (
                             <span
                               key={toolId}
@@ -386,7 +388,7 @@ export function HostSelector({
                               )}
                             >
                               <CheckCircle2Icon className="size-2.5 shrink-0 opacity-75" />
-                              {meta ? meta.label : toolId}
+                              {probedVersion ? `${displayLabel} ${probedVersion}` : displayLabel}
                             </span>
                           );
                         })}

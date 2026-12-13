@@ -105,6 +105,7 @@ import type {
   RevlabDiffOverlay,
   RevlabHost,
   RevlabIDELayoutPreset,
+  RevlabPlaybook,
   RevlabProjectTask,
   RevlabResearchWorkspace,
   RevlabStatus,
@@ -1366,12 +1367,19 @@ function useProjectGraphSignals(
 ): WorkflowGraphSignals {
   // Tagged with the project id so a switch never shows the previous project's counts.
   const [signals, setSignals] = React.useState<WorkflowGraphSignals & { forId?: string }>({ loading: true });
+  const [retryTick, setRetryTick] = React.useState(0);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: running / counts / reloadKey are refetch triggers.
+  const retry = React.useCallback(() => {
+    setRetryTick((n) => n + 1);
+  }, []);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: running / counts / reloadKey / retryTick are refetch triggers.
   React.useEffect(() => {
     if (!enabled) return;
     let cancelled = false;
-    setSignals((prev) => ({ ...prev, loading: true }));
+    setSignals((prev) =>
+      prev.forId === project.id ? { ...prev, loading: true, error: null } : { forId: project.id, loading: true, error: null },
+    );
     getCallGraph(project.id, { dynamicOnly: true })
       .then((data) => {
         if (cancelled) return;
@@ -1389,25 +1397,27 @@ function useProjectGraphSignals(
           crossFlowCount,
           mappedSymbolCount: hitNodes.filter((n) => Boolean(n.semantic_name?.trim())).length,
           loading: false,
+          error: null,
         });
       })
-      .catch(() => {
-        // A project without a graph yet (404 / empty) just means no dynamic hits; keep the pipeline usable.
-        if (!cancelled)
-          setSignals({
+      .catch((e: unknown) => {
+        // NEVER zero out counts on fetch failure — surface an explicit retryable error state.
+        if (!cancelled) {
+          setSignals((prev) => ({
+            ...(prev.forId === project.id ? prev : {}),
             forId: project.id,
-            dynamicHitCount: 0,
-            crossFlowCount: 0,
-            mappedSymbolCount: 0,
             loading: false,
-          });
+            error: errText(e),
+          }));
+        }
       });
     return () => {
       cancelled = true;
     };
-  }, [project.id, enabled, running, reloadKey, project.node_count, project.flow_count]);
+  }, [project.id, enabled, running, reloadKey, retryTick, project.node_count, project.flow_count]);
 
-  return signals.forId === project.id ? signals : { loading: true };
+  const current = signals.forId === project.id ? signals : { loading: true, error: null };
+  return { ...current, onRetry: retry };
 }
 
 function taskHref(id: string): string {
@@ -1505,7 +1515,19 @@ function ProjectWorkspace({
   const [bottomDrawerOpen, setBottomDrawerOpen] = React.useState(false);
   const [narrowResearchOpen, setNarrowResearchOpen] = React.useState(false);
   const [selectedGraphNode, setSelectedGraphNode] = React.useState<CallGraphNode | null>(null);
+  const selectedGraphNodeRef = React.useRef<CallGraphNode | null>(null);
+  selectedGraphNodeRef.current = selectedGraphNode;
+  const handleGraphNodeSelect = React.useCallback((node: CallGraphNode | null) => {
+    // Clear stale focusNodeRequest when the user explicitly deselects/closes an open node inspector
+    // so remounting CallGraph across IDE layout presets never resurrects a closed inspector.
+    if (selectedGraphNodeRef.current && !node) {
+      setFocusGraphNodeReq(null);
+    }
+    setSelectedGraphNode(node);
+  }, []);
   const [diffOverlay, setDiffOverlay] = React.useState<RevlabDiffOverlay | null>(null);
+  const [appliedPlaybook, setAppliedPlaybook] = React.useState<RevlabPlaybook | null>(null);
+  const [lastActiveWorkSub, setLastActiveWorkSub] = React.useState<"graph" | "code" | "research">("graph");
   const [navHistory, setNavHistory] = React.useState<
     Array<{ sub: WorkspaceSub; layoutPreset: RevlabIDELayoutPreset; selectedNodeId: string | null }>
   >(() => [{ sub, layoutPreset: "focus", selectedNodeId: null }]);
@@ -1547,6 +1569,7 @@ function ProjectWorkspace({
     setResearchFocusReq(null);
     setTimelineFocusReq(null);
     setSelectedGraphNode(null);
+    setAppliedPlaybook(null);
     setNavHistory([{ sub, layoutPreset, selectedNodeId: null }]);
     setNavIdx(0);
   }, [project.id]);
@@ -1619,6 +1642,69 @@ function ProjectWorkspace({
       onSubChange(nav.nextSubTab);
     },
     [layoutPreset, onSubChange],
+  );
+
+  React.useEffect(() => {
+    if (sub === "graph" || sub === "code" || sub === "research") {
+      setLastActiveWorkSub(sub);
+      try {
+        window.sessionStorage.setItem(`revlab:last-sub:${project.id}`, sub);
+      } catch {
+        /* ignore storage errors */
+      }
+    }
+  }, [sub, project.id]);
+
+  React.useEffect(() => {
+    try {
+      const saved = window.sessionStorage.getItem(`revlab:last-sub:${project.id}`);
+      if (saved === "graph" || saved === "code" || saved === "research") {
+        setLastActiveWorkSub(saved);
+        return;
+      }
+    } catch {
+      /* ignore storage errors */
+    }
+    setLastActiveWorkSub((project.node_count ?? 0) > 0 ? "graph" : "code");
+  }, [project.id, project.node_count]);
+
+  const launchPlaybookTask = React.useCallback(
+    (pb: RevlabPlaybook) => {
+      const stepLines = (pb.steps ?? [])
+        .map((step, idx) => {
+          if (typeof step === "string") return `${idx + 1}. ${step}`;
+          return `${idx + 1}. ${step.title}${step.description ? `: ${step.description}` : ""}`;
+        })
+        .join("\n");
+      const goalParts = [
+        `[${t("Playbook")}: ${pb.title}]`,
+        pb.prompt_template?.trim() || pb.summary?.trim() || "",
+        stepLines ? `${t("Recommended steps")}:\n${stepLines}` : "",
+      ].filter(Boolean);
+      onLaunchTask({
+        target: project,
+        devices,
+        researchGoal: goalParts.join("\n\n"),
+        template: "custom",
+      });
+    },
+    [devices, onLaunchTask, project],
+  );
+
+  const handleApplyPlaybook = React.useCallback(
+    (pb: RevlabPlaybook) => {
+      setActiveLens(pb.recommended_lens);
+      setAppliedPlaybook(pb);
+      navigateToVisiblePanel("graph");
+      toast.success(t("Switched to recommended lens — launch this playbook task in one click"), {
+        description: pb.title,
+        action: {
+          label: t("Launch playbook task"),
+          onClick: () => launchPlaybookTask(pb),
+        },
+      });
+    },
+    [launchPlaybookTask, navigateToVisiblePanel],
   );
 
   const jumpToGraphNode = React.useCallback(
@@ -1988,7 +2074,7 @@ function ProjectWorkspace({
       selectionLocked={lockSelection}
       scopeTaskId={activeScopeTaskId}
       onClearScopeTask={() => setActiveScopeTaskId(null)}
-      onNodeSelect={setSelectedGraphNode}
+      onNodeSelect={handleGraphNodeSelect}
       onDynamicTraceComplete={() => setDynamicTraceTick((k) => k + 1)}
       activeLine={activeResearchLine}
       activeLineEntries={activeLineEntries}
@@ -2021,125 +2107,145 @@ function ProjectWorkspace({
       {/* Row 1: Compact 44px Project Context Bar */}
       <header
         data-testid="project-context-bar"
-        className="flex h-11 shrink-0 flex-nowrap items-center gap-1.5 overflow-hidden border-b bg-card px-2.5 xl:gap-2 xl:px-3"
+        className="flex h-11 shrink-0 flex-nowrap items-center gap-1.5 overflow-hidden border-b bg-card px-2 xl:px-2.5"
       >
-        <Button
-          size="icon"
-          variant="ghost"
-          className="size-7 shrink-0"
-          onClick={onBack}
-          title={t("All projects")}
-          aria-label={t("All projects")}
-        >
-          <ChevronLeftIcon className="size-4" />
-        </Button>
-
-        <Select value={project.id} onValueChange={(v) => v && v !== project.id && onSwitchProject(v)}>
-          <SelectTrigger
-            className="h-7 w-auto min-w-0 max-w-[132px] shrink gap-1 px-2 text-xs font-semibold xl:max-w-[190px] xl:gap-1.5 [&>[data-slot=select-value]]:min-w-0 [&>[data-slot=select-value]]:overflow-hidden [&>[data-slot=select-value]]:truncate"
-            aria-label={t("Switch project")}
+        <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-hidden xl:gap-1.5">
+          <Button
+            size="icon"
+            variant="ghost"
+            className="size-7 shrink-0"
+            onClick={onBack}
+            title={t("All projects")}
+            aria-label={t("All projects")}
           >
-            <FolderIcon className="size-3.5 shrink-0 text-indigo-500" />
-            <SelectValue>
-              <span className="truncate">{targetLabel(project)}</span>
-            </SelectValue>
-          </SelectTrigger>
-          <SelectContent>
-            {projects.map((p) => (
-              <SelectItem key={p.id} value={p.id} className="text-xs">
-                <span className="truncate font-medium">{targetLabel(p)}</span>
-                <span className="text-muted-foreground ml-2 font-mono text-[10.5px]">
-                  {shortSha(p.sha256)} · {t("{n} nodes", { n: p.node_count ?? 0 })}
-                </span>
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
+            <ChevronLeftIcon className="size-4" />
+          </Button>
 
-        {(research?.lines.length ?? 0) > 0 && (
-          <Select value={activeResearchLine?.id ?? ""} onValueChange={(v) => v && setActiveLineId(v)}>
+          <Select value={project.id} onValueChange={(v) => v && v !== project.id && onSwitchProject(v)}>
             <SelectTrigger
-              className="h-7 w-auto min-w-0 max-w-[112px] shrink gap-1 px-2 text-xs xl:max-w-[160px] [&>[data-slot=select-value]]:min-w-0 [&>[data-slot=select-value]]:overflow-hidden [&>[data-slot=select-value]]:truncate"
-              aria-label={t("Active research line")}
+              className="h-7 w-auto min-w-[60px] max-w-[120px] shrink gap-1 overflow-hidden px-1.5 text-xs font-semibold xl:max-w-[152px] xl:px-2 2xl:max-w-[165px] [&>[data-slot=select-value]]:min-w-0 [&>[data-slot=select-value]]:flex-1 [&>[data-slot=select-value]]:overflow-hidden [&>[data-slot=select-value]]:truncate"
+              aria-label={t("Switch project")}
             >
-              <GitBranchIcon className="size-3 shrink-0 text-sky-500" />
-              <SelectValue placeholder={t("Research line")} />
+              <FolderIcon className="size-3.5 shrink-0 text-indigo-500" />
+              <SelectValue>
+                <span className="truncate">{targetLabel(project)}</span>
+              </SelectValue>
             </SelectTrigger>
             <SelectContent>
-              {(research?.lines ?? []).map((l) => (
-                <SelectItem key={l.id} value={l.id} className="text-xs">
-                  {l.title} ({l.entries.length})
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        )}
-
-        {(numericTasks.length > 0 || activeScopeTaskId !== null) && (
-          <Select
-            value={activeScopeTaskId ? String(activeScopeTaskId) : "all"}
-            onValueChange={(v) => {
-              if (!v || v === "all") setActiveScopeTaskId(null);
-              else {
-                const parsed = Number.parseInt(v, 10);
-                setActiveScopeTaskId(Number.isFinite(parsed) && parsed > 0 ? parsed : null);
-              }
-            }}
-          >
-            <SelectTrigger
-              data-testid="task-scope-select"
-              className={cn(
-                "h-7 w-auto min-w-0 max-w-[112px] shrink gap-1 px-2 text-xs xl:max-w-[148px] [&>[data-slot=select-value]]:min-w-0 [&>[data-slot=select-value]]:overflow-hidden [&>[data-slot=select-value]]:truncate",
-                activeScopeTaskId && "border-indigo-500/50 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300",
-              )}
-              aria-label={t("Call graph task scope")}
-              title={t("Switch call graph scope (full target or task subgraph)")}
-            >
-              <WaypointsIcon className="size-3 shrink-0 text-indigo-500" />
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="all" className="text-xs">
-                {t("Full graph")}
-              </SelectItem>
-              {numericTasks.map(({ task, numericId }) => (
-                <SelectItem key={task.id} value={String(numericId)} className="text-xs">
-                  <span className="font-mono">
-                    {t("Task #{id}", { id: numericId })}
+              {projects.map((p) => (
+                <SelectItem key={p.id} value={p.id} className="text-xs">
+                  <span className="truncate font-medium">{targetLabel(p)}</span>
+                  <span className="text-muted-foreground ml-2 font-mono text-[10.5px]">
+                    {shortSha(p.sha256)} · {t("{n} nodes", { n: p.node_count ?? 0 })}
                   </span>
-                  {typeof task.subgraph_node_count === "number" && (
-                    <span className="ml-1.5 font-mono text-[10.5px] text-muted-foreground tabular-nums">
-                      ({task.subgraph_node_count})
-                    </span>
-                  )}
-                  {task.name && (
-                    <span className="ml-1.5 max-w-[140px] truncate text-[10.5px] text-muted-foreground">
-                      · {task.name}
-                    </span>
-                  )}
                 </SelectItem>
               ))}
             </SelectContent>
           </Select>
-        )}
 
-        <Button
-          size="sm"
-          variant="outline"
-          className="h-7 shrink-0 gap-1 px-1.5 text-xs xl:gap-1.5 xl:px-2"
-          onClick={() => setSearchOpen(true)}
-          title={t("Global Workbench Search (Cmd/Ctrl+K)")}
-          aria-label={t("Global Workbench Search (Cmd/Ctrl+K)")}
-        >
-          <SearchIcon className="size-3.5" />
-          <kbd className="rounded bg-muted px-1 font-mono text-[10px] text-muted-foreground">⌘K</kbd>
-        </Button>
+          {(research?.lines.length ?? 0) > 0 && (
+            <Select value={activeResearchLine?.id ?? ""} onValueChange={(v) => v && setActiveLineId(v)}>
+              <SelectTrigger
+                className="h-7 w-auto min-w-[56px] max-w-[110px] shrink gap-1 overflow-hidden px-1.5 text-xs xl:max-w-[138px] xl:px-2 2xl:max-w-[155px] [&>[data-slot=select-value]]:min-w-0 [&>[data-slot=select-value]]:flex-1 [&>[data-slot=select-value]]:overflow-hidden [&>[data-slot=select-value]]:truncate"
+                aria-label={t("Active research line")}
+              >
+                <GitBranchIcon className="size-3 shrink-0 text-sky-500" />
+                <SelectValue placeholder={t("Research line")}>
+                  {activeResearchLine ? (
+                    <span className="truncate">
+                      {activeResearchLine.title} ({activeResearchLine.entries.length})
+                    </span>
+                  ) : null}
+                </SelectValue>
+              </SelectTrigger>
+              <SelectContent>
+                {(research?.lines ?? []).map((l) => (
+                  <SelectItem key={l.id} value={l.id} className="text-xs">
+                    {l.title} ({l.entries.length})
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          )}
 
-        <div className="ml-auto flex min-w-0 shrink flex-nowrap items-center gap-1 xl:gap-1.5">
+          {(numericTasks.length > 0 || activeScopeTaskId !== null) && (
+            <Select
+              value={activeScopeTaskId ? String(activeScopeTaskId) : "all"}
+              onValueChange={(v) => {
+                if (!v || v === "all") setActiveScopeTaskId(null);
+                else {
+                  const parsed = Number.parseInt(v, 10);
+                  setActiveScopeTaskId(Number.isFinite(parsed) && parsed > 0 ? parsed : null);
+                }
+              }}
+            >
+              <SelectTrigger
+                data-testid="task-scope-select"
+                className={cn(
+                  "h-7 w-auto min-w-[56px] max-w-[105px] shrink gap-1 overflow-hidden px-1.5 text-xs xl:max-w-[128px] xl:px-2 2xl:max-w-[140px] [&>[data-slot=select-value]]:min-w-0 [&>[data-slot=select-value]]:flex-1 [&>[data-slot=select-value]]:overflow-hidden [&>[data-slot=select-value]]:truncate",
+                  activeScopeTaskId && "border-indigo-500/50 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300",
+                )}
+                aria-label={t("Call graph task scope")}
+                title={t("Switch call graph scope (full target or task subgraph)")}
+              >
+                <WaypointsIcon className="size-3 shrink-0 text-indigo-500" />
+                <SelectValue>
+                  <span className="truncate">
+                    {activeScopeTaskId
+                      ? (() => {
+                          const found = numericTasks.find((x) => x.numericId === activeScopeTaskId);
+                          const base = t("Task #{id}", { id: activeScopeTaskId });
+                          return typeof found?.task.subgraph_node_count === "number"
+                            ? `${base} (${found.task.subgraph_node_count})`
+                            : base;
+                        })()
+                      : t("Full graph")}
+                  </span>
+                </SelectValue>
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all" className="text-xs">
+                  {t("Full graph")}
+                </SelectItem>
+                {numericTasks.map(({ task, numericId }) => (
+                  <SelectItem key={task.id} value={String(numericId)} className="text-xs">
+                    <span className="font-mono">
+                      {t("Task #{id}", { id: numericId })}
+                    </span>
+                    {typeof task.subgraph_node_count === "number" && (
+                      <span className="ml-1.5 font-mono text-[10.5px] text-muted-foreground tabular-nums">
+                        ({task.subgraph_node_count})
+                      </span>
+                    )}
+                    {task.name && (
+                      <span className="ml-1.5 max-w-[140px] truncate text-[10.5px] text-muted-foreground">
+                        · {task.name}
+                      </span>
+                    )}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          )}
+
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-7 shrink-0 gap-1 px-1.5 text-xs"
+            onClick={() => setSearchOpen(true)}
+            title={t("Global Workbench Search (Cmd/Ctrl+K)")}
+            aria-label={t("Global Workbench Search (Cmd/Ctrl+K)")}
+          >
+            <SearchIcon className="size-3.5" />
+            <kbd className="hidden rounded bg-muted px-1 font-mono text-[10px] text-muted-foreground xl:inline">⌘K</kbd>
+          </Button>
+        </div>
+
+        <div className="flex shrink-0 flex-nowrap items-center gap-1 xl:gap-1.5">
           {/* Compact Layout Preset Dropdown */}
           <Select value={layoutPreset} onValueChange={(v) => setLayoutPreset(v as RevlabIDELayoutPreset)}>
             <SelectTrigger
-              className="h-7 w-auto min-w-[68px] max-w-[116px] shrink-0 gap-1 px-2 text-xs"
+              className="h-7 w-auto min-w-[58px] max-w-[88px] shrink-0 gap-1 overflow-hidden px-1.5 text-xs xl:max-w-[98px] xl:px-2"
               aria-label={t("IDE layout presets")}
               title={t("IDE layout presets")}
             >
@@ -2169,7 +2275,7 @@ function ProjectWorkspace({
             devices={devices}
             project={project}
             onChange={onBindDevice}
-            className="h-7 w-auto min-w-0 max-w-[108px] shrink gap-1 px-2 text-xs xl:max-w-[152px] [&>[data-slot=select-value]]:min-w-0 [&>[data-slot=select-value]]:overflow-hidden [&>[data-slot=select-value]]:truncate"
+            className="h-7 w-auto min-w-[56px] max-w-[100px] shrink gap-1 overflow-hidden px-1.5 text-xs xl:max-w-[132px] xl:px-2 2xl:max-w-[145px] [&>[data-slot=select-value]]:min-w-0 [&>[data-slot=select-value]]:flex-1 [&>[data-slot=select-value]]:overflow-hidden [&>[data-slot=select-value]]:truncate"
           />
 
           {/* Optional subtle running task indicator */}
@@ -2177,7 +2283,7 @@ function ProjectWorkspace({
             <Link
               href={taskHref(runningId)}
               title={t("AI analysing #{id}", { id: runningId })}
-              className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-2 font-mono text-[11px] font-medium text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300"
+              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-1.5 font-mono text-[11px] font-medium text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300"
             >
               <PulseDot />
               <span>#{runningId}</span>
@@ -2185,7 +2291,7 @@ function ProjectWorkspace({
           )}
 
           {/* ONE Primary CTA in Workspace Chrome */}
-          <Button size="sm" variant="default" className="h-7 shrink-0 gap-1 px-2 text-xs xl:gap-1.5 xl:px-2.5" onClick={launch}>
+          <Button size="sm" variant="default" className="h-7 shrink-0 gap-1 px-2 text-xs xl:px-2.5" onClick={launch}>
             <SparklesIcon className="size-3.5" />
             <span>{t("Launch AI analysis")}</span>
           </Button>
@@ -2325,6 +2431,34 @@ function ProjectWorkspace({
 
         {/* Central Workspace Area */}
         <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+          {appliedPlaybook && (sub === "graph" || layoutPreset === "research" || layoutPreset === "observation") && (
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-indigo-500/30 bg-indigo-500/10 px-3 py-1.5 text-xs">
+              <div className="flex min-w-0 items-center gap-2">
+                <SparklesIcon className="size-3.5 shrink-0 text-indigo-600 dark:text-indigo-400" />
+                <span className="truncate font-medium text-foreground">
+                  {t("Switched to recommended lens for playbook “{title}”", { title: appliedPlaybook.title })}
+                </span>
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <Button
+                  size="sm"
+                  className="h-6 gap-1 bg-indigo-600 px-2 text-[11px] text-white hover:bg-indigo-600/90"
+                  onClick={() => launchPlaybookTask(appliedPlaybook)}
+                >
+                  <SparklesIcon className="size-3" />
+                  {t("Launch playbook task")}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="h-6 px-1.5 text-[11px]"
+                  onClick={() => setAppliedPlaybook(null)}
+                >
+                  {t("Dismiss")}
+                </Button>
+              </div>
+            </div>
+          )}
           {layoutPreset === "focus" && (
             <>
               {sub === "graph" && (
@@ -2359,12 +2493,15 @@ function ProjectWorkspace({
                     tools={tools}
                     tasks={tasks}
                     research={research}
+                    activeLineId={activeLineId}
+                    lastWorkSub={lastActiveWorkSub}
                     graphSignals={graphSignals}
                     onResearchGoalSaved={handleResearchGoalSaved}
                     onLaunchTask={onLaunchTask}
                     onOpenSub={(nextSub) => onSubChange(nextSub)}
                     onAddSample={onAddSample}
                     onOpenDeviceCenter={onOpenDeviceCenter}
+                    onOpenDoctor={() => onNavigateView("setup")}
                   />
                 </div>
               )}
@@ -2400,11 +2537,7 @@ function ProjectWorkspace({
                     focusSeqRequest={timelineFocusReq}
                     refreshVersion={workspaceRefreshVersion}
                     onJumpNode={jumpToGraphNode}
-                    onApplyPlaybook={(pb) => {
-                      setActiveLens(pb.recommended_lens);
-                      navigateToVisiblePanel("graph");
-                      toast.success(t("Applied playbook: {title}", { title: pb.title }));
-                    }}
+                    onApplyPlaybook={handleApplyPlaybook}
                   />
                 </div>
               )}
@@ -2494,6 +2627,7 @@ function ProjectWorkspace({
                       setDiffOverlay(diff);
                       navigateToVisiblePanel("graph");
                     }}
+                    onContinueWork={(nextSub) => navigateToVisiblePanel(nextSub)}
                   />
                 </div>
               )}
@@ -2617,11 +2751,7 @@ function ProjectWorkspace({
               focusSeqRequest={timelineFocusReq}
               refreshVersion={workspaceRefreshVersion}
               onJumpNode={jumpToGraphNode}
-              onApplyPlaybook={(pb) => {
-                setActiveLens(pb.recommended_lens);
-                navigateToVisiblePanel("graph");
-                toast.success(t("Applied playbook: {title}", { title: pb.title }));
-              }}
+              onApplyPlaybook={handleApplyPlaybook}
             />
           </div>
         )}
@@ -2780,8 +2910,12 @@ function DeviceBindSelect({
       }}
     >
       <SelectTrigger className={cn("h-8 w-56 text-xs", className)} aria-label={t("Bound device")}>
-        <SmartphoneIcon className="size-3.5" />
-        <SelectValue />
+        <SmartphoneIcon className="size-3.5 shrink-0" />
+        <SelectValue>
+          <span className="truncate">
+            {bound ? bound.name : missingBound ? project.device_id : t("No device bound")}
+          </span>
+        </SelectValue>
       </SelectTrigger>
       <SelectContent>
         <SelectItem value="none" className="text-xs">

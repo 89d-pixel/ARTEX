@@ -43,8 +43,80 @@ const FIELD_TYPES: RevlabStructField["type"][] = [
   "tlv",
 ];
 
-function defaultSizeForType(ty: RevlabStructField["type"]): number {
-  switch (ty) {
+const FIELD_TYPE_ALIASES: Record<string, string> = {
+  i8: "int8",
+  s8: "int8",
+  char: "int8",
+  u8: "uint8",
+  byte: "uint8",
+  uchar: "uint8",
+  i16: "int16",
+  s16: "int16",
+  short: "int16",
+  u16: "uint16",
+  ushort: "uint16",
+  word: "uint16",
+  i32: "int32",
+  s32: "int32",
+  int: "int32",
+  u32: "uint32",
+  uint: "uint32",
+  dword: "uint32",
+  i64: "int64",
+  s64: "int64",
+  long: "int64",
+  u64: "uint64",
+  ulong: "uint64",
+  qword: "uint64",
+  f32: "float32",
+  float: "float32",
+  f64: "float64",
+  double: "float64",
+  boolean: "bool",
+  pointer: "ptr",
+  "void*": "ptr",
+  uintptr: "ptr",
+  cstr: "cstring",
+  str: "cstring",
+  string: "cstring",
+  "char*": "cstring",
+  "byte[]": "bytes",
+  buf: "bytes",
+  buffer: "bytes",
+  pb: "protobuf",
+};
+
+function normalizeFieldType(raw: string | undefined): RevlabStructField["type"] {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return "uint32";
+  const lower = trimmed.toLowerCase();
+  if (FIELD_TYPE_ALIASES[lower]) return FIELD_TYPE_ALIASES[lower];
+  if (FIELD_TYPES.includes(lower as RevlabStructField["type"])) return lower;
+  return trimmed;
+}
+
+function defaultArchDefaults(target: RevlabTarget): { endian: "little" | "big"; pointerSize: 4 | 8 } {
+  const arch = String(target.arch ?? "").toLowerCase();
+  const isBig =
+    arch.includes("be") || arch.includes("big") || arch.includes("ppc") || arch.includes("powerpc") || arch.includes("sparc");
+  const is32 =
+    arch === "x86" ||
+    arch === "i386" ||
+    arch === "i686" ||
+    arch === "arm" ||
+    arch === "armv7" ||
+    arch === "armeabi-v7a" ||
+    arch === "mips" ||
+    arch === "mips32" ||
+    arch === "riscv32";
+  return {
+    endian: isBig ? "big" : "little",
+    pointerSize: is32 ? 4 : 8,
+  };
+}
+
+function defaultSizeForType(ty: RevlabStructField["type"], pointerSize: 4 | 8 = 8): number {
+  switch (normalizeFieldType(ty)) {
     case "int8":
     case "uint8":
     case "bool":
@@ -56,10 +128,11 @@ function defaultSizeForType(ty: RevlabStructField["type"]): number {
     case "uint32":
     case "float32":
       return 4;
+    case "ptr":
+      return pointerSize;
     case "int64":
     case "uint64":
     case "float64":
-    case "ptr":
       return 8;
     default:
       return 16;
@@ -139,6 +212,8 @@ function computeDecodeSnapshotKey(opts: {
   name: string;
   baseAddr: string;
   protocolHint: string;
+  endian: "little" | "big";
+  pointerSize: 4 | 8;
   fields: RevlabStructField[];
   hexInput: string;
 }): string {
@@ -151,11 +226,14 @@ export function StructInspectorPanel({
   focusRequest = null,
   refreshVersion = 0,
 }: StructInspectorPanelProps) {
+  const archDefaults = React.useMemo(() => defaultArchDefaults(target), [target.arch]);
   const [structs, setStructs] = React.useState<RevlabStructRecord[]>([]);
   const [activeId, setActiveId] = React.useState<string>("");
   const [name, setName] = React.useState("");
   const [baseAddr, setBaseAddr] = React.useState("");
   const [protocolHint, setProtocolHint] = React.useState("");
+  const [endian, setEndian] = React.useState<"little" | "big">(archDefaults.endian);
+  const [pointerSize, setPointerSize] = React.useState<4 | 8>(archDefaults.pointerSize);
   const [fields, setFields] = React.useState<RevlabStructField[]>([]);
   const [hexInput, setHexInput] = React.useState("");
   const [isTemplateCopy, setIsTemplateCopy] = React.useState(false);
@@ -182,8 +260,8 @@ export function StructInspectorPanel({
   const highlightTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const currentSnapshotKey = React.useMemo(
-    () => computeDecodeSnapshotKey({ activeId, name, baseAddr, protocolHint, fields, hexInput }),
-    [activeId, name, baseAddr, protocolHint, fields, hexInput],
+    () => computeDecodeSnapshotKey({ activeId, name, baseAddr, protocolHint, endian, pointerSize, fields, hexInput }),
+    [activeId, name, baseAddr, protocolHint, endian, pointerSize, fields, hexInput],
   );
   const isDecodeStale = Boolean(decoded) && decodedSnapshotKey !== currentSnapshotKey;
 
@@ -194,27 +272,43 @@ export function StructInspectorPanel({
     setName("");
     setBaseAddr("");
     setProtocolHint("");
+    setEndian(archDefaults.endian);
+    setPointerSize(archDefaults.pointerSize);
     setFields([]);
     setHexInput("");
     setIsTemplateCopy(false);
     setDecoded(null);
     setDecodedSnapshotKey("");
     setHighlightedFieldOffset(null);
-  }, []);
+  }, [archDefaults.endian, archDefaults.pointerSize]);
 
-  const selectStruct = React.useCallback((s: RevlabStructRecord) => {
-    draftSessionSeqRef.current += 1;
-    activeIdRef.current = s.id;
-    setActiveId(s.id);
-    setName(s.name);
-    setBaseAddr(s.base_addr || "0x0");
-    setProtocolHint(s.protocol_hint || "binary");
-    setFields(s.fields.length ? s.fields : []);
-    setIsTemplateCopy(false);
-    setDecoded(null);
-    setDecodedSnapshotKey("");
-    setHighlightedFieldOffset(null);
-  }, []);
+  const selectStruct = React.useCallback(
+    (s: RevlabStructRecord) => {
+      draftSessionSeqRef.current += 1;
+      activeIdRef.current = s.id;
+      setActiveId(s.id);
+      setName(s.name);
+      setBaseAddr(s.base_addr || "0x0");
+      setProtocolHint(s.protocol_hint || "binary");
+      const structEndian = s.endian ?? s.fields.find((f) => f.endian)?.endian ?? archDefaults.endian;
+      const structPtrSize: 4 | 8 = s.pointer_size === 4 ? 4 : s.pointer_size === 8 ? 8 : archDefaults.pointerSize;
+      setEndian(structEndian);
+      setPointerSize(structPtrSize);
+      setFields(
+        s.fields.length
+          ? s.fields.map((f) => ({
+              ...f,
+              type: normalizeFieldType(f.type),
+            }))
+          : [],
+      );
+      setIsTemplateCopy(false);
+      setDecoded(null);
+      setDecodedSnapshotKey("");
+      setHighlightedFieldOffset(null);
+    },
+    [archDefaults.endian, archDefaults.pointerSize],
+  );
 
   const applyTemplate = React.useCallback((presetId: string) => {
     const tpl = PROTOCOL_TEMPLATES.find((item) => item.id === presetId);
@@ -348,12 +442,19 @@ export function StructInspectorPanel({
     const reqActiveId = activeId;
     setBusy(true);
     try {
+      const normalizedFields = fields.map((f) => ({
+        ...f,
+        type: normalizeFieldType(f.type),
+        endian: f.endian ?? endian,
+      }));
       const saved = await upsertTargetStruct(reqTargetId, {
         id: reqActiveId || undefined,
         name: trimmedName,
         base_addr: baseAddr.trim(),
         protocol_hint: protocolHint.trim(),
-        fields,
+        endian,
+        pointer_size: pointerSize,
+        fields: normalizedFields,
       });
       if (reqTargetId === activeTargetIdRef.current) {
         setStructs((prev) => {
@@ -401,20 +502,38 @@ export function StructInspectorPanel({
     const reqName = name;
     const reqBaseAddr = baseAddr;
     const reqProtocolHint = protocolHint;
-    const reqFields = fields;
+    const reqEndian = endian;
+    const reqPointerSize = pointerSize;
+    const reqFields = fields.map((f) => ({
+      ...f,
+      type: normalizeFieldType(f.type),
+      endian: f.endian ?? reqEndian,
+    }));
     const reqHexInput = hexInput;
     setBusy(true);
     try {
       const res = await decodeTargetStruct(reqTargetId, {
-        struct_def: { id: reqActiveId || "draft", name: reqName || "DraftStruct", base_addr: reqBaseAddr, fields: reqFields },
+        struct_def: {
+          id: reqActiveId || "draft",
+          name: reqName || "DraftStruct",
+          base_addr: reqBaseAddr,
+          endian: reqEndian,
+          pointer_size: reqPointerSize,
+          fields: reqFields,
+        },
         hex: reqHexInput,
+        endian: reqEndian,
+        pointer_size: reqPointerSize,
         auto_infer: autoInfer,
       });
       if (reqTargetId !== activeTargetIdRef.current || reqSessionSeq !== draftSessionSeqRef.current) return;
-      const nextFields = autoInfer && res.struct_def?.fields?.length ? res.struct_def.fields : reqFields;
+      const inferredFields =
+        autoInfer && res.struct_def?.fields?.length
+          ? res.struct_def.fields.map((f) => ({ ...f, type: normalizeFieldType(f.type) }))
+          : reqFields;
       if (autoInfer && res.struct_def?.fields?.length) {
-        setFields(res.struct_def.fields);
-        toast.success(t("Auto-inferred {count} fields from hex", { count: res.struct_def.fields.length }));
+        setFields(inferredFields);
+        toast.success(t("Auto-inferred {count} fields from hex", { count: inferredFields.length }));
       }
       setDecoded(res);
       setDecodedSnapshotKey(
@@ -423,7 +542,9 @@ export function StructInspectorPanel({
           name: reqName,
           baseAddr: reqBaseAddr,
           protocolHint: reqProtocolHint,
-          fields: nextFields,
+          endian: reqEndian,
+          pointerSize: reqPointerSize,
+          fields: inferredFields,
           hexInput: reqHexInput,
         }),
       );
@@ -444,7 +565,7 @@ export function StructInspectorPanel({
     }, 0);
     setFields((prev) => [
       ...prev,
-      { offset: nextOffset, name: `field_${nextOffset.toString(16)}`, type: "uint32", size: 4, endian: "little" },
+      { offset: nextOffset, name: `field_${nextOffset.toString(16)}`, type: "uint32", size: 4, endian },
     ]);
   };
 
@@ -581,6 +702,32 @@ export function StructInspectorPanel({
             placeholder="binary / protobuf / tlv"
             className="h-8 w-full min-w-0 text-xs"
           />
+          <select
+            aria-label={t("Byte order")}
+            value={endian}
+            onChange={(e) => {
+              const next = e.target.value as "little" | "big";
+              setEndian(next);
+              setFields((prev) => prev.map((it) => ({ ...it, endian: next })));
+            }}
+            className="h-8 w-full min-w-0 rounded-md border border-input bg-background px-2 text-xs"
+          >
+            <option value="little">{t("Endian: Little (LE)")}</option>
+            <option value="big">{t("Endian: Big (BE)")}</option>
+          </select>
+          <select
+            aria-label={t("Pointer width")}
+            value={String(pointerSize)}
+            onChange={(e) => {
+              const next: 4 | 8 = e.target.value === "4" ? 4 : 8;
+              setPointerSize(next);
+              setFields((prev) => prev.map((it) => (it.type === "ptr" ? { ...it, size: next } : it)));
+            }}
+            className="h-8 w-full min-w-0 rounded-md border border-input bg-background px-2 text-xs"
+          >
+            <option value="8">{t("Pointer: 64-bit (8B)")}</option>
+            <option value="4">{t("Pointer: 32-bit (4B)")}</option>
+          </select>
         </div>
 
         <div ref={fieldsContainerRef} className="min-w-0 space-y-2">
@@ -614,11 +761,11 @@ export function StructInspectorPanel({
                   placeholder={t("Field name")}
                 />
                 <select
-                  value={f.type}
+                  value={normalizeFieldType(f.type)}
                   onChange={(e) => {
                     const ty = e.target.value as RevlabStructField["type"];
                     setFields((prev) =>
-                      prev.map((it, i) => (i === idx ? { ...it, type: ty, size: defaultSizeForType(ty) } : it)),
+                      prev.map((it, i) => (i === idx ? { ...it, type: ty, size: defaultSizeForType(ty, pointerSize) } : it)),
                     );
                   }}
                   className={
@@ -627,6 +774,9 @@ export function StructInspectorPanel({
                       : "col-span-4 h-7 w-full min-w-0 rounded-md border border-input bg-background px-1.5 text-[11px] 2xl:col-span-3"
                   }
                 >
+                  {!FIELD_TYPES.includes(normalizeFieldType(f.type)) && (
+                    <option value={normalizeFieldType(f.type)}>{normalizeFieldType(f.type)}</option>
+                  )}
                   {FIELD_TYPES.map((ty) => (
                     <option key={ty} value={ty}>
                       {ty}

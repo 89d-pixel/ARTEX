@@ -29,6 +29,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+import zlib
 from pathlib import Path
 from typing import Any, Callable
 
@@ -423,20 +424,60 @@ SHA256_IV_LE = struct.pack(
 )
 SHA256_K_BE = struct.pack(">4I", 0x428A2F98, 0x71374491, 0xB5C0FBCF, 0xE9B5DBA5)
 SHA256_K_LE = struct.pack("<4I", 0x428A2F98, 0x71374491, 0xB5C0FBCF, 0xE9B5DBA5)
+SHA512_IV_BE = struct.pack(
+    ">4Q",
+    0x6A09E667F3BCC908,
+    0xBB67AE8584CAA73B,
+    0x3C6EF372FE94F82B,
+    0xA54FF53A5F1D36F1,
+)
+SHA512_IV_LE = struct.pack(
+    "<4Q",
+    0x6A09E667F3BCC908,
+    0xBB67AE8584CAA73B,
+    0x3C6EF372FE94F82B,
+    0xA54FF53A5F1D36F1,
+)
 MD5_SHA1_IV_LE = struct.pack("<4I", 0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476)
 MD5_SHA1_IV_BE = struct.pack(">4I", 0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476)
+SHA1_IV_LE = struct.pack("<5I", 0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0)
+SHA1_IV_BE = struct.pack(">5I", 0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0)
+MD5_SINE_LE = struct.pack("<4I", 0xD76AA478, 0xE8C7B756, 0x242070DB, 0xC1BDCEEE)
+MD5_SINE_BE = struct.pack(">4I", 0xD76AA478, 0xE8C7B756, 0x242070DB, 0xC1BDCEEE)
+SM3_IV_BE = struct.pack(
+    ">8I",
+    0x7380166F, 0x4914B2B9, 0x172442D7, 0xDA8A0600,
+    0xA96F30BC, 0x163138AA, 0xE38DEE4D, 0xB0FB0E4E,
+)
+SM3_IV_LE = struct.pack(
+    "<8I",
+    0x7380166F, 0x4914B2B9, 0x172442D7, 0xDA8A0600,
+    0xA96F30BC, 0x163138AA, 0xE38DEE4D, 0xB0FB0E4E,
+)
+TEA_DELTA_LE = struct.pack("<I", 0x9E3779B9)
+TEA_DELTA_BE = struct.pack(">I", 0x9E3779B9)
 CRC32_TABLE_LE = struct.pack("<4I", 0x00000000, 0x77073096, 0xEE0E612C, 0x990951BA)
 
 CRYPTO_SIGNATURES: list[tuple[str, bytes, str]] = [
     ("AES_SBOX", AES_SBOX_PREFIX, "AES forward S-Box (16B prefix)"),
     ("AES_INV_SBOX", AES_INV_SBOX_PREFIX, "AES inverse S-Box (16B prefix)"),
     ("SM4_SBOX", SM4_SBOX_PREFIX, "SM4 S-Box (16B prefix)"),
+    ("SM3_IV_BE", SM3_IV_BE, "SM3 initial hash state IV (big-endian)"),
+    ("SM3_IV_LE", SM3_IV_LE, "SM3 initial hash state IV (little-endian)"),
     ("SHA256_IV_BE", SHA256_IV_BE, "SHA-256 initial hash values (big-endian)"),
     ("SHA256_IV_LE", SHA256_IV_LE, "SHA-256 initial hash values (little-endian)"),
     ("SHA256_K_BE", SHA256_K_BE, "SHA-256 round constants K[0..3] (big-endian)"),
     ("SHA256_K_LE", SHA256_K_LE, "SHA-256 round constants K[0..3] (little-endian)"),
+    ("SHA512_IV_BE", SHA512_IV_BE, "SHA-512 initial hash values (big-endian)"),
+    ("SHA512_IV_LE", SHA512_IV_LE, "SHA-512 initial hash values (little-endian)"),
+    ("SHA1_IV_LE", SHA1_IV_LE, "SHA-1 5-word initial hash state (little-endian)"),
+    ("SHA1_IV_BE", SHA1_IV_BE, "SHA-1 5-word initial hash state (big-endian)"),
     ("MD5_SHA1_IV_LE", MD5_SHA1_IV_LE, "MD5/SHA-1 initial state (little-endian)"),
     ("MD5_SHA1_IV_BE", MD5_SHA1_IV_BE, "MD5/SHA-1 initial state (big-endian)"),
+    ("MD5_SINE_TABLE_LE", MD5_SINE_LE, "MD5 sine T-table prefix (little-endian)"),
+    ("MD5_SINE_TABLE_BE", MD5_SINE_BE, "MD5 sine T-table prefix (big-endian)"),
+    ("TEA_XTEA_XXTEA_DELTA_LE", TEA_DELTA_LE, "TEA/XTEA/XXTEA golden ratio delta 0x9e3779b9 (little-endian)"),
+    ("TEA_XTEA_XXTEA_DELTA_BE", TEA_DELTA_BE, "TEA/XTEA/XXTEA golden ratio delta 0x9e3779b9 (big-endian)"),
     ("CHACHA20_SIGMA", b"expand 32-byte k", "ChaCha20/Salsa20 256-bit constant"),
     ("CHACHA20_TAU", b"expand 16-byte k", "ChaCha20/Salsa20 128-bit constant"),
     (
@@ -455,7 +496,79 @@ CRYPTO_SIGNATURES: list[tuple[str, bytes, str]] = [
 RC4_IDENTITY_SEQ = bytes(range(256))
 
 
-def scan_crypto_constants(data: bytes) -> list[dict[str, Any]]:
+def _map_file_offset_to_section(
+    offset: int, parsed_binary: dict[str, Any] | None
+) -> dict[str, Any]:
+    loc: dict[str, Any] = {"file_offset": hex(offset)}
+    if not parsed_binary:
+        return loc
+    fmt = parsed_binary.get("format", "")
+    sections = parsed_binary.get("sections") or []
+    image_base_raw = parsed_binary.get("image_base")
+    image_base = int(image_base_raw, 16) if isinstance(image_base_raw, str) else 0
+
+    for sec in sections:
+        try:
+            sec_off = int(str(sec.get("offset", "0")), 0)
+            sec_size = int(sec.get("size", 0))
+            sec_vaddr = int(str(sec.get("vaddr", "0")), 0)
+        except (TypeError, ValueError):
+            continue
+        if sec_size > 0 and sec_off <= offset < sec_off + sec_size:
+            delta = offset - sec_off
+            loc["section"] = sec.get("name") or ""
+            if fmt == "PE":
+                rva = sec_vaddr + delta
+                loc["rva"] = hex(rva)
+                if image_base:
+                    loc["va"] = hex(image_base + rva)
+                else:
+                    loc["va"] = hex(rva)
+            else:
+                loc["va"] = hex(sec_vaddr + delta)
+            break
+    return loc
+
+
+def _scan_zlib_gzip_offsets(data: bytes, max_hits: int = 5) -> tuple[list[int], list[int]]:
+    zlib_offsets: list[int] = []
+    gzip_offsets: list[int] = []
+
+    # Validated Zlib streams (CMF=0x78 with valid FLG: 0x01, 0x5E, 0x9C, 0xDA)
+    for magic in (b"\x78\x9c", b"\x78\xda", b"\x78\x01", b"\x78\x5e"):
+        start = 0
+        while len(zlib_offsets) < max_hits:
+            idx = data.find(magic, start)
+            if idx == -1:
+                break
+            start = idx + 1
+            if idx + 6 > len(data):
+                break
+            try:
+                dec = zlib.decompressobj()
+                out = dec.decompress(data[idx : idx + 256], 32)
+                if out or dec.eof:
+                    zlib_offsets.append(idx)
+            except zlib.error:
+                continue
+
+    # Gzip header (1F 8B 08 + reserved FLG bits 5..7 must be 0)
+    start = 0
+    while len(gzip_offsets) < max_hits:
+        idx = data.find(b"\x1f\x8b\x08", start)
+        if idx == -1:
+            break
+        start = idx + 1
+        if idx + 10 <= len(data) and (data[idx + 3] & 0xE0) == 0:
+            gzip_offsets.append(idx)
+
+    zlib_offsets.sort()
+    return zlib_offsets[:max_hits], gzip_offsets[:max_hits]
+
+
+def scan_crypto_constants(
+    data: bytes, parsed_binary: dict[str, Any] | None = None
+) -> list[dict[str, Any]]:
     hits: list[dict[str, Any]] = []
     for name, pattern, description in CRYPTO_SIGNATURES:
         offsets: list[int] = []
@@ -472,6 +585,9 @@ def scan_crypto_constants(data: bytes) -> list[dict[str, Any]]:
                     "algorithm": name,
                     "description": description,
                     "offsets": [hex(o) for o in offsets],
+                    "locations": [
+                        _map_file_offset_to_section(o, parsed_binary) for o in offsets
+                    ],
                     "count_sampled": len(offsets),
                 }
             )
@@ -483,10 +599,284 @@ def scan_crypto_constants(data: bytes) -> list[dict[str, Any]]:
                 "algorithm": "RC4_IDENTITY_SBOX",
                 "description": "RC4 0x00..0xFF identity permutation table",
                 "offsets": [hex(rc4_idx)],
+                "locations": [_map_file_offset_to_section(rc4_idx, parsed_binary)],
                 "count_sampled": 1,
             }
         )
+    # Zlib / Gzip compression stream headers (validated to avoid false positives)
+    zlib_offs, gzip_offs = _scan_zlib_gzip_offsets(data)
+    if zlib_offs:
+        hits.append(
+            {
+                "algorithm": "ZLIB_STREAM",
+                "description": "Validated Zlib/RFC1950 compressed stream header",
+                "offsets": [hex(o) for o in zlib_offs],
+                "locations": [
+                    _map_file_offset_to_section(o, parsed_binary) for o in zlib_offs
+                ],
+                "count_sampled": len(zlib_offs),
+            }
+        )
+    if gzip_offs:
+        hits.append(
+            {
+                "algorithm": "GZIP_HEADER",
+                "description": "Gzip/RFC1952 compressed stream header (1f 8b 08)",
+                "offsets": [hex(o) for o in gzip_offs],
+                "locations": [
+                    _map_file_offset_to_section(o, parsed_binary) for o in gzip_offs
+                ],
+                "count_sampled": len(gzip_offs),
+            }
+        )
     return hits
+
+
+# Data-driven multi-platform packer, obfuscator, and runtime/framework registry.
+BINARY_SIGNATURE_REGISTRY: list[dict[str, Any]] = [
+    # Commercial Packers & Protectors
+    {
+        "id": "bangcle_secneo",
+        "name": "Bangcle/SecNeo",
+        "category": "packer",
+        "platforms": ["android"],
+        "markers": [b"libsecmain", b"libdexhelper", b"libsecexe", b"SecNeo", b"com.secneo."],
+        "sections": [".secneo"],
+    },
+    {
+        "id": "ijiami",
+        "name": "Ijiami",
+        "category": "packer",
+        "platforms": ["android"],
+        "markers": [b"libexec.so", b"libexecmain.so", b"ijiami", b"libijm", b"com.shell.SuperApplication"],
+        "sections": [".ijiami"],
+    },
+    {
+        "id": "jiagu_360",
+        "name": "360 Jiagu",
+        "category": "packer",
+        "platforms": ["android"],
+        "markers": [b"libjiagu", b"libprotectClass", b"com.stub.StubApp", b"qihoo.util"],
+        "sections": [".jiagu"],
+    },
+    {
+        "id": "tencent_legu",
+        "name": "Tencent Legu",
+        "category": "packer",
+        "platforms": ["android"],
+        "markers": [b"libshella", b"libtup", b"libshell-super", b"com.tencent.StubShell", b"tx_shell"],
+        "sections": [".legu"],
+    },
+    {
+        "id": "yidun",
+        "name": "NetEase Yidun",
+        "category": "packer",
+        "platforms": ["android", "ios"],
+        "markers": [b"libnesec", b"libyidun", b"com.netease.nis", b"yidun_"],
+        "sections": [".nesec", ".yidun"],
+    },
+    {
+        "id": "upx",
+        "name": "UPX",
+        "category": "packer",
+        "platforms": ["linux", "windows", "macos", "android"],
+        "markers": [b"UPX!", b"UPX0", b"UPX1"],
+        "sections": ["upx0", "upx1", ".upx0", ".upx1"],
+    },
+    {
+        "id": "vmprotect",
+        "name": "VMProtect",
+        "category": "packer",
+        "platforms": ["windows", "linux", "macos"],
+        "markers": [b"VMProtect", b".vmp0", b".vmp1"],
+        "sections": [".vmp0", ".vmp1", ".vmp2", "vmp0", "vmp1"],
+    },
+    {
+        "id": "themida_winlicense",
+        "name": "Themida/WinLicense",
+        "category": "packer",
+        "platforms": ["windows"],
+        "markers": [b"Themida", b"WinLicense", b"Oreans"],
+        "sections": [".themida", ".winlice"],
+    },
+    {
+        "id": "dexprotector",
+        "name": "DexProtector",
+        "category": "packer",
+        "platforms": ["android"],
+        "markers": [b"DexProtector", b"libdvm-dexprotector", b"dp.arm"],
+        "sections": [".dexprot"],
+    },
+    # Obfuscators
+    {
+        "id": "ollvm",
+        "name": "OLLVM",
+        "category": "obfuscator",
+        "platforms": ["android", "linux", "ios", "macos", "windows"],
+        "markers": [b"ollvm", b"obfuscator-llvm", b"Obfuscator-LLVM"],
+        "sections": [".ollvm"],
+    },
+    {
+        "id": "hikari",
+        "name": "Hikari",
+        "category": "obfuscator",
+        "platforms": ["ios", "macos", "android", "linux"],
+        "markers": [b"Hikari", b"libHikari", b"hikari_"],
+        "sections": [".hikari"],
+    },
+    {
+        "id": "r8_proguard",
+        "name": "R8/ProGuard",
+        "category": "obfuscator",
+        "platforms": ["android"],
+        "markers": [b"com.android.tools.r8", b"R8_marker", b"proguard"],
+        "sections": [],
+    },
+    # Runtimes & Cross-Platform Frameworks
+    {
+        "id": "unity_il2cpp",
+        "name": "Unity IL2CPP",
+        "category": "runtime",
+        "platforms": ["android", "ios", "windows", "macos", "linux"],
+        "markers": [b"libil2cpp", b"il2cpp_init", b"il2cpp_domain_get", b"GameAssembly", b"UnityFramework", b"global-metadata.dat"],
+        "sections": ["il2cpp"],
+    },
+    {
+        "id": "flutter_dart",
+        "name": "Flutter Dart",
+        "category": "runtime",
+        "platforms": ["android", "ios", "windows", "macos", "linux"],
+        "markers": [b"_kDartVmSnapshotData", b"_kDartVmSnapshotInstructions", b"_kDartIsolateSnapshotData", b"libflutter"],
+        "sections": [],
+    },
+    {
+        "id": "react_native_hermes",
+        "name": "React Native Hermes",
+        "category": "runtime",
+        "platforms": ["android", "ios"],
+        "markers": [b"libhermes", b"HermesRuntime", b"Facebook.Hermes", b"index.android.bundle", b"\xc6\x1f\xbc\x03\xc1\x03\x19\x1f"],
+        "sections": [],
+    },
+    {
+        "id": "electron",
+        "name": "Electron",
+        "category": "runtime",
+        "platforms": ["windows", "macos", "linux"],
+        "markers": [b"ELECTRON_RUN_AS_NODE", b"electron.asar", b"node_modules/electron", b"Electron Framework"],
+        "sections": [],
+    },
+    {
+        "id": "dotnet",
+        "name": ".NET CLR",
+        "category": "runtime",
+        "platforms": ["windows", "linux", "macos"],
+        "markers": [b"mscoree.dll", b"_CorExeMain", b"_CorDllMain", b"BSJB", b"System.Runtime"],
+        "sections": [],
+    },
+    {
+        "id": "golang",
+        "name": "Go",
+        "category": "runtime",
+        "platforms": ["linux", "windows", "macos", "android", "ios"],
+        "markers": [b"Go build ID:", b"runtime.main", b"go.buildid"],
+        "sections": [".gopclntab", "__gopclntab", ".go.buildinfo"],
+    },
+    {
+        "id": "rust",
+        "name": "Rust",
+        "category": "runtime",
+        "platforms": ["linux", "windows", "macos", "android", "ios"],
+        "markers": [b"rust_begin_unwind", b"core::panicking", b"rustc/"],
+        "sections": [".rustc"],
+    },
+    {
+        "id": "swift",
+        "name": "Swift",
+        "category": "runtime",
+        "platforms": ["ios", "macos", "linux"],
+        "markers": [b"_swift_stdlib_", b"libswiftCore", b"Swift._"],
+        "sections": ["__swift5_types", "__swift5_proto", "__swift5_reflstr"],
+    },
+    {
+        "id": "objc",
+        "name": "Objective-C",
+        "category": "runtime",
+        "platforms": ["ios", "macos"],
+        "markers": [b"objc_msgSend", b"__objc_methname", b"__objc_classlist"],
+        "sections": ["__objc_methname", "__objc_classlist", "__objc_selrefs"],
+    },
+    {
+        "id": "pyinstaller",
+        "name": "PyInstaller",
+        "category": "runtime",
+        "platforms": ["windows", "linux", "macos"],
+        "markers": [b"MEI\x0c\x0b\x0a\x0b\x0e", b"pyi-runtime-tmpdir", b"PYZ\x00", b"_MEIPASS"],
+        "sections": [],
+    },
+    {
+        "id": "android_jni",
+        "name": "Android JNI",
+        "category": "runtime",
+        "platforms": ["android"],
+        "markers": [b"JNI_OnLoad", b"RegisterNatives"],
+        "sections": [],
+    },
+]
+
+
+def scan_binary_signatures(
+    data: bytes, sections: list[dict[str, Any]]
+) -> dict[str, Any]:
+    sec_names_lower = [str(s.get("name", "")).lower() for s in sections]
+    hits: list[dict[str, Any]] = []
+    packers: list[str] = []
+    obfuscators: list[str] = []
+    runtimes: list[str] = []
+    marker_strings: list[str] = []
+    seen_markers: set[str] = set()
+
+    for entry in BINARY_SIGNATURE_REGISTRY:
+        matched_markers: list[str] = []
+        matched_sections: list[str] = []
+        for m in entry.get("markers", []):
+            if m in data:
+                label = m.decode("ascii", errors="replace") if m.isascii() else m.hex()
+                matched_markers.append(label)
+                if label not in seen_markers:
+                    seen_markers.add(label)
+                    marker_strings.append(label)
+        for sec_pat in entry.get("sections", []):
+            for idx, sn in enumerate(sec_names_lower):
+                if sec_pat in sn:
+                    orig = str(sections[idx].get("name", ""))
+                    if orig not in matched_sections:
+                        matched_sections.append(orig)
+        if matched_markers or matched_sections:
+            hits.append(
+                {
+                    "id": entry["id"],
+                    "name": entry["name"],
+                    "category": entry["category"],
+                    "platforms": entry.get("platforms", []),
+                    "matched_markers": matched_markers,
+                    "matched_sections": matched_sections,
+                }
+            )
+            cat = entry["category"]
+            if cat == "packer":
+                packers.append(entry["name"])
+            elif cat == "obfuscator":
+                obfuscators.append(entry["name"])
+            elif cat == "runtime":
+                runtimes.append(entry["name"])
+
+    return {
+        "signatures": hits,
+        "detected_packers": packers,
+        "detected_obfuscators": obfuscators,
+        "detected_runtimes": runtimes,
+        "marker_strings": marker_strings,
+    }
 
 
 OBFUSCATOR_SECTION_PATTERNS: list[tuple[str, str]] = [
@@ -633,6 +1023,11 @@ def _parse_pe(data: bytes) -> dict[str, Any]:
     pe_magic = struct.unpack_from("<H", data, opt_off)[0] if opt_off + 2 <= len(data) else 0
     bits = 64 if pe_magic == 0x20B else (32 if pe_magic == 0x10B else 0)
     entry_rva = struct.unpack_from("<I", data, opt_off + 16)[0] if opt_off + 20 <= len(data) else 0
+    image_base = 0
+    if pe_magic == 0x20B and opt_off + 32 <= len(data):
+        image_base = struct.unpack_from("<Q", data, opt_off + 24)[0]
+    elif pe_magic == 0x10B and opt_off + 32 <= len(data):
+        image_base = struct.unpack_from("<I", data, opt_off + 28)[0]
 
     sec_table_off = opt_off + opt_hdr_size
     sections: list[dict[str, Any]] = []
@@ -664,6 +1059,7 @@ def _parse_pe(data: bytes) -> dict[str, Any]:
         "arch": machine_map.get(machine, hex(machine)),
         "timestamp": timestamp,
         "characteristics": hex(characteristics),
+        "image_base": hex(image_base) if image_base else None,
         "entry_point_rva": hex(entry_rva),
         "sections": sections,
     }
@@ -1197,6 +1593,8 @@ def tool_binary_info(args: dict[str, Any]) -> dict[str, Any]:
 
     sections = parsed.get("sections", [])
     obfuscation_indicators: list[dict[str, Any]] = []
+    high_entropy_sections: list[dict[str, Any]] = []
+    max_sec_entropy = 0.0
     for sec in sections:
         sname = str(sec.get("name", "")).lower()
         for pat, label in OBFUSCATOR_SECTION_PATTERNS:
@@ -1204,21 +1602,25 @@ def tool_binary_info(args: dict[str, Any]) -> dict[str, Any]:
                 obfuscation_indicators.append(
                     {"kind": "section_name", "section": sec.get("name"), "detector": label}
                 )
-        if isinstance(sec.get("entropy"), (int, float)) and sec["entropy"] >= 7.2 and sec.get("size", 0) >= 1024:
-            obfuscation_indicators.append(
-                {
-                    "kind": "high_entropy_section",
-                    "section": sec.get("name"),
-                    "entropy": sec["entropy"],
-                    "note": "Possibly packed, encrypted, or compressed",
-                }
-            )
+        ent = sec.get("entropy")
+        if isinstance(ent, (int, float)):
+            if ent > max_sec_entropy:
+                max_sec_entropy = float(ent)
+            if ent >= 7.2 and sec.get("size", 0) >= 1024:
+                high_entropy_sections.append(
+                    {"section": sec.get("name"), "entropy": ent, "size": sec.get("size", 0)}
+                )
+                obfuscation_indicators.append(
+                    {
+                        "kind": "high_entropy_section",
+                        "section": sec.get("name"),
+                        "entropy": ent,
+                        "note": "Possibly packed, encrypted, or compressed",
+                    }
+                )
 
-    # Check common runtime/JNI/OLLVM/VMP marker strings
-    marker_hits: list[str] = []
-    for marker in (b"JNI_OnLoad", b"RegisterNatives", b"VMProtect", b"ollvm", b"libil2cpp", b"_kDartVmSnapshotData"):
-        if marker in data:
-            marker_hits.append(marker.decode("ascii"))
+    # Data-driven multi-platform packer / obfuscator / runtime signature scan
+    sig_scan = scan_binary_signatures(data, sections)
 
     # Enrich imports/exports with optional LIEF when available
     imports: list[str] = []
@@ -1244,12 +1646,21 @@ def tool_binary_info(args: dict[str, Any]) -> dict[str, Any]:
         "size_bytes": size,
         "truncated_read": truncated,
         "overall_entropy": shannon_entropy(data[: 8 * 1024 * 1024]),
+        "section_entropy_summary": {
+            "section_count": len(sections),
+            "max_entropy": round(max_sec_entropy, 4),
+            "high_entropy_sections": high_entropy_sections,
+        },
         "binary": parsed,
         "imports": imports,
         "exports": exports,
-        "crypto_constants": scan_crypto_constants(data) if scan_crypto else [],
+        "crypto_constants": scan_crypto_constants(data, parsed_binary=parsed) if scan_crypto else [],
         "obfuscation_indicators": obfuscation_indicators,
-        "marker_strings": marker_hits,
+        "signatures": sig_scan["signatures"],
+        "detected_packers": sig_scan["detected_packers"],
+        "detected_obfuscators": sig_scan["detected_obfuscators"],
+        "detected_runtimes": sig_scan["detected_runtimes"],
+        "marker_strings": sig_scan["marker_strings"],
         "lief": lief_status,
     }
 
@@ -1953,6 +2364,19 @@ def tool_deobf_symbolic(args: dict[str, Any]) -> dict[str, Any]:
 UNITY_METADATA_MAGIC = 0xFAB11BAF
 
 
+def _collect_persisted_files(root: Path, max_files: int = 200) -> list[str]:
+    if not root.is_dir():
+        return []
+    out: list[str] = []
+    for p in sorted(root.rglob("*")):
+        if p.is_symlink() or not p.is_file():
+            continue
+        out.append(rel_to_workspace(p))
+        if len(out) >= max_files:
+            break
+    return out
+
+
 def tool_unpack_framework(args: dict[str, Any]) -> dict[str, Any]:
     path = resolve_workspace_path(args.get("path", ""), must_exist=True)
     framework = str(args.get("framework") or "auto").lower()
@@ -1967,26 +2391,41 @@ def tool_unpack_framework(args: dict[str, Any]) -> dict[str, Any]:
 
     if framework == "auto":
         lower_name = path.name.lower()
+        lower_posix = path.as_posix().lower()
         if (
             "libapp" in lower_name
+            or lower_posix.endswith("app.framework/app")
             or b"_kDartVmSnapshotInstructions" in data
             or b"_kDartIsolateSnapshotData" in data
+            or b"_kDartVmSnapshotData" in data
         ):
             framework = "flutter"
         elif (
             "il2cpp" in lower_name
+            or lower_name == "gameassembly.dll"
+            or lower_name == "unityframework"
+            or lower_posix.endswith("unityframework.framework/unityframework")
             or "global-metadata" in lower_name
+            or b"il2cpp_init" in data
+            or b"il2cpp_domain_get" in data
             or (len(data) >= 4 and struct.unpack_from("<I", data, 0)[0] == UNITY_METADATA_MAGIC)
         ):
             framework = "unity"
         else:
             framework = "unknown"
 
+    persist_root = resolve_workspace_path(
+        f".revlab-unpacked/{digest[:16]}", must_exist=False, allow_dir=True
+    )
+    persist_root.mkdir(parents=True, exist_ok=True)
+
     result: dict[str, Any] = {
         "path": rel_to_workspace(path),
         "sha256": digest,
         "size_bytes": size,
         "detected_framework": framework,
+        "output_dir": rel_to_workspace(persist_root),
+        "persisted_artifacts": [],
         "metadata": {},
         "symbols_sample": [],
         "external_tool": {},
@@ -2001,12 +2440,14 @@ def tool_unpack_framework(args: dict[str, Any]) -> dict[str, Any]:
             "dart_version_hint": dart_ver_m.group(1).decode("ascii", errors="replace") if dart_ver_m else None,
         }
         blutter_bin = shutil.which("blutter") or shutil.which("blutter.py")
+        out_dir = persist_root / "blutter"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        result["output_dir"] = rel_to_workspace(out_dir)
         if blutter_bin:
-            with tempfile.TemporaryDirectory(prefix="revlab-blutter-") as tmpd:
+            with tempfile.TemporaryDirectory(prefix="revlab-blutter-in-") as tmpd:
                 in_dir = Path(tmpd) / "in"
-                out_dir = Path(tmpd) / "out"
                 in_dir.mkdir()
-                # blutter requires the input binary inside in_dir to be named libapp.so.
+                # blutter expects the snapshot binary inside in_dir named libapp.so.
                 shutil.copy2(path, in_dir / "libapp.so")
                 cmd = (
                     [sys.executable, blutter_bin, str(in_dir), str(out_dir)]
@@ -2021,6 +2462,7 @@ def tool_unpack_framework(args: dict[str, Any]) -> dict[str, Any]:
                 ida_script = out_dir / "ida_script" / "addNames.py"
                 if ida_script.is_file():
                     res["ida_script_preview"] = ida_script.read_text(encoding="utf-8", errors="replace")[:4096]
+                result["persisted_artifacts"] = _collect_persisted_files(out_dir)
                 result["external_tool"] = res
         else:
             result["external_tool"] = {
@@ -2048,18 +2490,21 @@ def tool_unpack_framework(args: dict[str, Any]) -> dict[str, Any]:
                 }
 
         dumper = shutil.which("Il2CppDumper") or shutil.which("il2cppdumper")
+        out_dir = persist_root / "il2cpp"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        result["output_dir"] = rel_to_workspace(out_dir)
         if dumper and meta_path is not None and meta_path != path:
-            with tempfile.TemporaryDirectory(prefix="revlab-il2cpp-") as tmpd:
-                res = run_external([dumper, str(path), str(meta_path), tmpd], timeout=180)
-                script_json = Path(tmpd) / "script.json"
-                if script_json.is_file():
-                    try:
-                        parsed = json.loads(script_json.read_text(encoding="utf-8", errors="replace"))
-                        methods = parsed.get("ScriptMethod", [])
-                        result["symbols_sample"] = methods[:max_symbols]
-                    except json.JSONDecodeError:
-                        pass
-                result["external_tool"] = res
+            res = run_external([dumper, str(path), str(meta_path), str(out_dir)], timeout=180)
+            script_json = out_dir / "script.json"
+            if script_json.is_file():
+                try:
+                    parsed = json.loads(script_json.read_text(encoding="utf-8", errors="replace"))
+                    methods = parsed.get("ScriptMethod", [])
+                    result["symbols_sample"] = methods[:max_symbols]
+                except json.JSONDecodeError:
+                    pass
+            result["persisted_artifacts"] = _collect_persisted_files(out_dir)
+            result["external_tool"] = res
         else:
             result["external_tool"] = {
                 "available": bool(dumper),
@@ -2067,7 +2512,7 @@ def tool_unpack_framework(args: dict[str, Any]) -> dict[str, Any]:
                 "error": (
                     "Il2CppDumper is not installed in PATH"
                     if not dumper
-                    else "Provide both libil2cpp.so (path) and global-metadata.dat (metadata_path) to run Il2CppDumper"
+                    else "Provide both Unity IL2CPP binary (libil2cpp.so / GameAssembly.dll / UnityFramework) as path and global-metadata.dat as metadata_path to run Il2CppDumper"
                 ),
                 "install_hint": "Install Perfare/Il2CppDumper in the revlab-static image to export dump.cs and script.json",
             }
@@ -2132,9 +2577,10 @@ TOOL_DEFS: list[dict[str, Any]] = [
     {
         "name": "revlab_static_binary_info",
         "description": (
-            "Offline binary inspection for ELF, PE, and Mach-O files: headers, sections, entropy, "
-            "imports/exports (via LIEF when available), cryptographic constants (AES S-Box, SHA-256 IV/K, "
-            "SM4, RC4, Base64, CRC32), and OLLVM/VMProtect/packer section fingerprints."
+            "Offline binary inspection for ELF, PE, and Mach-O files: headers, sections, Shannon entropy, "
+            "imports/exports (via LIEF when available), cryptographic/compression constants (AES, SM3/SM4, "
+            "MD5/SHA1/SHA256/SHA512, TEA/XTEA/XXTEA, RC4, Base64, CRC32, Zlib/Gzip) mapped to section+VA/RVA, "
+            "and multi-platform packer/obfuscator/runtime signature registry."
         ),
         "inputSchema": {
             "type": "object",
@@ -2225,13 +2671,14 @@ TOOL_DEFS: list[dict[str, Any]] = [
     {
         "name": "revlab_static_unpack_framework",
         "description": (
-            "Extract symbols and reverse-engineering scripts from Flutter AOT (libapp.so via blutter) "
-            "or Unity IL2CPP (libil2cpp.so + global-metadata.dat via Il2CppDumper)."
+            "Extract and persist symbols/scripts from Flutter AOT (libapp.so / App.framework/App via blutter) "
+            "or Unity IL2CPP (libil2cpp.so / GameAssembly.dll / UnityFramework + global-metadata.dat via Il2CppDumper) "
+            "into .revlab-unpacked/<sha256_prefix>/ inside /workspace."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "Path to libapp.so, libil2cpp.so, or global-metadata.dat"},
+                "path": {"type": "string", "description": "Path to libapp.so, App.framework/App, libil2cpp.so, GameAssembly.dll, UnityFramework, or global-metadata.dat"},
                 "framework": {"type": "string", "enum": ["auto", "flutter", "unity"], "default": "auto"},
                 "metadata_path": {"type": "string", "description": "Optional Unity global-metadata.dat path"},
                 "max_symbols": {"type": "integer", "default": 200},

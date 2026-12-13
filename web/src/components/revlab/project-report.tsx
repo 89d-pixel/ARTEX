@@ -4,6 +4,7 @@ import * as React from "react";
 
 import {
   AlertTriangleIcon,
+  CheckCircle2Icon,
   CheckIcon,
   ChevronDownIcon,
   ChevronUpIcon,
@@ -13,7 +14,9 @@ import {
   GitCompareIcon,
   Loader2Icon,
   RefreshCwIcon,
+  ShieldAlertIcon,
   ShieldCheckIcon,
+  WrenchIcon,
 } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -29,6 +32,7 @@ import {
   createBaseline,
   exportAudienceReport,
   getCallGraphReport,
+  getReportQualityAssessment,
   listBaselines,
   runRegressionAgainstBaseline,
   sampleRelPath,
@@ -46,7 +50,9 @@ import type {
   RevlabBaselineRecord,
   RevlabDevice,
   RevlabProjectTask,
+  RevlabProtectionTechniqueSummary,
   RevlabRegressionResult,
+  RevlabReportQualityAssessment,
   RevlabResearchEntry,
   RevlabResearchWorkspace,
   RevlabTarget,
@@ -69,6 +75,7 @@ export interface ProjectReportProps {
   tasks: RevlabProjectTask[];
   onViewDiffOnGraph?: (diff: ProjectReportDiffOverlay) => void;
   onHighlightDiffOnGraph?: (diff: ProjectReportDiffOverlay) => void;
+  onContinueWork?: (sub: "graph" | "research" | "code") => void;
   refreshVersion?: number;
 }
 
@@ -246,8 +253,9 @@ function buildComprehensiveMarkdown(opts: {
   research: RevlabResearchWorkspace | null;
   tasks: RevlabProjectTask[];
   graphReport: CallGraphReport | null;
+  detectedTechniques?: RevlabProtectionTechniqueSummary[];
 }): string {
-  const { project, boundDevice, research, tasks, graphReport } = opts;
+  const { project, boundDevice, research, tasks, graphReport, detectedTechniques = [] } = opts;
   const lines: string[] = [];
 
   lines.push(`# ${t("ARTEX RevLab Comprehensive Research Report")} · ${targetLabel(project)}`);
@@ -263,9 +271,17 @@ function buildComprehensiveMarkdown(opts: {
   if (project.sha256) lines.push(`- **SHA-256**: \`${project.sha256}\``);
   const rel = sampleRelPath(project);
   if (rel) lines.push(`- **${t("Workspace path")}**: \`${rel}\``);
-  if (project.is_packed) lines.push(`- **${t("Packer")}**: ${project.packer || t("Packed binary detected")}`);
-  if (project.obfuscation_level && project.obfuscation_level !== "none") {
-    lines.push(`- **${t("Obfuscation level")}**: ${project.obfuscation_level}`);
+  if (detectedTechniques.length > 0) {
+    lines.push(
+      `- **${t("Detected protections")}**: ${detectedTechniques
+        .map((tech) => `${tech.label} (${tech.status}, ${tech.evidence_node_count})`)
+        .join(", ")}`,
+    );
+  } else {
+    if (project.is_packed) lines.push(`- **${t("Packer")}**: ${project.packer || t("Packed binary detected")}`);
+    if (project.obfuscation_level && project.obfuscation_level !== "none") {
+      lines.push(`- **${t("Obfuscation level")}**: ${project.obfuscation_level}`);
+    }
   }
   if (boundDevice) {
     lines.push(
@@ -404,12 +420,16 @@ export function ProjectReport({
   tasks,
   onViewDiffOnGraph,
   onHighlightDiffOnGraph,
+  onContinueWork,
   refreshVersion = 0,
 }: ProjectReportProps) {
   const emitDiffOnGraph = onHighlightDiffOnGraph ?? onViewDiffOnGraph;
   const [graphReport, setGraphReport] = React.useState<CallGraphReport | null>(null);
   const [reportError, setReportError] = React.useState<string | null>(null);
   const [loading, setLoading] = React.useState(false);
+  const [qualityAssessment, setQualityAssessment] = React.useState<RevlabReportQualityAssessment | null>(null);
+  const [qualityLoading, setQualityLoading] = React.useState(false);
+  const [qualityError, setQualityError] = React.useState<string | null>(null);
   const [mode, setMode] = React.useState<"preview" | "source">("preview");
   const [copied, setCopied] = React.useState(false);
   const [selectedAudience, setSelectedAudience] = React.useState<ExportAudienceOption>("rd");
@@ -486,11 +506,32 @@ export function ProjectReport({
     }
   }, [project.id]);
 
+  const qualityReqSeqRef = React.useRef(0);
+  const loadQualityAssessment = React.useCallback(async () => {
+    const reqSeq = ++qualityReqSeqRef.current;
+    const reqTargetId = project.id;
+    setQualityLoading(true);
+    try {
+      const qa = await getReportQualityAssessment(reqTargetId, businessProjectId);
+      if (qualityReqSeqRef.current !== reqSeq || activeTargetIdRef.current !== reqTargetId) return;
+      setQualityAssessment(qa);
+      setQualityError(null);
+    } catch (e) {
+      if (qualityReqSeqRef.current !== reqSeq || activeTargetIdRef.current !== reqTargetId) return;
+      setQualityError(e instanceof Error ? e.message : t("Failed to load pre-delivery quality gates"));
+    } finally {
+      if (qualityReqSeqRef.current === reqSeq && activeTargetIdRef.current === reqTargetId) {
+        setQualityLoading(false);
+      }
+    }
+  }, [project.id, businessProjectId]);
+
   React.useEffect(() => {
     setGraphReport(null);
     setReportError(null);
     void loadGraphReport();
-  }, [loadGraphReport]);
+    void loadQualityAssessment();
+  }, [loadGraphReport, loadQualityAssessment]);
 
   const loadBaselinesForTarget = React.useCallback(
     async (
@@ -583,10 +624,11 @@ export function ProjectReport({
     if (prevRefreshVersionRef.current === refreshVersion) return;
     prevRefreshVersionRef.current = refreshVersion;
     void loadGraphReport();
+    void loadQualityAssessment();
     void loadBaselinesForTarget(activeBaselineTargetIdRef.current || project.id, undefined, {
       preserveSelectionOnError: true,
     });
-  }, [refreshVersion, project.id, loadGraphReport, loadBaselinesForTarget]);
+  }, [refreshVersion, project.id, loadGraphReport, loadQualityAssessment, loadBaselinesForTarget]);
 
   const handleSelectBaselineTarget = (nextTargetId: string) => {
     baselineSelectionSeqRef.current += 1;
@@ -779,9 +821,19 @@ export function ProjectReport({
     });
   }, [selectedAudience, loadAudienceReport]);
 
+  const detectedTechniques = React.useMemo<RevlabProtectionTechniqueSummary[]>(() => {
+    if (project.protection_summary?.detected_techniques?.length) {
+      return project.protection_summary.detected_techniques;
+    }
+    if (qualityAssessment?.protection_summary?.detected_techniques?.length) {
+      return qualityAssessment.protection_summary.detected_techniques;
+    }
+    return [];
+  }, [project.protection_summary, qualityAssessment?.protection_summary]);
+
   const consolidatedMarkdown = React.useMemo(
-    () => buildComprehensiveMarkdown({ project, boundDevice, research, tasks, graphReport }),
-    [project, boundDevice, research, tasks, graphReport],
+    () => buildComprehensiveMarkdown({ project, boundDevice, research, tasks, graphReport, detectedTechniques }),
+    [project, boundDevice, research, tasks, graphReport, detectedTechniques],
   );
 
   const audienceMeta = audienceFormatMeta(selectedAudience);
@@ -830,10 +882,11 @@ export function ProjectReport({
     setTimeout(() => URL.revokeObjectURL(url), 10_000);
   };
 
-  const handlePrimaryExport = async () => {
+  const handlePrimaryExport = async (opts?: { draft?: boolean }) => {
+    const suffix = opts?.draft ? "-draft" : "";
     if (selectedAudience === "consolidated") {
-      triggerDownload(consolidatedMarkdown, `revlab-report-${project.id}.md`, "text/markdown;charset=utf-8");
-      toast.success(t("Started consolidated report download"));
+      triggerDownload(consolidatedMarkdown, `revlab-report-${project.id}${suffix}.md`, "text/markdown;charset=utf-8");
+      toast.success(opts?.draft ? t("Exported draft report") : t("Started consolidated report download"));
       return;
     }
     const audience = selectedAudience;
@@ -842,14 +895,68 @@ export function ProjectReport({
     try {
       const content =
         currentAudienceContent || (await loadAudienceReport(audience));
-      triggerDownload(content, `revlab-${project.id}-${audience}.${meta.ext}`, meta.mime);
-      toast.success(t("Exported {audience} report", { audience: audience.toUpperCase() }));
+      triggerDownload(content, `revlab-${project.id}-${audience}${suffix}.${meta.ext}`, meta.mime);
+      toast.success(
+        opts?.draft
+          ? t("Exported {audience} draft report", { audience: audience.toUpperCase() })
+          : t("Exported {audience} report", { audience: audience.toUpperCase() }),
+      );
     } catch (e) {
       toast.error(e instanceof Error ? e.message : t("Export failed"));
     } finally {
       setExporting(false);
     }
   };
+
+  const preDeliveryGates = React.useMemo(() => {
+    const allEntries = (research?.lines ?? []).flatMap((l) => l.entries);
+    const openConflicts = allEntries.filter((e) => e.kind === "conflict").length;
+    const openHypotheses = allEntries.filter((e) => e.kind === "hypothesis").length;
+    const staleCount = regression?.stale_entries?.length ?? 0;
+    const failedSources = qualityAssessment?.integrity?.failed_sources ?? [];
+    const completeness = qualityAssessment?.integrity?.completeness ?? qualityAssessment?.assessment?.completeness;
+    const cleanVerified = qualityAssessment?.assessment?.clean_verified;
+    const verdictCounts = qualityAssessment?.assessment?.verdict_counts ?? {};
+    const inconclusiveCount =
+      (verdictCounts["inconclusive"] ?? 0) + (verdictCounts["execution-failed"] ?? 0);
+    const graphConflicts = qualityAssessment?.graph_summary?.conflict_count ?? 0;
+    const totalConflicts = openConflicts + graphConflicts;
+
+    const issues: string[] = [];
+    if (failedSources.length > 0 || (completeness && completeness !== "complete")) {
+      issues.push(
+        failedSources.length > 0
+          ? t("Incomplete data sources: {sources}", { sources: failedSources.join(", ") })
+          : t("Report completeness: {status}", { status: completeness ?? "partial" }),
+      );
+    }
+    if (inconclusiveCount > 0) {
+      issues.push(t("{count} verification plan(s) inconclusive or failed", { count: inconclusiveCount }));
+    }
+    if (staleCount > 0) {
+      issues.push(t("{count} stale evidence item(s) since baseline", { count: staleCount }));
+    }
+    if (totalConflicts > 0) {
+      issues.push(t("{count} open conflict(s) require resolution", { count: totalConflicts }));
+    }
+    if (openHypotheses > 0) {
+      issues.push(t("{count} unverified hypothesis item(s)", { count: openHypotheses }));
+    }
+    if (cleanVerified === false && issues.length === 0) {
+      issues.push(qualityAssessment?.assessment?.conclusion || t("CleanVerified gate not yet satisfied"));
+    }
+
+    return {
+      cleanVerified: Boolean(cleanVerified) && issues.length === 0,
+      hasWarnings: issues.length > 0 || cleanVerified === false,
+      issues,
+      failedSourcesCount: failedSources.length,
+      inconclusiveCount,
+      staleCount,
+      totalConflicts,
+      openHypotheses,
+    };
+  }, [qualityAssessment, research, regression]);
 
   const resolvedRegressionLabel = resolveRegressionBaselineLabel(regression, baselines);
 
@@ -928,6 +1035,118 @@ export function ProjectReport({
           </Button>
         </div>
       </div>
+
+      {/* Pre-Delivery Quality Checklist (交付前体检) + Dynamic Protection Badges */}
+      <section
+        aria-label={t("Pre-Delivery Checklist")}
+        className={cn(
+          "flex min-w-0 flex-col gap-2.5 rounded-xl border p-3 text-xs",
+          preDeliveryGates.cleanVerified
+            ? "border-emerald-500/30 bg-emerald-500/[0.04]"
+            : "border-amber-500/35 bg-amber-500/[0.04]",
+        )}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            {preDeliveryGates.cleanVerified ? (
+              <CheckCircle2Icon className="size-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+            ) : (
+              <ShieldAlertIcon className="size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+            )}
+            <span className="font-semibold text-foreground">{t("Pre-Delivery Quality Checklist")}</span>
+            {qualityLoading ? (
+              <Badge variant="outline" className="h-5 gap-1 text-[10px]">
+                <Loader2Icon className="size-2.5 animate-spin" />
+                {t("Checking gates…")}
+              </Badge>
+            ) : qualityError ? (
+              <Badge variant="destructive" className="h-5 text-[10px]">
+                {t("Gate check failed")}
+              </Badge>
+            ) : preDeliveryGates.cleanVerified ? (
+              <Badge className="h-5 bg-emerald-500/15 text-[10px] text-emerald-700 dark:text-emerald-300">
+                {t("CleanVerified · Ready for formal delivery")}
+              </Badge>
+            ) : (
+              <Badge className="h-5 bg-amber-500/15 text-[10px] text-amber-800 dark:text-amber-300">
+                {t("{count} gate item(s) need attention", { count: Math.max(1, preDeliveryGates.issues.length) })}
+              </Badge>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {onContinueWork && !preDeliveryGates.cleanVerified && (
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-7 gap-1 text-xs"
+                onClick={() => onContinueWork(preDeliveryGates.totalConflicts > 0 || preDeliveryGates.openHypotheses > 0 ? "research" : "graph")}
+              >
+                <WrenchIcon className="size-3" />
+                {t("Continue refining")}
+              </Button>
+            )}
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-7 gap-1 text-xs"
+              disabled={exporting || activeReportLoading}
+              onClick={() => void handlePrimaryExport({ draft: true })}
+            >
+              <DownloadIcon className="size-3" />
+              {t("Export draft")}
+            </Button>
+            <Button
+              size="sm"
+              className="h-7 gap-1 text-xs"
+              disabled={exporting || activeReportLoading}
+              onClick={() => void handlePrimaryExport({ draft: false })}
+            >
+              {exporting ? <Loader2Icon className="size-3 animate-spin" /> : <ShieldCheckIcon className="size-3" />}
+              {t("Formal delivery")}
+            </Button>
+          </div>
+        </div>
+
+        {(preDeliveryGates.issues.length > 0 || qualityError) && (
+          <div className="flex flex-wrap gap-1.5">
+            {qualityError && (
+              <span className="inline-flex items-center gap-1 rounded border border-red-500/40 bg-red-500/10 px-2 py-0.5 text-[11px] text-red-700 dark:text-red-300">
+                <AlertTriangleIcon className="size-3 shrink-0" />
+                {qualityError}
+              </span>
+            )}
+            {preDeliveryGates.issues.map((issue, idx) => (
+              <span
+                key={idx}
+                className="inline-flex items-center gap-1 rounded border border-amber-500/35 bg-background/80 px-2 py-0.5 text-[11px] text-amber-800 dark:text-amber-200"
+              >
+                <AlertTriangleIcon className="size-3 shrink-0" />
+                {issue}
+              </span>
+            ))}
+          </div>
+        )}
+
+        {detectedTechniques.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5 border-t border-border/50 pt-2">
+            <span className="text-[11px] font-medium text-muted-foreground">{t("Detected protections")}:</span>
+            {detectedTechniques.map((tech) => (
+              <Badge
+                key={tech.id}
+                variant="outline"
+                className={cn(
+                  "h-5 px-1.5 text-[10px]",
+                  tech.status === "detected"
+                    ? "border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300"
+                    : "border-dashed border-amber-500/50 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+                )}
+              >
+                {tech.label} ({tech.evidence_node_count})
+              </Badge>
+            ))}
+          </div>
+        )}
+      </section>
 
       {/* Report-Body-First Split: Prominent Report Content + Collapsible Baseline/Regression Sidebar */}
       <div className="flex min-w-0 max-w-full flex-col gap-3 xl:flex-row xl:items-start">

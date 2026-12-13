@@ -115,3 +115,35 @@ export function isAppPickableDevice(d: Pick<RevlabDevice, "kind" | "platform" | 
 export function adbSerial(d: Pick<RevlabDevice, "id" | "adb_addr">): string {
   return present(d.adb_addr) ?? d.id;
 }
+
+export function isAndroidTarget(target?: Pick<RevlabTarget, "kind" | "platform"> | null): boolean {
+  if (!target) return false;
+  const kind = String(target.kind ?? "").toLowerCase();
+  const platform = String(target.platform ?? "").toLowerCase();
+  return kind === "apk" || kind === "aab" || kind === "dex" || platform === "android";
+}
+
+export function isIOSTarget(target?: Pick<RevlabTarget, "kind" | "platform"> | null): boolean {
+  if (!target) return false;
+  const kind = String(target.kind ?? "").toLowerCase();
+  const platform = String(target.platform ?? "").toLowerCase();
+  return kind === "ipa" || platform === "ios";
+}
+
+export function isMobileTarget(target?: Pick<RevlabTarget, "kind" | "platform"> | null): boolean {
+  return isAndroidTarget(target) || isIOSTarget(target);
+}
+
+/**
+ * Only Android targets match Android devices, and iOS targets match iOS devices.
+ * Non-mobile targets (Windows PE, Linux ELF, macOS Mach-O, Firmware) NEVER match mobile devices.
+ */
+export function isDeviceCompatibleWithTarget(
+  device: Pick<RevlabDevice, "kind" | "platform">,
+  target?: Pick<RevlabTarget, "kind" | "platform"> | null,
+): boolean {
+  if (!target || !isMobileTarget(target)) return false;
+  if (isIOSTarget(target)) return isIOSDevice(device);
+  if (isAndroidTarget(target)) return !isIOSDevice(device) && String(device.platform ?? "").toLowerCase() === "android";
+  return false;
+}

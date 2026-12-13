@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 )
@@ -253,7 +255,7 @@ func (s *Server) mcpToolCatalog() []MCPTool {
 		},
 		{
 			Name:        "revlab_static_triage",
-			Description: "Run read-only static triage (magic bytes, SHA256, size, aapt2/otool/yara/upx) on a workspace artifact.",
+			Description: "Run read-only static triage (magic bytes, SHA256, size, aapt2/otool/yara/upx/diec) on a workspace artifact.",
 			Annotations: ro,
 			InputSchema: map[string]any{
 				"type":     "object",
@@ -266,28 +268,32 @@ func (s *Server) mcpToolCatalog() []MCPTool {
 		},
 		{
 			Name:        "revlab_ida_analyze",
-			Description: "Run read-only headless IDA Pro analysis (auto-discovers licensed idat/idat64 or uses tools.json override / REVLAB_IDA_PATH). Exports functions, JNI/exports, strings, and static call edges.",
+			Description: "Run read-only headless IDA Pro analysis with persistent .i64 caching. Exports prioritized functions (with FUNC_LIB/origin/CFG tags), exports/JNI, strings + DataRefsTo string xrefs, static call edges, and on-demand Hex-Rays decompilation.",
 			Annotations: ro,
 			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"task_id", "rel_path"},
 				"properties": map[string]any{
-					"task_id": map[string]any{"type": "string"},
-					"rel_path": map[string]any{"type": "string"},
-					"script":  map[string]any{"type": "string", "description": "Optional workspace-relative IDAPython read-only export script (defaults to built-in callgraph exporter)."},
+					"task_id":         map[string]any{"type": "string"},
+					"rel_path":        map[string]any{"type": "string"},
+					"script":          map[string]any{"type": "string", "description": "Optional workspace-relative IDAPython read-only export script (defaults to built-in callgraph exporter)."},
+					"decompile_addrs": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional list of hex addresses or symbol names to decompile on demand (forwarded via REVLAB_IDA_DECOMPILE_ADDRS)."},
+					"target_addrs":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Alias for decompile_addrs."},
 				},
 			},
 		},
 		{
 			Name:        "revlab_ghidra_analyze",
-			Description: "Run read-only host-native Ghidra analyzeHeadless with embedded callgraph/symbol/string exporter on a workspace binary.",
+			Description: "Run read-only host-native Ghidra analyzeHeadless with persistent project caching and embedded callgraph/symbol/string-xref/decompile exporter on a workspace binary.",
 			Annotations: ro,
 			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"task_id", "rel_path"},
 				"properties": map[string]any{
-					"task_id":  map[string]any{"type": "string"},
-					"rel_path": map[string]any{"type": "string"},
+					"task_id":         map[string]any{"type": "string"},
+					"rel_path":        map[string]any{"type": "string"},
+					"decompile_addrs": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional list of hex addresses or symbol names to decompile on demand (forwarded via REVLAB_GHIDRA_DECOMPILE_ADDRS)."},
+					"target_addrs":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Alias for decompile_addrs."},
 				},
 			},
 		},
@@ -333,7 +339,7 @@ func (s *Server) mcpToolCatalog() []MCPTool {
 		},
 		{
 			Name:        "revlab_emulate_unicorn",
-			Description: "Run bounded offline multi-arch (arm64/arm/x86_64/x86) Unicorn emulation on a workspace binary slice using the host Python reverse environment. Read-only.",
+			Description: "Run bounded offline multi-arch (arm64/arm/thumb/x86_64/x86/mips/mipsel) loader-grade Unicorn emulation (ELF/PE segment loader, Win64/SysV ABI, virtual heap & mini-libc stubs) on a workspace binary. Read-only.",
 			Annotations: ro,
 			InputSchema: map[string]any{
 				"type":     "object",
@@ -341,9 +347,10 @@ func (s *Server) mcpToolCatalog() []MCPTool {
 				"properties": map[string]any{
 					"task_id":  map[string]any{"type": "string"},
 					"rel_path": map[string]any{"type": "string"},
-					"arch":     map[string]any{"type": "string", "enum": []string{"arm64", "arm", "x86_64", "x86"}, "description": "Target CPU architecture (default: arm64)."},
-					"offset":   map[string]any{"type": "string", "description": "Non-negative hex or decimal entry offset (e.g. 0x0)."},
-					"stop":     map[string]any{"type": "string", "description": "Optional non-negative stop offset (0 = return via sentinel)."},
+					"arch":     map[string]any{"type": "string", "enum": []string{"arm64", "arm", "thumb", "x86_64", "x86", "mips", "mipsel"}, "description": "Target CPU architecture (default: arm64)."},
+					"abi":      map[string]any{"type": "string", "enum": []string{"auto", "sysv", "win64"}, "description": "Calling convention ABI for x86_64 (default: auto; PE selects win64)."},
+					"offset":   map[string]any{"type": "string", "description": "Non-negative hex or decimal entry offset/VA (e.g. 0x0)."},
+					"stop":     map[string]any{"type": "string", "description": "Optional non-negative stop offset/VA (0 = return via sentinel)."},
 					"vectors":  map[string]any{"type": "string", "description": "JSON array of register input maps."},
 				},
 			},
@@ -529,6 +536,16 @@ func (s *Server) toolStaticTriage(ctx context.Context, rawArgs json.RawMessage) 
 	if yaraMatches, yaraErr := s.runEmbeddedYARA(ctx, full); yaraErr == nil {
 		out["yara_matches"] = yaraMatches
 	}
+	if diec := s.toolPath("diec"); diec != "" {
+		if res, err := s.runTool(ctx, ToolExecRequest{Binary: diec, Args: []string{"-j", full}, Timeout: 10 * time.Second}); err == nil && res.ExitCode == 0 {
+			var dieParsed any
+			if json.Unmarshal([]byte(strings.TrimSpace(res.Stdout)), &dieParsed) == nil {
+				out["diec"] = dieParsed
+			} else if strings.TrimSpace(res.Stdout) != "" {
+				out["diec_raw"] = truncateStr(res.Stdout, 8192)
+			}
+		}
+	}
 	return mcpJSONResult(out)
 }
 
@@ -626,14 +643,208 @@ func formatIDAScriptFlag(scriptPath string) string {
 	return "-S" + scriptPath
 }
 
+const decompilerExportInlineLimit = 32768
+
+// decompileAddrList accepts either a JSON array of strings or a comma-separated string.
+type decompileAddrList []string
+
+func (d *decompileAddrList) UnmarshalJSON(b []byte) error {
+	trimmed := strings.TrimSpace(string(b))
+	if trimmed == "" || trimmed == "null" {
+		*d = nil
+		return nil
+	}
+	var arr []string
+	if err := json.Unmarshal(b, &arr); err == nil {
+		*d = arr
+		return nil
+	}
+	var csv string
+	if err := json.Unmarshal(b, &csv); err == nil {
+		parts := strings.Split(csv, ",")
+		out := make([]string, 0, len(parts))
+		for _, p := range parts {
+			if tok := strings.TrimSpace(p); tok != "" {
+				out = append(out, tok)
+			}
+		}
+		*d = out
+		return nil
+	}
+	return errors.New("expected array of strings or comma-separated string")
+}
+
+func sanitizeDecompileAddrs(primary, alias decompileAddrList) (string, []string, error) {
+	combined := make([]string, 0, len(primary)+len(alias))
+	combined = append(combined, primary...)
+	combined = append(combined, alias...)
+	if len(combined) == 0 {
+		return "", nil, nil
+	}
+	seen := make(map[string]bool, len(combined))
+	out := make([]string, 0, len(combined))
+	for _, raw := range combined {
+		for _, piece := range strings.Split(raw, ",") {
+			tok := strings.TrimSpace(piece)
+			if tok == "" {
+				continue
+			}
+			if strings.HasPrefix(tok, "-") || !reSafeFuncSelector.MatchString(tok) {
+				return "", nil, fmt.Errorf("invalid decompile target selector %q", tok)
+			}
+			if !seen[tok] {
+				seen[tok] = true
+				out = append(out, tok)
+				if len(out) >= 50 {
+					return strings.Join(out, ","), out, nil
+				}
+			}
+		}
+	}
+	return strings.Join(out, ","), out, nil
+}
+
+func (s *Server) lockCacheKey(key string) func() {
+	s.cacheMu.Lock()
+	if s.cacheLocks == nil {
+		s.cacheLocks = make(map[string]*sync.Mutex)
+	}
+	mu, ok := s.cacheLocks[key]
+	if !ok {
+		mu = &sync.Mutex{}
+		s.cacheLocks[key] = mu
+	}
+	s.cacheMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
+}
+
+func hashFilePrefix(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil))[:16], nil
+}
+
+func (s *Server) decompilerCacheDir(tool, binaryPath string) (cacheDir, cacheKey, relDir string, err error) {
+	prefix, err := hashFilePrefix(binaryPath)
+	if err != nil {
+		return "", "", "", fmt.Errorf("hash artifact for %s cache: %w", tool, err)
+	}
+	cacheKey = tool + "-" + prefix
+	relDir = filepath.ToSlash(filepath.Join("decompiler-cache", cacheKey))
+	cacheDir, err = safeJoin(s.cfg.WorkspaceRoot, relDir)
+	if err != nil {
+		return "", "", "", err
+	}
+	if err := os.MkdirAll(cacheDir, 0o750); err != nil {
+		return "", "", "", fmt.Errorf("create decompiler cache dir: %w", err)
+	}
+	return cacheDir, cacheKey, relDir, nil
+}
+
+func sliceAnyCap(v any, limit int) any {
+	arr, ok := v.([]any)
+	if !ok || len(arr) <= limit {
+		return v
+	}
+	return arr[:limit]
+}
+
+// attachDecompilerExport attaches parsed structured JSON from outJSON without
+// mid-JSON string slicing. When raw output exceeds decompilerExportInlineLimit,
+// it emits a valid structured summary alongside export_artifact_path pointing
+// to the full persisted export file in decompiler-cache.
+func (s *Server) attachDecompilerExport(payload map[string]any, outJSON, cacheRelDir string) {
+	raw, err := os.ReadFile(outJSON)
+	if err != nil {
+		return
+	}
+	payload["export_size_bytes"] = len(raw)
+	payload["export_artifact_path"] = filepath.ToSlash(filepath.Join(cacheRelDir, filepath.Base(outJSON)))
+
+	var parsed map[string]any
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		payload["export_parse_error"] = err.Error()
+		payload["export_truncated"] = len(raw) > decompilerExportInlineLimit
+		payload["export_preview"] = truncateStr(string(raw), 4096)
+		return
+	}
+
+	if len(raw) <= decompilerExportInlineLimit {
+		payload["export_truncated"] = false
+		payload["export"] = parsed
+		return
+	}
+
+	// Build a clean, valid JSON summary preserving high-value metadata,
+	// decompiled pseudocode, top prioritized nodes/edges, and string xrefs.
+	summary := map[string]any{
+		"_truncated":            true,
+		"_full_artifact_path":   payload["export_artifact_path"],
+		"_full_export_bytes":    len(raw),
+	}
+	for _, scalarKey := range []string{
+		"input_file", "program", "processor", "language",
+		"total_function_count", "function_count", "edge_count",
+		"requested_decompile_targets", "error",
+	} {
+		if v, ok := parsed[scalarKey]; ok {
+			summary[scalarKey] = v
+		}
+	}
+	if v, ok := parsed["jni_entries"]; ok {
+		summary["jni_entries"] = sliceAnyCap(v, 50)
+	}
+	if v, ok := parsed["exports"]; ok {
+		summary["exports"] = sliceAnyCap(v, 50)
+	}
+	if v, ok := parsed["imports"]; ok {
+		summary["imports"] = sliceAnyCap(v, 50)
+	}
+	if v, ok := parsed["nodes"]; ok {
+		summary["nodes"] = sliceAnyCap(v, 80)
+	}
+	if v, ok := parsed["edges"]; ok {
+		summary["edges"] = sliceAnyCap(v, 100)
+	}
+	if v, ok := parsed["string_xrefs"]; ok {
+		summary["string_xrefs"] = sliceAnyCap(v, 40)
+	}
+	if v, ok := parsed["strings"]; ok {
+		summary["strings"] = sliceAnyCap(v, 60)
+	}
+	if v, ok := parsed["decompiled"]; ok {
+		summary["decompiled"] = v
+	}
+	if v, ok := parsed["decompiled_jni"]; ok {
+		summary["decompiled_jni"] = v
+	}
+
+	payload["export_truncated"] = true
+	payload["export"] = summary
+}
+
 func (s *Server) toolIDAAnalyze(ctx context.Context, rawArgs json.RawMessage) MCPToolCallResult {
 	var a struct {
-		TaskID  string `json:"task_id"`
-		RelPath string `json:"rel_path"`
-		Script  string `json:"script"`
+		TaskID         string            `json:"task_id"`
+		RelPath        string            `json:"rel_path"`
+		Script         string            `json:"script"`
+		DecompileAddrs decompileAddrList `json:"decompile_addrs"`
+		TargetAddrs    decompileAddrList `json:"target_addrs"`
 	}
 	if err := json.Unmarshal(rawArgs, &a); err != nil {
 		return mcpErrorResult("invalid arguments: " + err.Error())
+	}
+	decompileCSV, decompileList, err := sanitizeDecompileAddrs(a.DecompileAddrs, a.TargetAddrs)
+	if err != nil {
+		return mcpErrorResult(err.Error())
 	}
 	full, err := s.resolveTaskArtifact(a.TaskID, a.RelPath)
 	if err != nil {
@@ -651,14 +862,16 @@ func (s *Server) toolIDAAnalyze(ctx context.Context, rawArgs json.RawMessage) MC
 		})
 	}
 
-	tmpDir, err := os.MkdirTemp("", "revlab-ida-*")
+	cacheDir, cacheKey, cacheRelDir, err := s.decompilerCacheDir("ida", full)
 	if err != nil {
-		return mcpErrorResult("create temp ida workdir: " + err.Error())
+		return mcpErrorResult(err.Error())
 	}
-	defer os.RemoveAll(tmpDir)
+	unlock := s.lockCacheKey(cacheKey)
+	defer unlock()
 
-	idbPath := filepath.Join(tmpDir, "analysis.i64")
-	outJSON := filepath.Join(tmpDir, "export.json")
+	idbPath := filepath.Join(cacheDir, "analysis.i64")
+	outJSON := filepath.Join(cacheDir, "export.json")
+	_ = os.Remove(outJSON)
 
 	var scriptPath string
 	if strings.TrimSpace(a.Script) != "" {
@@ -667,13 +880,30 @@ func (s *Server) toolIDAAnalyze(ctx context.Context, rawArgs json.RawMessage) MC
 			return mcpErrorResult("invalid script path: " + err.Error())
 		}
 	} else {
-		scriptPath = filepath.Join(tmpDir, "batch_export_callgraph.py")
+		scriptPath = filepath.Join(cacheDir, "batch_export_callgraph.py")
 		if err := os.WriteFile(scriptPath, []byte(embeddedIDABatchExportScript), 0o600); err != nil {
 			return mcpErrorResult("write embedded IDA export script: " + err.Error())
 		}
 	}
 
-	args := []string{"-A", "-o" + idbPath, formatIDAScriptFlag(scriptPath), full}
+	// Reuse existing cached .i64 database when present and non-empty.
+	cacheHit := false
+	if st, statErr := os.Stat(idbPath); statErr == nil && !st.IsDir() && st.Size() > 0 {
+		cacheHit = true
+	}
+
+	var args []string
+	envVars := []string{"TVHEADLESS=1", "REVLAB_IDA_OUT=" + outJSON}
+	if cacheHit {
+		args = []string{"-A", formatIDAScriptFlag(scriptPath), idbPath}
+	} else {
+		args = []string{"-A", "-o" + idbPath, formatIDAScriptFlag(scriptPath), full}
+		envVars = append(envVars, "REVLAB_IDA_SAVE_IDB=1")
+	}
+	if decompileCSV != "" {
+		envVars = append(envVars, "REVLAB_IDA_DECOMPILE_ADDRS="+decompileCSV)
+	}
+
 	timeout := s.cfg.CommandTimeout
 	if timeout < 120*time.Second {
 		timeout = 120 * time.Second
@@ -681,7 +911,7 @@ func (s *Server) toolIDAAnalyze(ctx context.Context, rawArgs json.RawMessage) MC
 	res, err := s.runTool(ctx, ToolExecRequest{
 		Binary:  idaBin,
 		Args:    args,
-		Env:     []string{"TVHEADLESS=1", "REVLAB_IDA_OUT=" + outJSON},
+		Env:     envVars,
 		Timeout: timeout,
 	})
 	if err != nil {
@@ -690,28 +920,33 @@ func (s *Server) toolIDAAnalyze(ctx context.Context, rawArgs json.RawMessage) MC
 	payload := map[string]any{
 		"resolved_ida_path": idaBin,
 		"source":            source,
+		"cache_hit":         cacheHit,
+		"cache_dir":         cacheRelDir,
 		"exit_code":         res.ExitCode,
 		"duration_ms":       res.DurationMs,
 		"stdout":            truncateStr(res.Stdout, 8192),
 		"stderr":            truncateStr(res.Stderr, 4096),
 	}
-	if raw, err := os.ReadFile(outJSON); err == nil {
-		payload["export_json"] = truncateStr(string(raw), 32768)
-		var parsed map[string]any
-		if json.Unmarshal(raw, &parsed) == nil {
-			payload["export"] = parsed
-		}
+	if len(decompileList) > 0 {
+		payload["requested_decompile_addrs"] = decompileList
 	}
+	s.attachDecompilerExport(payload, outJSON, cacheRelDir)
 	return mcpJSONResult(payload)
 }
 
 func (s *Server) toolGhidraAnalyze(ctx context.Context, rawArgs json.RawMessage) MCPToolCallResult {
 	var a struct {
-		TaskID  string `json:"task_id"`
-		RelPath string `json:"rel_path"`
+		TaskID         string            `json:"task_id"`
+		RelPath        string            `json:"rel_path"`
+		DecompileAddrs decompileAddrList `json:"decompile_addrs"`
+		TargetAddrs    decompileAddrList `json:"target_addrs"`
 	}
 	if err := json.Unmarshal(rawArgs, &a); err != nil {
 		return mcpErrorResult("invalid arguments: " + err.Error())
+	}
+	decompileCSV, decompileList, err := sanitizeDecompileAddrs(a.DecompileAddrs, a.TargetAddrs)
+	if err != nil {
+		return mcpErrorResult(err.Error())
 	}
 	full, err := s.resolveTaskArtifact(a.TaskID, a.RelPath)
 	if err != nil {
@@ -721,11 +956,13 @@ func (s *Server) toolGhidraAnalyze(ctx context.Context, rawArgs json.RawMessage)
 	if ghidraBin == "" {
 		return mcpErrorResult("host-native analyzeHeadless not detected; use the built-in ghidra_* sidecar tools or revlab_neverd_analyze instead")
 	}
-	projDir, err := os.MkdirTemp("", "revlab-ghidra-*")
+
+	projDir, cacheKey, cacheRelDir, err := s.decompilerCacheDir("ghidra", full)
 	if err != nil {
-		return mcpErrorResult("create temp ghidra project dir: " + err.Error())
+		return mcpErrorResult(err.Error())
 	}
-	defer os.RemoveAll(projDir)
+	unlock := s.lockCacheKey(cacheKey)
+	defer unlock()
 
 	scriptDir := filepath.Join(projDir, "scripts")
 	if err := os.MkdirAll(scriptDir, 0o700); err != nil {
@@ -736,40 +973,61 @@ func (s *Server) toolGhidraAnalyze(ctx context.Context, rawArgs json.RawMessage)
 		return mcpErrorResult("write embedded ghidra postScript: " + err.Error())
 	}
 	outJSON := filepath.Join(projDir, "ghidra_export.json")
+	_ = os.Remove(outJSON)
+
+	const projName = "revlab_proj"
+	gprPath := filepath.Join(projDir, projName+".gpr")
+	cacheHit := fileExists(gprPath)
+
+	var args []string
+	if cacheHit {
+		args = []string{
+			projDir, projName,
+			"-process", filepath.Base(full),
+			"-noanalysis",
+			"-readOnly",
+			"-scriptPath", scriptDir,
+			"-postScript", postScriptName,
+		}
+	} else {
+		args = []string{
+			projDir, projName,
+			"-import", full,
+			"-scriptPath", scriptDir,
+			"-postScript", postScriptName,
+		}
+	}
+
+	envVars := []string{"REVLAB_GHIDRA_OUT=" + outJSON}
+	if decompileCSV != "" {
+		envVars = append(envVars, "REVLAB_GHIDRA_DECOMPILE_ADDRS="+decompileCSV)
+	}
 
 	timeout := s.cfg.CommandTimeout
 	if timeout < 180*time.Second {
 		timeout = 180 * time.Second
 	}
 	res, err := s.runTool(ctx, ToolExecRequest{
-		Binary: ghidraBin,
-		Args: []string{
-			projDir, "revlab_proj",
-			"-import", full,
-			"-readOnly",
-			"-deleteProject",
-			"-scriptPath", scriptDir,
-			"-postScript", postScriptName,
-		},
-		Env:     []string{"REVLAB_GHIDRA_OUT=" + outJSON},
+		Binary:  ghidraBin,
+		Args:    args,
+		Env:     envVars,
 		Timeout: timeout,
 	})
 	if err != nil {
 		return mcpErrorResult("ghidra analyzeHeadless failed: " + err.Error())
 	}
 	payload := map[string]any{
+		"cache_hit":   cacheHit,
+		"cache_dir":   cacheRelDir,
 		"exit_code":   res.ExitCode,
 		"duration_ms": res.DurationMs,
 		"stdout":      truncateStr(res.Stdout, 8192),
 		"stderr":      truncateStr(res.Stderr, 4096),
 	}
-	if raw, err := os.ReadFile(outJSON); err == nil {
-		payload["export_json"] = truncateStr(string(raw), 32768)
-		var parsed map[string]any
-		if json.Unmarshal(raw, &parsed) == nil {
-			payload["export"] = parsed
-		}
+	if len(decompileList) > 0 {
+		payload["requested_decompile_addrs"] = decompileList
 	}
+	s.attachDecompilerExport(payload, outJSON, cacheRelDir)
 	return mcpJSONResult(payload)
 }
 
@@ -1113,6 +1371,7 @@ func (s *Server) toolEmulateUnicorn(ctx context.Context, rawArgs json.RawMessage
 		TaskID  string `json:"task_id"`
 		RelPath string `json:"rel_path"`
 		Arch    string `json:"arch"`
+		ABI     string `json:"abi"`
 		Offset  string `json:"offset"`
 		Stop    string `json:"stop"`
 		Vectors string `json:"vectors"`
@@ -1125,6 +1384,10 @@ func (s *Server) toolEmulateUnicorn(ctx context.Context, rawArgs json.RawMessage
 		return mcpErrorResult(err.Error())
 	}
 	arch, err := normalizeUnicornArch(a.Arch)
+	if err != nil {
+		return mcpErrorResult(err.Error())
+	}
+	abi, err := normalizeUnicornABI(a.ABI)
 	if err != nil {
 		return mcpErrorResult(err.Error())
 	}
@@ -1143,7 +1406,7 @@ func (s *Server) toolEmulateUnicorn(ctx context.Context, rawArgs json.RawMessage
 		return mcpErrorResult("write embedded unicorn script: " + err.Error())
 	}
 
-	args := []string{scriptPath, "--binary", full, "--arch", arch}
+	args := []string{scriptPath, "--binary", full, "--arch", arch, "--abi", abi}
 	if a.Offset != "" {
 		if !reNonNegOffset.MatchString(strings.TrimSpace(a.Offset)) {
 			return mcpErrorResult("invalid offset format: expected non-negative hex or decimal integer")
@@ -1168,6 +1431,7 @@ func (s *Server) toolEmulateUnicorn(ctx context.Context, rawArgs json.RawMessage
 	}
 	return mcpJSONResult(map[string]any{
 		"arch":      arch,
+		"abi":       abi,
 		"exit_code": res.ExitCode,
 		"stdout":    truncateStr(res.Stdout, 16384),
 		"stderr":    truncateStr(res.Stderr, 4096),

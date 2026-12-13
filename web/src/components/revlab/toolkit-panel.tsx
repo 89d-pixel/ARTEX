@@ -65,7 +65,7 @@ const DEOBF_MATRIX: DeobfTier[] = [
     level: "L2",
     title: "Control Flow & MBA (OLLVM)",
     targets: "OLLVM fla (CFF), bcf (bogus CFG), sub, opaque predicates, Mixed Boolean-Arithmetic (MBA)",
-    pipeline: "IDA 9.5 gooMBA + d810-ng (Hex-Rays microcode) -> angr / Triton + Z3 · msynth AST oracle",
+    pipeline: "IDA Pro gooMBA + d810-ng (Hex-Rays microcode) -> angr / Triton + Z3 · msynth AST oracle",
     output: "Recovered CFG & clean Hex-Rays pseudocode",
     toolIds: ["goomba", "d810-ng", "msynth", "angr", "triton", "z3"],
     accent: "border-l-amber-500",
@@ -136,7 +136,7 @@ const FALLBACK_CATALOG: RevlabTool[] = [
     phases: ["deep_static"],
     availability: "host_native",
     skill: "revlab-deobfuscate-vm",
-    purpose: "Simplify Mixed Boolean-Arithmetic (MBA) expressions inside Hex-Rays decompiler (IDA Pro 9.5).",
+    purpose: "Simplify Mixed Boolean-Arithmetic (MBA) expressions inside Hex-Rays decompiler (IDA Pro).",
   },
   {
     id: "d810-ng",
@@ -286,7 +286,7 @@ function localizedToolPurpose(tool: RevlabTool): string {
     case "hopper":
       return t("macOS/iOS Objective-C and Swift Mach-O decompilation fallback via Hopper.");
     case "goomba":
-      return t("Simplify Mixed Boolean-Arithmetic (MBA) expressions inside the Hex-Rays decompiler (IDA Pro 9.5).");
+      return t("Simplify Mixed Boolean-Arithmetic (MBA) expressions inside the Hex-Rays decompiler (IDA Pro).");
     case "d810-ng":
       return t("IDA Hex-Rays microcode plugin that unflattens OLLVM CFF, eliminates opaque predicates, and simplifies MBA with Z3.");
     case "msynth":
@@ -499,18 +499,21 @@ export function ToolkitPanel({
 
   const catalog = catalogState === "server" ? tools : catalogState === "built-in-fallback" ? FALLBACK_CATALOG : [];
 
-  // Map tool ID -> online host names where it was detected
-  const detectedHostMap = React.useMemo(() => {
+  // Map tool ID -> online host names (and probed version if available)
+  const { detectedHostMap, probedVersionMap } = React.useMemo(() => {
     const map = new Map<string, string[]>();
+    const versions = new Map<string, string>();
     for (const h of hosts) {
       if (!h.online) continue;
       for (const tid of h.tools ?? []) {
         const list = map.get(tid) ?? [];
         list.push(`${h.name || h.id} (${h.os})`);
         map.set(tid, list);
+        const ver = h.tool_versions?.[tid]?.trim();
+        if (ver && !versions.has(tid)) versions.set(tid, ver);
       }
     }
-    return map;
+    return { detectedHostMap: map, probedVersionMap: versions };
   }, [hosts]);
 
   const activeTierToolIds = React.useMemo(() => {
@@ -810,7 +813,12 @@ export function ToolkitPanel({
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
                       <CardTitle className="flex items-center gap-1.5 text-sm">
-                        <span className="truncate">{tool.name}</span>
+                        <span className="truncate">{tool.name.replace(/\bIDA(?:\s+Pro)?\s+9\.5\b/gi, "IDA Pro")}</span>
+                        {(tool.version?.trim() || probedVersionMap.get(tool.id)) && (
+                          <Badge variant="outline" className="h-4 shrink-0 px-1 font-mono text-[10px]">
+                            {tool.version?.trim() || probedVersionMap.get(tool.id)}
+                          </Badge>
+                        )}
                       </CardTitle>
                       <CardDescription className="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
                         <span>{tool.id}</span>

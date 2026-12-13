@@ -58,7 +58,21 @@ func revlabTargetTopicOptions(target revlabstore.TargetRecord, hasTarget bool, r
 		opts.TargetIsPacked = target.IsPacked
 		opts.TargetIsObfuscated = target.IsObfuscated
 		opts.ObfuscationTags = target.ObfuscationTags
-		opts.StaticIndicators = revlabNormalizeStringList(target.Meta["static_indicators"])
+		indicators := revlabNormalizeStringList(target.Meta["static_indicators"])
+		for _, p := range revlabNormalizeStringList(target.Meta["packer"]) {
+			if !strings.Contains(p, ":") {
+				p = "packer:" + p
+			}
+			indicators = append(indicators, p)
+		}
+		for _, o := range revlabNormalizeStringList(target.Meta["obfuscator"]) {
+			if !strings.Contains(o, ":") {
+				o = "obf:" + o
+			}
+			indicators = append(indicators, o)
+		}
+		indicators = append(indicators, revlabNormalizeStringList(target.Meta["protection_techniques"])...)
+		opts.StaticIndicators = indicators
 	}
 	return opts
 }
@@ -142,7 +156,7 @@ func (s *Server) revlabCallGraphTopic(w http.ResponseWriter, r *http.Request) {
 		opts.StaticIndicators = nil
 	}
 
-	// Step 2 & 3: Compute scope-level 7-dim protection_summary on taskScopedGraph;
+	// Step 2 & 3: Compute scope-level protection_summary on taskScopedGraph;
 	// if protection_category is active, narrow returned nodes/edges on
 	// taskScopedGraph while preserving the full scope-level facet counts.
 	var proj *callgraph.TopicProjection
@@ -151,6 +165,7 @@ func (s *Server) revlabCallGraphTopic(w http.ResponseWriter, r *http.Request) {
 		protSub, protMeta := taskScopedGraph.FilterSubgraph(callgraph.SubgraphFilter{
 			ProtectionCategories: sf.ProtectionCategories,
 			IncludeContextHops:   sf.IncludeContextHops,
+			HideNoise:            sf.HideNoise,
 		})
 		combinedMeta := callgraph.SubgraphMeta{
 			TaskID:               sf.TaskID,
@@ -166,7 +181,22 @@ func (s *Server) revlabCallGraphTopic(w http.ResponseWriter, r *http.Request) {
 		proj = callgraph.ProjectTopicGraphWithOptions(protSub, lens, opts)
 		proj.ProtectionSummary = scopeProj.ProtectionSummary
 	} else {
-		proj = callgraph.ProjectTopicGraphWithOptions(taskScopedGraph, lens, opts)
+		renderGraph := taskScopedGraph
+		if sf.HideNoise {
+			renderGraph = taskScopedGraph.PruneNoise(true)
+			if taskScope == nil {
+				taskScope = &callgraph.SubgraphMeta{
+					MatchedNodes:     renderGraph.NodeCount(),
+					MatchedEdges:     renderGraph.EdgeCount(),
+					TotalTargetNodes: fullGraph.NodeCount(),
+					TotalTargetEdges: fullGraph.EdgeCount(),
+				}
+			} else {
+				taskScope.MatchedNodes = renderGraph.NodeCount()
+				taskScope.MatchedEdges = renderGraph.EdgeCount()
+			}
+		}
+		proj = callgraph.ProjectTopicGraphWithOptions(renderGraph, lens, opts)
 	}
 	writeJSON(w, http.StatusOK, revlabTopicProjectionResponse{
 		TopicProjection: proj,
@@ -504,6 +534,10 @@ func (s *Server) revlabUpsertStructCore(ctx context.Context, targetID string, re
 	rec.ProtocolHint = strings.TrimSpace(revlabCleanText(rec.ProtocolHint, 128))
 	if rec.Fields == nil {
 		rec.Fields = []callgraph.StructField{}
+	} else {
+		for i := range rec.Fields {
+			rec.Fields[i].Type = callgraph.NormalizeStructFieldType(rec.Fields[i].Type)
+		}
 	}
 
 	saved, err := s.revlabSvc().store.UpsertStruct(ctx, rec)
@@ -585,10 +619,12 @@ func (s *Server) revlabDecodeStruct(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		StructID  string               `json:"struct_id"`
-		StructDef *callgraph.StructDef `json:"struct_def"`
-		Hex       string               `json:"hex"`
-		AutoInfer bool                 `json:"auto_infer"`
+		StructID   string               `json:"struct_id"`
+		StructDef  *callgraph.StructDef `json:"struct_def"`
+		Hex        string               `json:"hex"`
+		AutoInfer  bool                 `json:"auto_infer"`
+		Endianness string               `json:"endianness"`
+		PtrSize    int                  `json:"ptr_size"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, revlabMaxStructBodyBytes)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid struct decode JSON: "+err.Error())
@@ -630,10 +666,16 @@ func (s *Server) revlabDecodeStruct(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if req.AutoInfer {
-		inferred := callgraph.InferStructFields(req.Hex)
+		inferred := callgraph.InferStructFieldsWithOptions(req.Hex, callgraph.InferStructOptions{
+			Endianness: req.Endianness,
+			PtrSize:    req.PtrSize,
+		})
 		if len(inferred) > 0 {
 			def.Fields = inferred
 		}
+	}
+	for i := range def.Fields {
+		def.Fields[i].Type = callgraph.NormalizeStructFieldType(def.Fields[i].Type)
 	}
 
 	decoded, err := callgraph.DecodeHexBytes(def, req.Hex)
@@ -698,7 +740,10 @@ func (s *Server) revlabImportAdapter(w http.ResponseWriter, r *http.Request) {
 	var res *callgraph.AdapterImportResult
 	switch adapter {
 	case "unity_il2cpp":
-		res, err = callgraph.ImportUnityIL2CPP(g, payloadBytes)
+		res, err = callgraph.ImportUnityIL2CPPWithOptions(g, payloadBytes, callgraph.IL2CPPOptions{
+			Platform:   string(t.Platform),
+			TargetKind: string(t.Kind),
+		})
 	case "unreal_sdk":
 		res, err = callgraph.ImportUnrealSDK(g, payloadBytes)
 	case "lua", "quickjs", "v8":

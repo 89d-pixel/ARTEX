@@ -112,7 +112,7 @@ const FILE_CATEGORY_ORDER: readonly FileCategory[] = [
   "binary",
 ];
 
-const FILE_CATEGORY_META: Record<FileCategory, { label: string; icon: LucideIcon; tone: string }> = {
+const FILE_CATEGORY_META: Record<string, { label: string; icon: LucideIcon; tone: string }> = {
   manifest: {
     label: t("Manifests and descriptors"),
     icon: FileTextIcon,
@@ -150,6 +150,25 @@ const FILE_CATEGORY_META: Record<FileCategory, { label: string; icon: LucideIcon
   },
 };
 
+function humanizeCategory(cat: string): string {
+  const cleaned = cat.trim().replace(/[_-]+/g, " ");
+  if (!cleaned) return t("Other files");
+  return cleaned
+    .split(/\s+/)
+    .map((part) => (part.length <= 3 ? part.toUpperCase() : part[0].toUpperCase() + part.slice(1)))
+    .join(" ");
+}
+
+function fileCategoryMeta(category: string): { label: string; icon: LucideIcon; tone: string } {
+  return (
+    FILE_CATEGORY_META[category] ?? {
+      label: humanizeCategory(category),
+      icon: FileIcon,
+      tone: "text-muted-foreground",
+    }
+  );
+}
+
 const LAYER_META: Record<CallGraphLayer, { label: string; chip: string }> = {
   entry: {
     label: t("Entry points"),
@@ -173,7 +192,7 @@ const LAYER_META: Record<CallGraphLayer, { label: string; chip: string }> = {
   },
 };
 
-const BEHAVIOR_META: Record<CallGraphBehavior, { label: string; chip: string }> = {
+const BEHAVIOR_META: Record<string, { label: string; chip: string }> = {
   memory: { label: t("Memory"), chip: "border-cyan-500/30 bg-cyan-500/15 text-cyan-700 dark:text-cyan-300" },
   process: { label: t("Process"), chip: "border-red-500/30 bg-red-500/15 text-red-700 dark:text-red-300" },
   hook: { label: "Hook", chip: "border-fuchsia-500/30 bg-fuchsia-500/15 text-fuchsia-700 dark:text-fuchsia-300" },
@@ -210,13 +229,9 @@ const MAPPING_SOURCE_LABEL: Record<string, { label: string; chip: string }> = {
   },
 };
 
-const VALID_LANGS: readonly CallGraphLang[] = ["java", "kotlin", "native", "objc", "swift", "pe_native"];
-
 function toCallGraphLang(lang?: string): CallGraphLang {
-  if (lang && (VALID_LANGS as readonly string[]).includes(lang)) {
-    return lang as CallGraphLang;
-  }
-  return "native";
+  const cleaned = lang?.trim().toLowerCase();
+  return cleaned ? (cleaned as CallGraphLang) : "native";
 }
 
 function formatBytes(size?: number): string {
@@ -811,16 +826,33 @@ export function ProjectCodeReader({
     const q = treeSearch.trim().toLowerCase();
     const matched = q
       ? list.filter((f) => {
-          const catLabel = FILE_CATEGORY_META[f.category]?.label ?? f.category;
+          const catLabel = fileCategoryMeta(f.category).label;
           const kindLabel = f.kind === "archive" ? "归档 archive" : "工作区 workspace";
           return `${f.name}\n${f.path}\n${catLabel}\n${kindLabel}`.toLowerCase().includes(q);
         })
       : list;
 
+    const byCat = new Map<string, RevlabCodeFileItem[]>();
+    for (const f of matched) {
+      const key = f.category?.trim() || "other";
+      const arr = byCat.get(key);
+      if (arr) arr.push(f);
+      else byCat.set(key, [f]);
+    }
+
     const groups: Array<{ category: FileCategory; items: RevlabCodeFileItem[] }> = [];
+    const seen = new Set<string>();
     for (const cat of FILE_CATEGORY_ORDER) {
-      const items = matched.filter((f) => f.category === cat);
-      if (items.length > 0) {
+      const items = byCat.get(cat);
+      if (items && items.length > 0) {
+        groups.push({ category: cat, items });
+        seen.add(cat);
+      }
+    }
+    const extraCats = [...byCat.keys()].filter((c) => !seen.has(c)).sort((a, b) => a.localeCompare(b));
+    for (const cat of extraCats) {
+      const items = byCat.get(cat);
+      if (items && items.length > 0) {
         groups.push({ category: cat, items });
       }
     }
@@ -1465,7 +1497,7 @@ export function ProjectCodeReader({
                     </div>
                   )}
                   {groupedFiles.map((group) => {
-                    const meta = FILE_CATEGORY_META[group.category];
+                    const meta = fileCategoryMeta(group.category);
                     const CatIcon = meta.icon;
                     const collapsed = Boolean(collapsedCategories[group.category]);
                     return (

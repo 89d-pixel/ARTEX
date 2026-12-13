@@ -62,6 +62,7 @@ func probeWithConfig(ctx context.Context, cfg Config, c ToolConfig) ProbeResult 
 		acc.pythonModules = base.PythonModules
 	} else {
 		probeOS(ctx, acc)
+		probeOptionalCLITools(acc)
 		probeRevlabStaticImage(ctx, acc, firstNonEmpty(acc.paths["docker"], findDockerCLI()), runCommand)
 	}
 	acc.finish(ctx, cfg, c)
@@ -168,6 +169,60 @@ func (a *probeAcc) addPath(pathKey, p string) {
 // revlabStaticImage is the offline deobfuscation sandbox built by
 // docker-compose.revlab.yml (--profile build-only).
 const revlabStaticImage = "artex-mcp-revlab-static:local"
+
+// probeOptionalCLITools discovers optional cross-platform RE CLIs (such as
+// Detect-It-Easy CLI `diec`) without executing any subprocesses. Missing tools
+// are silently skipped.
+func probeOptionalCLITools(acc *probeAcc) {
+	if diec := findDIECBinary(); diec != "" {
+		acc.addTool("diec", "diec", diec)
+	}
+}
+
+func findDIECBinary() string {
+	home, _ := os.UserHomeDir()
+	names := []string{"diec"}
+	var dirs []string
+	switch runtime.GOOS {
+	case "darwin":
+		dirs = []string{
+			"/opt/homebrew/bin",
+			"/usr/local/bin",
+			"/usr/bin",
+			"/Applications/Detect It Easy.app/Contents/MacOS",
+		}
+		if home != "" {
+			dirs = append(dirs,
+				filepath.Join(home, ".local", "bin"),
+				filepath.Join(home, "Applications", "Detect It Easy.app", "Contents", "MacOS"),
+			)
+		}
+	case "windows":
+		names = []string{"diec.exe"}
+		progFiles := os.Getenv("ProgramFiles")
+		if progFiles == "" {
+			progFiles = `C:\Program Files`
+		}
+		dirs = []string{
+			filepath.Join(progFiles, "Detect It Easy"),
+			filepath.Join(progFiles, "die"),
+		}
+		if scoop := envValue("SCOOP"); scoop != "" {
+			dirs = append(dirs, filepath.Join(scoop, "shims"))
+		} else if home != "" {
+			dirs = append(dirs, filepath.Join(home, "scoop", "shims"))
+		}
+		if choco := envValue("ChocolateyInstall"); choco != "" {
+			dirs = append(dirs, filepath.Join(choco, "bin"))
+		}
+	default:
+		dirs = []string{"/usr/local/bin", "/usr/bin", "/snap/bin"}
+		if home != "" {
+			dirs = append(dirs, filepath.Join(home, ".local", "bin"))
+		}
+	}
+	return findExecutable(names, dirs...)
+}
 
 // findDockerCLI locates docker where the OS probes do not (macOS and Windows
 // only record it on Linux, for redroid). Docker Desktop installs outside PATH

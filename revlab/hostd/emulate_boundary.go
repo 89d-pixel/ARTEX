@@ -23,26 +23,30 @@ const (
 // EmulateBoundaryRequest is the body of POST /v1/emulate/boundary.
 type EmulateBoundaryRequest struct {
 	Arch       string           `json:"arch,omitempty"`
+	ABI        string           `json:"abi,omitempty"`
 	CodeHex    string           `json:"code_hex,omitempty"`
 	TaskID     string           `json:"task_id,omitempty"`
 	RelPath    string           `json:"rel_path,omitempty"`
 	EntryAddr  string           `json:"entry_addr,omitempty"`
 	StopOffset string           `json:"stop_offset,omitempty"`
 	Inputs     []map[string]any `json:"inputs,omitempty"`
+	LibcStubs  map[string]any   `json:"libc_stubs,omitempty"`
 	MaxSteps   int              `json:"max_steps,omitempty"`
 	TimeoutMs  int              `json:"timeout_ms,omitempty"`
 }
 
 // EmulateBoundaryCase captures one input vector execution outcome.
 type EmulateBoundaryCase struct {
-	Input       map[string]any   `json:"input"`
-	Registers   map[string]int64 `json:"registers,omitempty"`
-	ReturnReg   string           `json:"return_reg,omitempty"`
-	ReturnValue int64            `json:"return_value"`
-	PC          string           `json:"pc,omitempty"`
-	Steps       int              `json:"steps"`
-	Fault       bool             `json:"fault"`
-	Error       string           `json:"error,omitempty"`
+	Input           map[string]any   `json:"input"`
+	Registers       map[string]int64 `json:"registers,omitempty"`
+	ReturnReg       string           `json:"return_reg,omitempty"`
+	ReturnValue     int64            `json:"return_value"`
+	PC              string           `json:"pc,omitempty"`
+	Steps           int              `json:"steps"`
+	Fault           bool             `json:"fault"`
+	Error           string           `json:"error,omitempty"`
+	FaultDiagnostic map[string]any   `json:"fault_diagnostic,omitempty"`
+	LibcCalls       []map[string]any `json:"libc_calls,omitempty"`
 }
 
 // EmulateBoundaryResponse is returned by POST /v1/emulate/boundary.
@@ -63,12 +67,31 @@ func normalizeUnicornArch(raw string) (string, error) {
 		return "arm64", nil
 	case "arm", "armeabi", "armeabi-v7a", "armv7", "arm32":
 		return "arm", nil
+	case "thumb", "thumb2", "thumbv7", "arm-thumb":
+		return "thumb", nil
 	case "x86_64", "amd64", "x64":
 		return "x86_64", nil
 	case "x86", "i386", "i686", "x86_32":
 		return "x86", nil
+	case "mips", "mipsbe", "mips32", "mips32be":
+		return "mips", nil
+	case "mipsel", "mipsle", "mips32el", "mips32le":
+		return "mipsel", nil
 	default:
-		return "", fmt.Errorf("unsupported arch %q (want arm64, arm, x86_64, or x86)", raw)
+		return "", fmt.Errorf("unsupported arch %q (want arm64, arm, thumb, x86_64, x86, mips, or mipsel)", raw)
+	}
+}
+
+func normalizeUnicornABI(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "auto":
+		return "auto", nil
+	case "sysv", "unix", "linux", "darwin", "posix":
+		return "sysv", nil
+	case "win64", "windows", "ms", "msvc":
+		return "win64", nil
+	default:
+		return "", fmt.Errorf("unsupported abi %q (want auto, sysv, or win64)", raw)
 	}
 }
 
@@ -93,6 +116,11 @@ func (s *Server) handleEmulateBoundary(w http.ResponseWriter, r *http.Request) {
 	}
 
 	arch, err := normalizeUnicornArch(req.Arch)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	abi, err := normalizeUnicornABI(req.ABI)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -199,15 +227,20 @@ func (s *Server) handleEmulateBoundary(w http.ResponseWriter, r *http.Request) {
 	if len(inputs) == 0 {
 		inputs = []map[string]any{{}}
 	}
-	stdinPayload, err := json.Marshal(map[string]any{
+	payloadMap := map[string]any{
 		"arch":        arch,
+		"abi":         abi,
 		"code_hex":    codeHex,
 		"entry_addr":  entryAddr,
 		"stop_offset": stopOffset,
 		"inputs":      inputs,
 		"max_steps":   maxSteps,
 		"timeout_ms":  timeoutMs,
-	})
+	}
+	if len(req.LibcStubs) > 0 {
+		payloadMap["libc_stubs"] = req.LibcStubs
+	}
+	stdinPayload, err := json.Marshal(payloadMap)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "marshal boundary payload: "+err.Error())
 		return

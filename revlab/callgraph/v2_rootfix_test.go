@@ -531,3 +531,181 @@ func TestAdaptersLocatorAndStaticExtractEdgeCases(t *testing.T) {
 		t.Fatalf("resolveBlockOwner truncated '@': got %q", owner)
 	}
 }
+
+func TestDynamicProtectionTaxonomyNoPackerFalsePositiveAndCustomPassThrough(t *testing.T) {
+	// 1. Ordinary JNI_OnLoad / dlopen / dlsym / System.loadLibrary / DexClassLoader /
+	//    nativeInit / NativeGuard / ELF init_array MUST produce 0 commercial_packer hits
+	//    and 0 packer:* entries in DetectedTechniques (fixes the "商业加壳 138" false positive!).
+	gPlain := New("tgt-unpacked-app")
+	gPlain.Merge([]Node{
+		{ID: "jni:libxt_guard.so!JNI_OnLoad", Name: "JNI_OnLoad", Lang: LangNative, Pkg: "libxt_guard.so", Meta: map[string]any{"layer": "bridge", "tags": []string{"jni"}}},
+		{ID: "native:libxt_guard.so!dlopen", Name: "dlopen", Lang: LangNative, Pkg: "libxt_guard.so", Meta: map[string]any{"layer": "native"}},
+		{ID: "native:libxt_guard.so!dlsym", Name: "dlsym", Lang: LangNative, Pkg: "libxt_guard.so", Meta: map[string]any{"layer": "native"}},
+		{ID: "native:libxt_guard.so!dl_iterate_phdr", Name: "dl_iterate_phdr", Lang: LangNative, Pkg: "libxt_guard.so", Meta: map[string]any{"layer": "native"}},
+		{ID: "native:libxt_guard.so!nativeInit", Name: "nativeInit", Lang: LangNative, Pkg: "libxt_guard.so", Meta: map[string]any{"layer": "native", "packer": "none"}},
+		{ID: "native:libxt_guard.so!init_array_0", Name: ".init_array[0]", Lang: LangNative, Pkg: "libxt_guard.so", Meta: map[string]any{"layer": "native", "packer": "未加壳"}},
+		{ID: "java:java.lang.System.loadLibrary", Name: "System.loadLibrary", Lang: LangJava, Meta: map[string]any{"layer": "bridge"}},
+		{ID: "java:dalvik.system.DexClassLoader.loadClass", Name: "DexClassLoader.loadClass", Lang: LangJava, Meta: map[string]any{"layer": "app"}},
+		{ID: "java:dalvik.system.InMemoryDexClassLoader.init", Name: "InMemoryDexClassLoader.<init>", Lang: LangJava, Meta: map[string]any{"layer": "app"}},
+		{ID: "Lcom/xt/launcher/account/NativeGuard;-><clinit>()V", Name: "<clinit>", Lang: LangJava, Meta: map[string]any{"layer": "bridge", "semantic_name": "NativeGuard 静态初始化入口"}},
+		{ID: "Lcom/xt/launcher/account/NativeGuard;->nativeExtractRtAsset(Landroid/content/res/AssetManager;)Z", Name: "nativeExtractRtAsset", Lang: LangJava, Meta: map[string]any{"layer": "bridge", "semantic_name": "rt.pak 原生资源释放"}},
+	}, nil)
+
+	plainProj := ProjectTopicGraphWithOptions(gPlain, LensProtectionMap, TopicProjectionOptions{
+		TargetIsPacked: false,
+	})
+	if plainProj.ProtectionSummary == nil {
+		t.Fatalf("expected ProtectionSummary on plain projection")
+	}
+	for _, dim := range plainProj.ProtectionSummary.Dimensions {
+		if dim.Category == ProtCommercialPacker {
+			if dim.Status != ProtectionStatusNotFound || dim.EvidenceNodeCount != 0 {
+				t.Fatalf("ordinary JNI/dlopen/loadLibrary/DexClassLoader/nativeInit falsely triggered commercial_packer: %+v", dim)
+			}
+		}
+	}
+	for _, tech := range plainProj.ProtectionSummary.DetectedTechniques {
+		if tech.Group == TechGroupPacker || strings.HasPrefix(tech.ID, "packer:") {
+			t.Fatalf("ordinary native/loader nodes falsely surfaced packer technique: %+v", tech)
+		}
+		if tech.Status == ProtectionStatusNotFound {
+			t.Fatalf("DetectedTechniques must NEVER contain not_found entry: %+v", tech)
+		}
+	}
+	if sub, _ := gPlain.FilterSubgraph(SubgraphFilter{ProtectionCategories: []string{ProtCommercialPacker}}); sub.NodeCount() != 0 {
+		t.Fatalf("FilterSubgraph(commercial_packer) on unpacked app returned %d nodes, want 0", sub.NodeCount())
+	}
+
+	// 2. Sample with packer:ijiami + packer:vmprotect + obf:ollvm_cff + custom AI tag
+	//    packer:custom_vmp_x86 MUST dynamically surface ALL 4 exact techniques in
+	//    DetectedTechniques, populate TopicNode.DetectedTechniques, omit packer:generic
+	//    & not_found entries, and support FilterSubgraph by any dynamic technique ID!
+	gMulti := New("tgt-multi-tech")
+	gMulti.Merge([]Node{
+		{
+			ID:       "native:libexec.so!ijiami_loader",
+			Name:     "ijiami_loader",
+			Lang:     LangNative,
+			HitCount: 4,
+			Meta: map[string]any{
+				"layer":  "native",
+				"source": "static_extract",
+				"tags":   []string{"packer:ijiami"},
+			},
+		},
+		{
+			ID:   "pe:game.exe!vmp_entry",
+			Name: "vmp_entry",
+			Lang: LangPENative,
+			Meta: map[string]any{
+				"layer":  "native",
+				"source": "static_extract",
+				"packer": "vmprotect",
+			},
+		},
+		{
+			ID:   "native:libcore.so!dispatcher_cff",
+			Name: "dispatcher_cff",
+			Lang: LangNative,
+			Meta: map[string]any{
+				"layer":      "native",
+				"source":     "static_extract",
+				"obfuscator": "ollvm_cff",
+			},
+		},
+		{
+			ID:   "pe:game.exe!custom_vm_dispatch",
+			Name: "custom_vm_dispatch",
+			Lang: LangPENative,
+			Meta: map[string]any{
+				"layer":  "native",
+				"source": "static_extract",
+				"tags":   []string{"packer:custom_vmp_x86"},
+			},
+		},
+		{
+			ID:   "java:com.demo.PlainHelper.format",
+			Name: "format",
+			Lang: LangJava,
+			Meta: map[string]any{"layer": "app", "source": "static_extract"},
+		},
+	}, nil)
+
+	multiProj := ProjectTopicGraphWithOptions(gMulti, LensProtectionMap, TopicProjectionOptions{
+		TargetIsPacked: true,
+	})
+	if multiProj.ProtectionSummary == nil {
+		t.Fatalf("expected ProtectionSummary on multi-tech projection")
+	}
+	techByID := make(map[string]DetectedProtectionTechnique, len(multiProj.ProtectionSummary.DetectedTechniques))
+	for _, tech := range multiProj.ProtectionSummary.DetectedTechniques {
+		if tech.Status == ProtectionStatusNotFound {
+			t.Fatalf("DetectedTechniques must never include not_found: %+v", tech)
+		}
+		if tech.ID == "packer:generic" {
+			t.Fatalf("packer:generic must NOT be emitted when specific packers were detected: %+v", multiProj.ProtectionSummary.DetectedTechniques)
+		}
+		techByID[tech.ID] = tech
+	}
+
+	wantTechs := []struct {
+		id      string
+		label   string
+		group   string
+		wantDyn int
+	}{
+		{"packer:ijiami", "爱加密", TechGroupPacker, 1},
+		{"packer:vmprotect", "VMProtect", TechGroupPacker, 0},
+		{"obf:ollvm_cff", "OLLVM 控制流平坦化", TechGroupObfuscation, 0},
+		{"packer:custom_vmp_x86", "custom_vmp_x86 (加壳)", TechGroupPacker, 0},
+	}
+	for _, want := range wantTechs {
+		got, ok := techByID[want.id]
+		if !ok {
+			t.Fatalf("missing expected dynamic technique %q in %+v", want.id, multiProj.ProtectionSummary.DetectedTechniques)
+		}
+		if got.Label != want.label || got.Group != want.group || got.Status != ProtectionStatusDetected || got.EvidenceNodeCount != 1 || got.DynamicVerifiedCount != want.wantDyn {
+			t.Fatalf("technique %q mismatch: got %+v, want label=%q group=%q status=detected count=1 dyn=%d", want.id, got, want.label, want.group, want.wantDyn)
+		}
+	}
+
+	// Verify TopicNode.DetectedTechniques is populated on each node.
+	nodeTechs := make(map[string][]string, len(multiProj.Nodes))
+	for _, tn := range multiProj.Nodes {
+		nodeTechs[tn.ID] = tn.DetectedTechniques
+	}
+	if strings.Join(nodeTechs["native:libexec.so!ijiami_loader"], ",") != "packer:ijiami" {
+		t.Fatalf("unexpected TopicNode.DetectedTechniques for ijiami_loader: %v", nodeTechs["native:libexec.so!ijiami_loader"])
+	}
+	if strings.Join(nodeTechs["pe:game.exe!custom_vm_dispatch"], ",") != "packer:custom_vmp_x86" {
+		t.Fatalf("unexpected TopicNode.DetectedTechniques for custom_vm_dispatch: %v", nodeTechs["pe:game.exe!custom_vm_dispatch"])
+	}
+
+	// Verify FilterSubgraph by specific dynamic technique IDs isolates ONLY matching nodes!
+	subIjiami, _ := gMulti.FilterSubgraph(SubgraphFilter{ProtectionCategories: []string{"packer:ijiami"}})
+	if subIjiami.NodeCount() != 1 {
+		t.Fatalf("FilterSubgraph(packer:ijiami) expected 1 node, got %d (%v)", subIjiami.NodeCount(), subIjiami.Nodes())
+	}
+	if _, ok := subIjiami.Node("native:libexec.so!ijiami_loader"); !ok {
+		t.Fatalf("FilterSubgraph(packer:ijiami) missing ijiami_loader")
+	}
+
+	subCustom, _ := gMulti.FilterSubgraph(SubgraphFilter{ProtectionCategories: []string{"packer:custom_vmp_x86"}})
+	if subCustom.NodeCount() != 1 {
+		t.Fatalf("FilterSubgraph(packer:custom_vmp_x86) expected 1 node, got %d (%v)", subCustom.NodeCount(), subCustom.Nodes())
+	}
+	if _, ok := subCustom.Node("pe:game.exe!custom_vm_dispatch"); !ok {
+		t.Fatalf("FilterSubgraph(packer:custom_vmp_x86) missing custom_vm_dispatch")
+	}
+
+	subCFF, _ := gMulti.FilterSubgraph(SubgraphFilter{ProtectionCategories: []string{"obf:ollvm_cff"}})
+	if subCFF.NodeCount() != 1 {
+		t.Fatalf("FilterSubgraph(obf:ollvm_cff) expected 1 node, got %d", subCFF.NodeCount())
+	}
+
+	// Macro category commercial_packer still matches all 3 packer nodes (and excludes CFF & PlainHelper).
+	subMacroPacker, _ := gMulti.FilterSubgraph(SubgraphFilter{ProtectionCategories: []string{ProtCommercialPacker}})
+	if subMacroPacker.NodeCount() != 3 {
+		t.Fatalf("FilterSubgraph(commercial_packer) expected 3 packer nodes, got %d", subMacroPacker.NodeCount())
+	}
+}

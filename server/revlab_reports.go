@@ -1029,7 +1029,7 @@ func (s *Server) revlabExportReport(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	label := firstNonEmpty(t.Label, t.ID)
-	proj := callgraph.ProjectTopicGraph(data.Graph, callgraph.LensSecurityAudit, reviewedMap)
+	proj := callgraph.ProjectTopicGraphWithOptions(data.Graph, callgraph.LensSecurityAudit, revlabTargetTopicOptions(t, true, reviewedMap))
 	ensureTargetPackedGap(t, label, data.Graph, proj)
 	assess := evaluateReportAssessment(t, proj, data)
 	manifest := assess.Manifest
@@ -1075,7 +1075,13 @@ func (s *Server) revlabExportReport(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
 			w.Header().Set("X-Content-Type-Options", "nosniff")
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
+		graphSummary := map[string]any{
+			"stats":          proj.Stats,
+			"conflict_count": proj.ConflictCount,
+			"gaps":           proj.Gaps,
+			"flows_count":    len(data.Flows),
+		}
+		secPayload := map[string]any{
 			"audience":      "security",
 			"generated_at":  manifest.GeneratedAt,
 			"target_id":     t.ID,
@@ -1097,26 +1103,26 @@ func (s *Server) revlabExportReport(w http.ResponseWriter, r *http.Request) {
 				"platform": t.Platform,
 				"sha256":   t.SHA256,
 			},
-			"policy": revlabTargetPolicyResponse(data.Policy),
-			"graph_summary": map[string]any{
-				"stats":          proj.Stats,
-				"conflict_count": proj.ConflictCount,
-				"gaps":           proj.Gaps,
-				"flows_count":    len(data.Flows),
-			},
+			"policy":           revlabTargetPolicyResponse(data.Policy),
+			"graph_summary":    graphSummary,
 			"verified_symbols": verifiedSyms,
 			"structs":          data.Structs,
 			"verifications":    data.Plans,
 			"timeline_summary": map[string]any{
-				"window":         "all_time",
-				"total_events":   data.TotalEvents,
-				"latest_seq":     data.LatestTimelineSeq,
-				"boundary_seq":   data.BoundarySeq,
-				"boundary_end":   data.BoundarySeqEnd,
-				"by_kind":        data.TimelineByKind,
+				"window":       "all_time",
+				"total_events": data.TotalEvents,
+				"latest_seq":   data.LatestTimelineSeq,
+				"boundary_seq": data.BoundarySeq,
+				"boundary_end": data.BoundarySeqEnd,
+				"by_kind":      data.TimelineByKind,
 			},
 			"research_entries": data.Entries,
-		})
+		}
+		if proj.ProtectionSummary != nil && len(proj.ProtectionSummary.DetectedTechniques) > 0 {
+			graphSummary["detected_techniques"] = proj.ProtectionSummary.DetectedTechniques
+			secPayload["detected_techniques"] = proj.ProtectionSummary.DetectedTechniques
+		}
+		writeJSON(w, http.StatusOK, secPayload)
 
 	case "executive":
 		rawBody := renderExecutiveMarkdownBody(t, label, proj, assess)
@@ -1211,6 +1217,16 @@ func renderRDMarkdownReport(
 	fmt.Fprintf(&b, "| Human Reviewed Nodes | %d |\n", proj.Stats.HumanReviewedNodes)
 	fmt.Fprintf(&b, "| Evidence Conflicts | %d |\n", proj.ConflictCount)
 	fmt.Fprintf(&b, "| Explicit Blind-Spot Gaps | %d |\n\n", proj.Stats.GapCount)
+
+	if proj.ProtectionSummary != nil && len(proj.ProtectionSummary.DetectedTechniques) > 0 {
+		b.WriteString("## Detected Protection Techniques\n\n")
+		b.WriteString("| Technique | Label | Group | Status | Evidence Nodes | Dynamic Verified | Signals |\n|---|---|---|---|---|---|---|\n")
+		for _, tech := range proj.ProtectionSummary.DetectedTechniques {
+			fmt.Fprintf(&b, "| `%s` | %s | `%s` | `%s` | %d | %d | %s |\n",
+				tech.ID, tech.Label, tech.Group, tech.Status, tech.EvidenceNodeCount, tech.DynamicVerifiedCount, strings.Join(tech.MatchedSignals, ", "))
+		}
+		b.WriteString("\n")
+	}
 
 	if len(flows) > 0 {
 		b.WriteString("## 2. Feature Flows\n\n")
@@ -1312,17 +1328,48 @@ func renderExecutiveMarkdownBody(
 	}
 
 	b.WriteString("## Risk Distribution\n\n")
-	fmt.Fprintf(&b, "| Finding Category | Count | Severity |\n|---|---|---|\n")
-	fmt.Fprintf(&b, "| Client-Trust Flaws / Vulnerable Checks | %d | Critical |\n", vc["client-trust-flaw"])
-	fmt.Fprintf(&b, "| Stability / Logic Bugs | %d | High |\n", vc["stability-logic-bug"])
-	fmt.Fprintf(&b, "| Verification Restore Failures | %d | Critical |\n", m.RestoreFailedPlans)
-	fmt.Fprintf(&b, "| Verification Execution Failures | %d | High |\n", m.FailedPlans)
-	fmt.Fprintf(&b, "| Unexecuted / Pending Verification Plans | %d | Medium |\n", m.PendingPlans)
-	fmt.Fprintf(&b, "| Inconclusive Verification Plans | %d | Medium |\n", m.InconclusivePlans)
-	fmt.Fprintf(&b, "| Self-Protection Triggers Requiring Review | %d | Medium |\n", m.ProtectionTriggeredPlans)
-	fmt.Fprintf(&b, "| ServerRPC Endpoints Requiring Audit | %d | Medium |\n", assess.ServerRPCCount)
-	fmt.Fprintf(&b, "| Static/Dynamic Evidence Conflicts | %d | Medium |\n", proj.ConflictCount)
-	fmt.Fprintf(&b, "| Server-Authoritative Controls Verified | %d | Info |\n\n", vc["server-authoritative"])
+	type riskRow struct {
+		label    string
+		count    int
+		severity string
+	}
+	riskRows := []riskRow{
+		{"Client-Trust Flaws / Vulnerable Checks", vc["client-trust-flaw"], "Critical"},
+		{"Stability / Logic Bugs", vc["stability-logic-bug"], "High"},
+		{"Verification Restore Failures", m.RestoreFailedPlans, "Critical"},
+		{"Verification Execution Failures", m.FailedPlans, "High"},
+		{"Unexecuted / Pending Verification Plans", m.PendingPlans, "Medium"},
+		{"Inconclusive Verification Plans", m.InconclusivePlans, "Medium"},
+		{"Self-Protection Triggers Requiring Review", m.ProtectionTriggeredPlans, "Medium"},
+		{"ServerRPC Endpoints Requiring Audit", assess.ServerRPCCount, "Medium"},
+		{"Static/Dynamic Evidence Conflicts", proj.ConflictCount, "Medium"},
+		{"Server-Authoritative Controls Verified", vc["server-authoritative"], "Info"},
+	}
+	var nonZeroRows []riskRow
+	for _, row := range riskRows {
+		if row.count > 0 {
+			nonZeroRows = append(nonZeroRows, row)
+		}
+	}
+	if len(nonZeroRows) > 0 {
+		b.WriteString("| Finding Category | Count | Severity |\n|---|---|---|\n")
+		for _, row := range nonZeroRows {
+			fmt.Fprintf(&b, "| %s | %d | %s |\n", row.label, row.count, row.severity)
+		}
+		b.WriteString("\n")
+	} else {
+		b.WriteString("_No non-zero risk counts recorded._\n\n")
+	}
+
+	if proj.ProtectionSummary != nil && len(proj.ProtectionSummary.DetectedTechniques) > 0 {
+		b.WriteString("## Detected Protection Techniques\n\n")
+		b.WriteString("| Technique | Label | Group | Status | Evidence Nodes |\n|---|---|---|---|---|\n")
+		for _, tech := range proj.ProtectionSummary.DetectedTechniques {
+			fmt.Fprintf(&b, "| `%s` | %s | `%s` | `%s` | %d |\n",
+				tech.ID, tech.Label, tech.Group, tech.Status, tech.EvidenceNodeCount)
+		}
+		b.WriteString("\n")
+	}
 
 	b.WriteString("## Analysis Coverage & Open Gaps\n\n")
 	covPct := 0.0
@@ -1537,6 +1584,38 @@ func buildSARIFReport(
 		})
 	}
 
+	hasDetectedTechs := proj.ProtectionSummary != nil && len(proj.ProtectionSummary.DetectedTechniques) > 0
+	if hasDetectedTechs {
+		rules = append(rules, map[string]any{
+			"id":                   "REVLAB-007",
+			"name":                 "DetectedProtectionTechnique",
+			"shortDescription":     map[string]any{"text": "Data-driven protection, obfuscation, or packing technique detected on target"},
+			"defaultConfiguration": map[string]any{"level": "note"},
+		})
+		for _, tech := range proj.ProtectionSummary.DetectedTechniques {
+			anchorID := ""
+			if len(tech.RepresentativeNodeIDs) > 0 {
+				anchorID = tech.RepresentativeNodeIDs[0]
+			}
+			nodeFile, nodeSym := resolveNodeFile(anchorID)
+			results = append(results, map[string]any{
+				"ruleId":    "REVLAB-007",
+				"level":     "note",
+				"message":   map[string]any{"text": fmt.Sprintf("Detected protection technique %s (%s, group=%s, status=%s, evidence_nodes=%d)", tech.ID, tech.Label, tech.Group, tech.Status, tech.EvidenceNodeCount)},
+				"locations": makeLocation(firstNonEmpty(anchorID, tech.ID), firstNonEmpty(nodeSym, tech.Label), nodeFile),
+				"properties": map[string]any{
+					"technique_id":           tech.ID,
+					"technique_label":        tech.Label,
+					"technique_group":        tech.Group,
+					"status":                 tech.Status,
+					"evidence_node_count":    tech.EvidenceNodeCount,
+					"dynamic_verified_count": tech.DynamicVerifiedCount,
+					"matched_signals":        tech.MatchedSignals,
+				},
+			})
+		}
+	}
+
 	sort.SliceStable(results, func(i, j int) bool {
 		ri, _ := results[i]["ruleId"].(string)
 		rj, _ := results[j]["ruleId"].(string)
@@ -1545,6 +1624,17 @@ func buildSARIFReport(
 
 	m := assess.Manifest
 	execSuccessful := m.Completeness == "complete" && m.EvaluationStatus != "execution_failed"
+	runProps := map[string]any{
+		"target_id":      t.ID,
+		"target_label":   label,
+		"target_sha256":  t.SHA256,
+		"integrity":      m,
+		"conclusion":     assess.Conclusion,
+		"clean_verified": assess.CleanVerified,
+	}
+	if hasDetectedTechs {
+		runProps["detected_techniques"] = proj.ProtectionSummary.DetectedTechniques
+	}
 
 	return map[string]any{
 		"$schema": revlabSARIFSchemaURI,
@@ -1565,15 +1655,8 @@ func buildSARIFReport(
 						"endTimeUtc":          m.GeneratedAt,
 					},
 				},
-				"properties": map[string]any{
-					"target_id":      t.ID,
-					"target_label":   label,
-					"target_sha256":  t.SHA256,
-					"integrity":      m,
-					"conclusion":     assess.Conclusion,
-					"clean_verified": assess.CleanVerified,
-				},
-				"results": results,
+				"properties": runProps,
+				"results":    results,
 			},
 		},
 	}
@@ -1601,15 +1684,81 @@ type revlabPlaybook struct {
 	PromptTemplates []string             `json:"prompt_templates"`
 }
 
-// GET /api/revlab/playbooks
-func (s *Server) revlabListPlaybooks(w http.ResponseWriter, _ *http.Request) {
+// revlabPlaybookToolsForTarget returns format/platform-appropriate tooling for
+// a playbook so Windows PE / Linux ELF / iOS Mach-O / Firmware targets never
+// list Android-only tools like jadx/adb.
+func revlabPlaybookToolsForTarget(playbookID string, t revlabstore.TargetRecord) []string {
+	kind := strings.ToLower(strings.TrimSpace(string(t.Kind)))
+	plat := strings.ToLower(strings.TrimSpace(string(t.Platform)))
+	isPE := kind == "pe" || kind == "exe" || kind == "dll" || kind == "sys" || plat == "windows"
+	isApple := kind == "ipa" || kind == "macho" || kind == "dylib" || plat == "ios" || plat == "macos"
+	isFirmware := kind == "firmware" || kind == "bin" || kind == "img" || kind == "fw" || plat == "firmware" || plat == "embedded"
+	isELF := kind == "elf" || kind == "so" || plat == "linux"
+	isAndroid := kind == "apk" || kind == "dex" || plat == "android"
+
+	switch playbookID {
+	case "feature-implementation":
+		switch {
+		case isPE:
+			return []string{"ida", "neverd", "ghidra", "x64dbg", "frida"}
+		case isApple:
+			return []string{"ida", "neverd", "ghidra", "lldb", "frida"}
+		case isFirmware:
+			return []string{"ghidra", "ida", "neverd", "unicorn"}
+		case isELF && !isAndroid:
+			return []string{"ida", "neverd", "ghidra", "gdb", "frida"}
+		default:
+			return []string{"jadx", "ida", "neverd", "adb", "frida"}
+		}
+	case "game-skill-audit":
+		switch {
+		case isPE:
+			return []string{"il2cppdumper", "ida", "neverd", "x64dbg", "frida"}
+		case isApple:
+			return []string{"il2cppdumper", "ida", "neverd", "lldb", "frida"}
+		default:
+			return []string{"il2cppdumper", "ida", "neverd", "ghidra", "frida"}
+		}
+	case "self-protection-map":
+		switch {
+		case isPE:
+			return []string{"ida", "neverd", "ghidra", "x64dbg", "frida"}
+		case isApple:
+			return []string{"ida", "neverd", "ghidra", "lldb", "frida"}
+		case isFirmware:
+			return []string{"ghidra", "ida", "neverd", "unicorn"}
+		case isELF && !isAndroid:
+			return []string{"ida", "neverd", "ghidra", "gdb", "frida"}
+		default:
+			return []string{"jadx", "ida", "neverd", "adb", "frida"}
+		}
+	case "legacy-takeover":
+		switch {
+		case isPE:
+			return []string{"ida", "neverd", "ghidra", "unicorn"}
+		case isApple:
+			return []string{"ida", "neverd", "ghidra", "lldb", "unicorn"}
+		case isFirmware:
+			return []string{"ghidra", "ida", "neverd", "unicorn"}
+		case isELF && !isAndroid:
+			return []string{"ida", "neverd", "ghidra", "unicorn"}
+		default:
+			return []string{"ida", "ghidra", "jadx", "unicorn"}
+		}
+	default:
+		return []string{"ida", "neverd", "ghidra"}
+	}
+}
+
+// GET /api/revlab/playbooks[?target_id=...]
+func (s *Server) revlabListPlaybooks(w http.ResponseWriter, r *http.Request) {
 	playbooks := []revlabPlaybook{
 		{
 			ID:              "feature-implementation",
 			Title:           "Feature Implementation & Protocol Recovery",
 			Name:            "Feature Implementation & Protocol Recovery",
 			Category:        "rd_understanding",
-			Summary:         "Trace a target user feature from UI entry through Java/Native bridges to network serialization and recover structured request/response schemas.",
+			Summary:         "Trace a target feature from entrypoint through native/runtime bridges to network serialization and recover structured request/response schemas.",
 			RecommendedLens: callgraph.LensFeatureTrace,
 			RequiredTools:   []string{"jadx", "ida", "adb", "frida"},
 			Steps: []revlabPlaybookStep{
@@ -1653,7 +1802,7 @@ func (s *Server) revlabListPlaybooks(w http.ResponseWriter, _ *http.Request) {
 			Steps: []revlabPlaybookStep{
 				{ID: "protection-lens", Title: "Project Protection-Map Topic Lens", Action: "topic_lens", Description: "Switch to protection-map lens to group anti_debug, anti_hook, packer_vm, and integrity_sink swimlanes."},
 				{ID: "gap-review", Title: "Inspect Packed & Reflection Gap Anchors", Action: "inspect_gaps", Description: "Review explicit GapAnchors where static disassembly is obscured by packing or reflective loading."},
-				{ID: "dump-ingest", Title: "Re-Ingest Unpacked Runtime Dump", Action: "ingest_dump", Description: "Feed authorized unpacked DEX/ELF dumps back into the static call graph and resolve static-vs-dump conflicts."},
+				{ID: "dump-ingest", Title: "Re-Ingest Unpacked Runtime Dump", Action: "ingest_dump", Description: "Feed authorized unpacked DEX/ELF/PE dumps back into the static call graph and resolve static-vs-dump conflicts."},
 				{ID: "exec-report", Title: "Export Executive Hardening Summary", Action: "export_report", Description: "Generate a redacted executive report detailing defensive coverage and remaining protection blind spots."},
 			},
 			PromptTemplates: []string{
@@ -1682,6 +1831,89 @@ func (s *Server) revlabListPlaybooks(w http.ResponseWriter, _ *http.Request) {
 		},
 	}
 
+	targetID := ""
+	if r != nil {
+		targetID = strings.TrimSpace(r.URL.Query().Get("target_id"))
+	}
+	if targetID != "" {
+		t, err := s.revlabFindTarget(r.Context(), targetID, revlabTaskHint(r))
+		if err != nil {
+			writeRevlabAPIErr(w, err)
+			return
+		}
+		g, _ := s.revlabLoadCallGraph(r.Context(), t.ID)
+
+		hasGameSignals := false
+		hasProtectionSignals := t.IsPacked || t.IsObfuscated || len(t.ObfuscationTags) > 0
+		if g != nil {
+			for _, n := range g.Nodes() {
+				if revlabMetaBool(n.Meta, "is_server_rpc") || revlabMetaBool(n.Meta, "authority_audit") {
+					hasGameSignals = true
+				}
+				adapter := strings.ToLower(revlabMetaString(n.Meta, "adapter"))
+				if adapter == "unity_il2cpp" || adapter == "unreal_sdk" {
+					hasGameSignals = true
+				}
+				low := strings.ToLower(n.ID + " " + n.Name + " " + n.Pkg)
+				if strings.Contains(low, "il2cpp") || strings.Contains(low, "gameassembly") || strings.Contains(low, "unityengine") || strings.Contains(low, "unreal") {
+					hasGameSignals = true
+				}
+			}
+			proj := callgraph.ProjectTopicGraphWithOptions(g, callgraph.LensProtectionMap, revlabTargetTopicOptions(t, true, nil))
+			if proj.ProtectionSummary != nil && len(proj.ProtectionSummary.DetectedTechniques) > 0 {
+				hasProtectionSignals = true
+			}
+		}
+		for _, mod := range revlabNormalizeStringList(t.Meta["static_modules"]) {
+			low := strings.ToLower(mod)
+			if strings.Contains(low, "il2cpp") || strings.Contains(low, "gameassembly") || strings.Contains(low, "unity") || strings.Contains(low, "libue4") {
+				hasGameSignals = true
+			}
+		}
+
+		type rankedPB struct {
+			pb    revlabPlaybook
+			score int
+		}
+		var ranked []rankedPB
+		for _, pb := range playbooks {
+			// Omit game-specific ServerRPC playbook for non-game targets without
+			// Unity/Unreal/ServerRPC signals.
+			if pb.ID == "game-skill-audit" && !hasGameSignals {
+				continue
+			}
+			pb.RequiredTools = revlabPlaybookToolsForTarget(pb.ID, t)
+			score := 50
+			switch pb.ID {
+			case "self-protection-map":
+				if hasProtectionSignals {
+					score = 100
+				}
+			case "game-skill-audit":
+				if hasGameSignals {
+					score = 95
+				}
+			case "feature-implementation":
+				score = 80
+			case "legacy-takeover":
+				kind := strings.ToLower(string(t.Kind))
+				if kind == "pe" || kind == "elf" || kind == "firmware" || kind == "macho" {
+					score = 85
+				} else {
+					score = 60
+				}
+			}
+			ranked = append(ranked, rankedPB{pb: pb, score: score})
+		}
+		sort.SliceStable(ranked, func(i, j int) bool {
+			return ranked[i].score > ranked[j].score
+		})
+		playbooks = make([]revlabPlaybook, len(ranked))
+		for i, item := range ranked {
+			playbooks[i] = item.pb
+		}
+	}
+
 	for i := range playbooks {
 		if playbooks[i].Title == "" {
 			playbooks[i].Title = playbooks[i].Name
@@ -1690,7 +1922,11 @@ func (s *Server) revlabListPlaybooks(w http.ResponseWriter, _ *http.Request) {
 			playbooks[i].PromptTemplate = playbooks[i].PromptTemplates[0]
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"playbooks": playbooks,
-	})
+	}
+	if targetID != "" {
+		resp["target_id"] = targetID
+	}
+	writeJSON(w, http.StatusOK, resp)
 }

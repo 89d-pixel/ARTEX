@@ -3,7 +3,16 @@
 
 import type { Task } from "@/lib/types";
 
-export type RevlabPlatform = "android" | "ios" | "windows" | "macos" | "linux" | "native" | "any";
+export type RevlabPlatform =
+  | "android"
+  | "ios"
+  | "windows"
+  | "macos"
+  | "linux"
+  | "firmware"
+  | "native"
+  | "any"
+  | (string & {});
 
 export type RevlabPhase = "static_triage" | "deep_static" | "dynamic" | "hybrid";
 
@@ -18,8 +27,10 @@ export type RevlabTargetKind =
   | "shared_object"
   | "pe"
   | "dll"
+  | "firmware"
   | "unity_il2cpp"
-  | "flutter_aot";
+  | "flutter_aot"
+  | (string & {});
 
 export type RevlabHostOS = "darwin" | "windows" | "linux";
 
@@ -42,7 +53,22 @@ export type RevlabToolAvailability = "bundled" | "host_native" | "host_mcp" | "e
 
 export type RevlabEmulatorKind = "mumu" | "ldplayer" | "avd" | "redroid" | "corellium" | "usb_android" | "usb_ios";
 
-export type CallGraphLang = "java" | "kotlin" | "native" | "objc" | "swift" | "pe_native";
+export type CallGraphLang =
+  | "java"
+  | "kotlin"
+  | "native"
+  | "objc"
+  | "swift"
+  | "pe_native"
+  | "dart"
+  | "csharp"
+  | "js"
+  | "lua"
+  | "rust"
+  | "go"
+  | "smali"
+  | "asm"
+  | (string & {});
 
 export type CallGraphEdgeKind =
   | "static"
@@ -78,7 +104,8 @@ export type CallGraphBehavior =
   | "ipc"
   | "device"
   | "ui_render"
-  | "kernel_driver";
+  | "kernel_driver"
+  | (string & {});
 
 export type DeviceControlHolder = "operator" | "agent" | "idle";
 
@@ -130,6 +157,8 @@ export interface RevlabHost {
   latency_ms?: number;
   version?: string;
   tools: string[];
+  tool_versions?: Record<string, string>;
+  custom_tools?: RevlabCustomToolSpec[];
   devices?: RevlabDevice[];
 }
 
@@ -147,6 +176,10 @@ export interface RevlabTarget {
   packer?: string;
   obfuscation_level?: "none" | "L1" | "L2" | "L3";
   is_packed?: boolean;
+  arch?: string;
+  recognition_source?: string;
+  recognition_confidence?: string | number;
+  protection_summary?: RevlabProtectionPostureSummary;
   notes?: string;
   /**
    * Path of the stored sample relative to the task workspace (e.g. "revlab/app.apk"
@@ -224,6 +257,7 @@ export interface RevlabTool {
   availability: RevlabToolAvailability;
   skill?: string;
   purpose: string;
+  version?: string;
   upstream?: string;
   license_note?: string;
 }
@@ -274,6 +308,8 @@ export interface CallGraphNode {
   behavior?: CallGraphBehavior;
   /** Where the code runs: "target_process", "system_server", "kernel"… */
   process_zone?: string;
+  /** Origin classification for FLIRT / SDK noise collapsing (e.g. "app", "system_lib", "compiler_stub", "third_party_sdk"). */
+  origin?: "app" | "system_lib" | "compiler_stub" | "third_party_sdk" | string;
   /** Strings, URLs, paths, offsets and imports that justified the classification. */
   static_evidence?: string[];
   tags?: string[];
@@ -370,9 +406,21 @@ export interface RevlabProtectionCategorySummary {
   related_gap_ids?: string[];
 }
 
+export interface RevlabProtectionTechniqueSummary {
+  id: string;
+  label: string;
+  group: string;
+  status: "detected" | "suspected";
+  evidence_node_count: number;
+  dynamic_verified_count?: number;
+  matched_signals?: string[];
+  representative_node_ids?: string[];
+}
+
 export interface RevlabProtectionPostureSummary {
   categories?: RevlabProtectionCategorySummary[];
   dimensions?: RevlabProtectionCategorySummary[];
+  detected_techniques?: RevlabProtectionTechniqueSummary[];
   detected_categories?: string[];
   suspected_categories?: string[];
   detected_count?: number;
@@ -460,6 +508,7 @@ export interface DeviceProxyResult {
 
 export interface CallGraphQueryOptions {
   dynamicOnly?: boolean;
+  hideNoise?: boolean;
   language?: CallGraphLang | "all";
   packagePrefix?: string;
   search?: string;
@@ -818,7 +867,7 @@ export interface RevlabCodeFileItem {
   path: string;
   name: string;
   kind: "archive" | "workspace";
-  category: "manifest" | "dex" | "native_lib" | "source" | "config" | "resource" | "binary";
+  category: "manifest" | "dex" | "native_lib" | "source" | "config" | "resource" | "binary" | (string & {});
   size: number;
 }
 
@@ -1085,7 +1134,8 @@ export interface RevlabStructField {
     | "cstring"
     | "bytes"
     | "protobuf"
-    | "tlv";
+    | "tlv"
+    | (string & {});
   size: number;
   endian?: "little" | "big";
   comment?: string;
@@ -1099,6 +1149,8 @@ export interface RevlabStructRecord {
   name: string;
   base_addr?: string;
   protocol_hint?: string;
+  endian?: "little" | "big";
+  pointer_size?: 4 | 8;
   fields: RevlabStructField[];
   created_at?: string;
   updated_at?: string;
@@ -1345,4 +1397,38 @@ export interface RevlabDiffOverlay {
   changed: string[];
   migrated?: RevlabDiffMigratedNode[];
   label: string;
+}
+
+export interface RevlabReportIntegrityManifest {
+  completeness?: string;
+  evaluation_status?: string;
+  restore_health?: string;
+  failed_sources?: string[];
+  generated_at?: string;
+}
+
+export interface RevlabReportQualityAssessment {
+  target_id?: string;
+  integrity?: RevlabReportIntegrityManifest;
+  assessment?: {
+    completeness?: string;
+    evaluation_status?: string;
+    restore_health?: string;
+    clean_verified?: boolean;
+    conclusion?: string;
+    verdict_counts?: Record<string, number>;
+    remediation_priorities?: Array<{
+      priority?: string;
+      title?: string;
+      detail?: string;
+      node_id?: string;
+    }>;
+  };
+  graph_summary?: {
+    conflict_count?: number;
+    flows_count?: number;
+    gaps?: RevlabGapAnchor[];
+    stats?: RevlabTopicProjection["stats"];
+  };
+  protection_summary?: RevlabProtectionPostureSummary;
 }

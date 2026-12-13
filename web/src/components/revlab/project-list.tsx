@@ -37,21 +37,45 @@ import type { RevlabDevice, RevlabTarget } from "./types";
 // grid that replaces the old "every sample in one dropdown" picker, plus the small
 // helpers the project workspace header shares with it.
 
-export type ProjectPlatformGroup = "android" | "ios" | "native" | "windows";
+export type ProjectPlatformGroup =
+  | "android"
+  | "ios"
+  | "windows"
+  | "linux"
+  | "macos"
+  | "firmware"
+  | "native"
+  | (string & {});
 
-const PLATFORM_FILTERS: Array<{ id: ProjectPlatformGroup | "all"; label: () => string }> = [
-  { id: "all", label: () => t("All") },
-  { id: "android", label: () => "Android" },
-  { id: "ios", label: () => "iOS" },
-  { id: "native", label: () => "Native" },
-  { id: "windows", label: () => "Windows" },
-];
+const PLATFORM_DISPLAY: Record<string, string> = {
+  android: "Android",
+  ios: "iOS",
+  windows: "Windows",
+  linux: "Linux",
+  macos: "macOS",
+  firmware: "Firmware",
+  native: "Native",
+};
 
-/** Bucket for the platform filter; the file kind wins over a vague platform ("any"). */
+function platformFilterLabel(group: string): string {
+  if (group === "all") return t("All");
+  if (PLATFORM_DISPLAY[group]) return PLATFORM_DISPLAY[group];
+  return group
+    .replace(/[_-]+/g, " ")
+    .replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
+
+/** Bucket for the platform filter; keeps Linux, macOS, Firmware, Windows, Android, iOS distinct. */
 export function projectPlatformGroup(p: Pick<RevlabTarget, "platform" | "kind">): ProjectPlatformGroup {
-  if (p.kind === "pe" || p.kind === "dll" || p.platform === "windows") return "windows";
-  if (p.kind === "ipa" || p.platform === "ios") return "ios";
-  if (p.kind === "apk" || p.kind === "aab" || p.kind === "dex" || p.platform === "android") return "android";
+  const kind = String(p.kind ?? "").toLowerCase();
+  const plat = String(p.platform ?? "").toLowerCase();
+  if (kind === "pe" || kind === "dll" || plat === "windows") return "windows";
+  if (kind === "ipa" || plat === "ios") return "ios";
+  if (kind === "apk" || kind === "aab" || kind === "dex" || plat === "android") return "android";
+  if (kind === "macho" || kind === "dylib" || plat === "macos" || plat === "darwin") return "macos";
+  if (kind === "firmware" || plat === "firmware") return "firmware";
+  if (kind === "elf" || plat === "linux") return "linux";
+  if (plat && plat !== "any") return plat;
   return "native";
 }
 
@@ -222,14 +246,32 @@ export function ProjectList({
   const [platform, setPlatform] = React.useState<ProjectPlatformGroup | "all">("all");
   const [pendingDelete, setPendingDelete] = React.useState<RevlabTarget | null>(null);
 
-  const counts = React.useMemo(() => {
-    const c: Record<ProjectPlatformGroup | "all", number> = { all: 0, android: 0, ios: 0, native: 0, windows: 0 };
+  const { counts, filterGroups } = React.useMemo(() => {
+    const c: Record<string, number> = { all: 0 };
     for (const p of projects) {
       c.all += 1;
-      c[projectPlatformGroup(p)] += 1;
+      const grp = projectPlatformGroup(p);
+      c[grp] = (c[grp] ?? 0) + 1;
     }
-    return c;
+    const order = ["android", "ios", "windows", "linux", "macos", "firmware", "native"];
+    const present = Object.keys(c)
+      .filter((k) => k !== "all" && (c[k] ?? 0) > 0)
+      .sort((a, b) => {
+        const ia = order.indexOf(a);
+        const ib = order.indexOf(b);
+        if (ia !== -1 && ib !== -1) return ia - ib;
+        if (ia !== -1) return -1;
+        if (ib !== -1) return 1;
+        return a.localeCompare(b);
+      });
+    return { counts: c, filterGroups: ["all", ...present] as Array<ProjectPlatformGroup | "all"> };
   }, [projects]);
+
+  React.useEffect(() => {
+    if (platform !== "all" && !(counts[platform] > 0)) {
+      setPlatform("all");
+    }
+  }, [platform, counts]);
 
   const q = query.trim().toLowerCase();
   const visible = projects.filter(
@@ -265,22 +307,22 @@ export function ProjectList({
           />
         </div>
       </div>
-      <div className="inline-flex h-8 w-fit items-center rounded-lg bg-muted p-0.5 text-xs">
-        {PLATFORM_FILTERS.map((f) => (
+      <div className="inline-flex h-8 w-fit flex-wrap items-center rounded-lg bg-muted p-0.5 text-xs">
+        {filterGroups.map((group) => (
           <button
-            key={f.id}
+            key={group}
             type="button"
-            aria-pressed={platform === f.id}
-            onClick={() => setPlatform(f.id)}
+            aria-pressed={platform === group}
+            onClick={() => setPlatform(group)}
             className={cn(
               "inline-flex h-7 items-center gap-1 rounded-md px-2.5 transition-colors",
-              platform === f.id
+              platform === group
                 ? "bg-background text-foreground shadow-sm"
                 : "text-muted-foreground hover:text-foreground",
             )}
           >
-            {f.label()}
-            <span className="text-muted-foreground tabular-nums">{counts[f.id]}</span>
+            {platformFilterLabel(group)}
+            <span className="text-muted-foreground tabular-nums">{counts[group] ?? 0}</span>
           </button>
         ))}
       </div>

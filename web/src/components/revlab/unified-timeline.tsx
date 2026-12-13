@@ -69,6 +69,20 @@ export interface UnifiedTimelinePanelProps {
 
 export type UnifiedTimelineProps = UnifiedTimelinePanelProps;
 
+function humanizeEventKind(raw: string): string {
+  const cleaned = raw.trim().replace(/[_-]+/g, " ");
+  if (!cleaned) return t("Event");
+  return cleaned
+    .split(/\s+/)
+    .map((part) => (part.length <= 3 ? part.toUpperCase() : part[0].toUpperCase() + part.slice(1)))
+    .join(" ");
+}
+
+function isFailedEventKind(kind: string): boolean {
+  const k = kind.toLowerCase();
+  return k === "verification_failed" || k.endsWith("_failed") || k.endsWith("_error");
+}
+
 function timelineKindLabel(kind: string): string {
   switch (kind) {
     case "graph_delta":
@@ -87,6 +101,8 @@ function timelineKindLabel(kind: string): string {
       return t("Verification rejected");
     case "verification_completed":
       return t("Verification completed");
+    case "verification_failed":
+      return t("Verification failed");
     case "research":
     case "research_entry":
       return t("Research note");
@@ -117,8 +133,23 @@ function timelineKindLabel(kind: string): string {
     case "policy_updated":
       return t("Policy updated");
     default:
-      return kind;
+      return humanizeEventKind(kind);
   }
+}
+
+function rowMatchesTargetPlatform(row: CapabilityRowView, target: RevlabTarget): boolean {
+  const rp = String(row.platform ?? "").toLowerCase();
+  const rf = String(row.format ?? "").toLowerCase();
+  const tp = String(target.platform ?? "").toLowerCase();
+  const tk = String(target.kind ?? "").toLowerCase();
+  if (rp && tp && (rp === tp || rp.includes(tp) || tp.includes(rp))) return true;
+  if (rf && tk && (rf === tk || rf.includes(tk) || tk.includes(rf))) return true;
+  if ((tk === "pe" || tk === "dll") && (rp === "windows" || rf.includes("pe"))) return true;
+  if ((tk === "apk" || tk === "aab" || tk === "dex") && rp === "android") return true;
+  if (tk === "ipa" && rp === "ios") return true;
+  if ((tk === "macho" || tk === "dylib") && (rp === "macos" || rp === "darwin" || rf.includes("mach"))) return true;
+  if ((tk === "elf" || tk === "shared_object") && (rp === "linux" || rf.includes("elf"))) return true;
+  return false;
 }
 
 function capabilityStatusLabel(status: string): string {
@@ -566,7 +597,7 @@ export function UnifiedTimelinePanel({
             },
           ])
         : Promise.allSettled([
-            listRevlabPlaybooks(),
+            listRevlabPlaybooks(currentTargetId),
             getRevlabCapabilities(),
             getTargetPolicy(currentTargetId),
           ]);
@@ -913,7 +944,10 @@ export function UnifiedTimelinePanel({
                     {t("Historical")}
                   </Badge>
                 )}
-                <Badge variant="secondary" className="shrink-0 text-[10px]">
+                <Badge
+                  variant={isFailedEventKind(selectedEvent.kind) ? "destructive" : "secondary"}
+                  className="shrink-0 text-[10px]"
+                >
                   {timelineKindLabel(selectedEvent.kind)}
                 </Badge>
                 {selectedEvent.created_at && (
@@ -971,6 +1005,7 @@ export function UnifiedTimelinePanel({
             filtered.map((ev) => {
               const isSelected = selectedSeq === ev.seq;
               const isHighlighted = highlightedSeq === ev.seq;
+              const isFailed = isFailedEventKind(ev.kind);
               const kindText = timelineKindLabel(ev.kind);
               return (
                 <div
@@ -981,7 +1016,9 @@ export function UnifiedTimelinePanel({
                       ? "border-primary bg-primary/10 ring-2 ring-primary/50"
                       : isSelected
                         ? "border-primary bg-primary/5"
-                        : "border-border/50 hover:bg-muted/30"
+                        : isFailed
+                          ? "border-red-500/40 bg-red-500/[0.04] hover:bg-red-500/[0.08]"
+                          : "border-border/50 hover:bg-muted/30"
                   }`}
                 >
                   <button
@@ -993,7 +1030,7 @@ export function UnifiedTimelinePanel({
                       <Badge variant="outline" className="shrink-0 font-mono text-[10px]">
                         #{ev.seq}
                       </Badge>
-                      <Badge variant="secondary" className="shrink-0 text-[10px]">
+                      <Badge variant={isFailed ? "destructive" : "secondary"} className="shrink-0 text-[10px]">
                         {kindText}
                       </Badge>
                       <span className="min-w-0 truncate font-medium text-foreground">
@@ -1189,7 +1226,13 @@ export function UnifiedTimelinePanel({
                   <tbody className="divide-y divide-border/50">
                     {(() => {
                       const seenKeys = new Map<string, number>();
-                      return ((caps?.matrix ?? []) as CapabilityRowView[]).map((row) => {
+                      const sortedRows = [...((caps?.matrix ?? []) as CapabilityRowView[])].sort((a, b) => {
+                        const ma = rowMatchesTargetPlatform(a, target) ? 1 : 0;
+                        const mb = rowMatchesTargetPlatform(b, target) ? 1 : 0;
+                        return mb - ma;
+                      });
+                      return sortedRows.map((row) => {
+                        const isMatchedTarget = rowMatchesTargetPlatform(row, target);
                         const archText = (row.arches && row.arches.length > 0 ? row.arches.join("/") : row.arch) || "—";
                         const toolsText =
                           row.tool?.trim() || (row.tools && row.tools.length > 0 ? row.tools.join(", ") : "—");
@@ -1204,8 +1247,24 @@ export function UnifiedTimelinePanel({
                         seenKeys.set(baseKey, dupIdx + 1);
                         const rowKey = dupIdx === 0 ? baseKey : `${baseKey}#${dupIdx}`;
                         return (
-                          <tr key={rowKey} title={missingTitle}>
-                            <td className="px-2 py-1 font-medium">{row.platform}</td>
+                          <tr
+                            key={rowKey}
+                            title={missingTitle}
+                            className={isMatchedTarget ? "bg-indigo-500/[0.04]" : undefined}
+                          >
+                            <td className="px-2 py-1 font-medium">
+                              <span className="inline-flex items-center gap-1">
+                                {row.platform}
+                                {isMatchedTarget && (
+                                  <Badge
+                                    variant="outline"
+                                    className="h-4 border-indigo-500/40 bg-indigo-500/10 px-1 text-[9.5px] text-indigo-700 dark:text-indigo-300"
+                                  >
+                                    {t("Current target")}
+                                  </Badge>
+                                )}
+                              </span>
+                            </td>
                             <td className="px-2 py-1 font-mono">{row.format}</td>
                             <td className="px-2 py-1 font-mono text-muted-foreground">{archText}</td>
                             <td className="px-2 py-1">{capabilityNameLabel(row.capability)}</td>

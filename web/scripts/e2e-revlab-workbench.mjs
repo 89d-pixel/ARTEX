@@ -395,7 +395,7 @@ async function measureViewportBudget(cdp) {
     const vh = window.innerHeight;
     const ctx = document.querySelector('[data-testid="project-context-bar"]');
     const tb = document.querySelector('[data-testid="graph-toolbar"]');
-    const rf = document.querySelector('.react-flow');
+    const rf = document.querySelector('.react-flow') || document.querySelector('[data-testid="graph-viewport"]');
     const gv = document.querySelector('[data-testid="graph-viewport"]');
     const bd = document.querySelector('[data-testid="bottom-drawer"]');
     const ctxRect = ctx ? ctx.getBoundingClientRect() : null;
@@ -761,7 +761,7 @@ async function runViewportSuite(cdp, targetId, vp, apiReport) {
   });
   await waitForCondition(
     cdp,
-    `Boolean(document.querySelector('[data-testid="project-context-bar"]') && document.querySelector('[data-testid="graph-toolbar"]') && document.querySelector('.react-flow'))`,
+    `Boolean(document.querySelector('[data-testid="project-context-bar"]') && document.querySelector('[data-testid="graph-toolbar"]') && (document.querySelector('.react-flow') || document.querySelector('[data-testid="graph-viewport"] canvas')))`,
     10000,
     `workspace graph mount (${vp.name})`,
   );
@@ -1186,8 +1186,8 @@ async function runViewportSuite(cdp, targetId, vp, apiReport) {
   );
 
   // --- V06: Inspector Width, AI Tab, Context Inspector <details>, Close Recovery ---
-  const rfWidthBefore = await cdp.evalJS(`Number(document.querySelector('.react-flow').getBoundingClientRect().width.toFixed(1))`);
-  const clickedNode = await cdp.evalJS(`(() => {
+  const rfWidthBefore = await cdp.evalJS(`Number((document.querySelector('.react-flow') || document.querySelector('[data-testid="graph-viewport"]')).getBoundingClientRect().width.toFixed(1))`);
+  let clickedNode = await cdp.evalJS(`(() => {
     const nodes = [...document.querySelectorAll('.react-flow__node')];
     const methodNode = nodes.find((n) => {
       const id = n.dataset?.id || '';
@@ -1199,6 +1199,44 @@ async function runViewportSuite(cdp, targetId, vp, apiReport) {
     methodNode.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
     return { id: methodNode.dataset.id, text: (methodNode.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 60) };
   })()`);
+  if (!clickedNode) {
+    // G6 big-graph canvas mode (>300 nodes): open Global Search (⌘K) and select a real CallGraph method node
+    const searchBtnRect = await cdp.evalJS(`(() => {
+      const bar = document.querySelector('[data-testid="project-context-bar"]');
+      const btn = [...(bar?.querySelectorAll('button') || [])].find((b) => /⌘K|Ctrl\\+K|搜索|Search/i.test((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '')));
+      if (!btn) return null;
+      const r = btn.getBoundingClientRect();
+      return { left: r.left, top: r.top, width: r.width, height: r.height };
+    })()`);
+    assert.ok(searchBtnRect, `[V06 ${vp.name}] Global search button not found in project-context-bar for G6 node selection`);
+    await cdp.clickRect(searchBtnRect);
+    await waitForCondition(cdp, `Boolean(document.querySelector('[role="dialog"] input'))`, 4000, "V06 global search dialog open");
+    await cdp.evalJS(`(() => {
+      const inp = document.querySelector('[role="dialog"] input');
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(inp, 'JNI');
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await waitForCondition(
+      cdp,
+      `Boolean([...document.querySelectorAll('[role="dialog"] button')].find((b) => !/(关闭|Close)/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')) && (b.innerText || '').trim().length > 3))`,
+      5000,
+      "V06 global search results",
+    );
+    await sleep(250);
+    clickedNode = await cdp.evalJS(`(() => {
+      const btns = [...document.querySelectorAll('[role="dialog"] button')].filter((b) => {
+        const lbl = (b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '');
+        if (/^(关闭|Close|✕|×)$/i.test(lbl.trim())) return false;
+        const r = b.getBoundingClientRect();
+        return r.width > 120 && r.height >= 28;
+      });
+      const target = btns.find((b) => /JNI|native|method|node|调用/i.test(b.innerText || '')) || btns[0];
+      if (!target) return null;
+      target.click();
+      return { id: 'g6-global-search', text: (target.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 60) };
+    })()`);
+  }
   assert.ok(clickedNode, `[V06 ${vp.name}] No real CallGraph method node found to click`);
   await waitForCondition(cdp, `Boolean(document.querySelector('[data-testid="inspector"]'))`, 4000, "inspector open");
   await sleep(400);
@@ -1263,7 +1301,7 @@ async function runViewportSuite(cdp, targetId, vp, apiReport) {
   await cdp.clickRect(closeInspRect);
   await waitForCondition(cdp, `!document.querySelector('[data-testid="inspector"]')`, 3000, "inspector close");
   await sleep(300);
-  const rfWidthAfter = await cdp.evalJS(`Number(document.querySelector('.react-flow').getBoundingClientRect().width.toFixed(1))`);
+  const rfWidthAfter = await cdp.evalJS(`Number((document.querySelector('.react-flow') || document.querySelector('[data-testid="graph-viewport"]')).getBoundingClientRect().width.toFixed(1))`);
   assert.ok(
     Math.abs(rfWidthAfter - rfWidthBefore) <= 4,
     `[V06 ${vp.name}] .react-flow did not recover width after closing inspector (before=${rfWidthBefore}px, after=${rfWidthAfter}px)`,
@@ -1285,7 +1323,7 @@ async function runViewportSuite(cdp, targetId, vp, apiReport) {
     await selectLayoutPreset(cdp, preset.pattern);
     const overflow = await checkHorizontalOverflow(cdp, `V07-${preset.key}-${vp.name}`);
     const paneCheck = await cdp.evalJS(`(() => {
-      const rf = document.querySelector('.react-flow');
+      const rf = document.querySelector('.react-flow') || document.querySelector('[data-testid="graph-viewport"]');
       const rfR = rf ? rf.getBoundingClientRect() : null;
       const drawer = document.querySelector('[data-testid="bottom-drawer"]');
       const drawerR = drawer ? drawer.getBoundingClientRect() : null;
@@ -1519,7 +1557,7 @@ async function verifyV11LightAndDarkTheme(cdp, targetId) {
     if (subView === "graph") {
       await waitForCondition(
         cdp,
-        `Boolean(document.querySelector('[data-testid="graph-toolbar"]') && document.querySelector('.react-flow'))`,
+        `Boolean(document.querySelector('[data-testid="graph-toolbar"]') && (document.querySelector('.react-flow') || document.querySelector('[data-testid="graph-viewport"] canvas')))`,
         8000,
         "V11 graph sub-view mount",
       );
@@ -1533,7 +1571,7 @@ async function verifyV11LightAndDarkTheme(cdp, targetId) {
   });
   await waitForCondition(
     cdp,
-    `Boolean(document.querySelector('[data-testid="activity-rail"]') && document.querySelector('[data-testid="graph-toolbar"]') && document.querySelector('.react-flow'))`,
+    `Boolean(document.querySelector('[data-testid="activity-rail"]') && document.querySelector('[data-testid="graph-toolbar"]') && (document.querySelector('.react-flow') || document.querySelector('[data-testid="graph-viewport"] canvas')))`,
     8000,
     "V11 graph mount",
   );
@@ -1719,7 +1757,7 @@ async function main() {
     });
     await waitForCondition(
       cdp,
-      `Boolean(document.querySelector('[data-testid="graph-toolbar"]') && document.querySelector('.react-flow'))`,
+      `Boolean(document.querySelector('[data-testid="graph-toolbar"]') && (document.querySelector('.react-flow') || document.querySelector('[data-testid="graph-viewport"] canvas')))`,
       8000,
       "EN graph mount",
     );

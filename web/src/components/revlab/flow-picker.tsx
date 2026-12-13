@@ -151,7 +151,7 @@ export function FlowPicker({
   const hasFlows = flows.length > 0;
 
   return (
-    <div className="inline-flex shrink-0 items-center gap-0.5" data-testid="flow-picker">
+    <div className="inline-flex min-w-0 shrink items-center gap-0.5" data-testid="flow-picker">
       <Popover
         open={!pinnedOutline && open}
         onOpenChange={(next) => {
@@ -174,7 +174,7 @@ export function FlowPicker({
             data-active-flow-title={activeFlow?.title ?? ""}
             title={activeFlow ? activeFlow.summary || activeFlow.title : t("Feature flows")}
             className={cn(
-              "inline-flex h-7 max-w-[220px] items-center gap-1.5 rounded-md border bg-background px-2 text-xs transition-colors hover:bg-accent hover:text-accent-foreground disabled:cursor-not-allowed disabled:opacity-50",
+              "inline-flex h-7 min-w-0 max-w-[220px] shrink items-center gap-1.5 rounded-md border bg-background px-2 text-xs transition-colors hover:bg-accent hover:text-accent-foreground disabled:cursor-not-allowed disabled:opacity-50",
               activeFlow && "border-indigo-500/50 bg-indigo-500/[0.06]",
               pinnedOutline && "border-primary/40 bg-accent/60",
             )}
