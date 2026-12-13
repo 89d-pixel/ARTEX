@@ -1,6 +1,8 @@
 "use client";
 "use no memo";
 
+import { summarizeDetails } from "./detail-availability";
+import {presentTrace,traceHasBody,rawNodeIdentity,type TracePresentation} from "./trace-presentation";
 import * as React from "react";
 
 import {
@@ -1364,12 +1366,7 @@ function displayName(n: CallGraphNode): string {
 }
 
 /** One-line raw identity: libcore.so!sub_1A2B, com.x.Y.sign, or a bare address. */
-function rawSignature(n: CallGraphNode): string {
-  if (n.module_name && (n.symbol || n.address)) return `${n.module_name}!${n.symbol ?? n.address}`;
-  if (n.symbol) return n.symbol;
-  if (n.class_name) return `${n.class_name}.${n.label}`;
-  return n.address ?? n.label;
-}
+function rawSignature(n:CallGraphNode):string{return rawNodeIdentity(n)}
 
 // Package / module bucket used for clustering. Native methods cluster by .so /
 // dylib module; JVM methods by package; anything else by symbol prefix.
@@ -2977,11 +2974,7 @@ function FlowCanvas({
                   type="button"
                   onClick={onToggleResearchMatchedOnly}
                   aria-pressed={researchMatchedOnly}
-                  title={
-                    isZh
-                      ? `研究线「${activeLineTitle}」文本推断命中 ${researchMatchedIds.size} 个图节点（点击切换仅看命中）`
-                      : `${activeLineTitle}: ${researchMatchedIds.size} text-inferred graph node matches`
-                  }
+                  title={t("{title}: {count} text matches. This count is not a measure of progress or verified conclusions.", { title: activeLineTitle, count: researchMatchedIds.size })}
                   className={cn(
                     "inline-flex h-6 max-w-[min(300px,100%)] items-center gap-1.5 rounded-md border bg-card/95 px-2 font-medium shadow-sm backdrop-blur transition-colors hover:bg-accent",
                     researchMatchedOnly
@@ -2992,7 +2985,7 @@ function FlowCanvas({
                   <GitBranchIcon className="size-3 shrink-0" />
                   <span className="truncate">{activeLineTitle}</span>
                   <span className="shrink-0 font-mono text-[10px] tabular-nums">
-                    {isZh ? `推断 ${researchMatchedIds.size}` : `${researchMatchedIds.size} inferred`}
+                    {t("Text matches: {count}", { count: researchMatchedIds.size })}
                   </span>
                 </button>
               )}
@@ -3002,15 +2995,15 @@ function FlowCanvas({
                   className="inline-flex h-6 max-w-[min(340px,100%)] items-center gap-1.5 rounded-md border border-border/70 bg-card/90 px-2 text-muted-foreground shadow-sm backdrop-blur"
                   title={
                     isZh
-                      ? `研究线「${activeLineTitle}」· 0 处图节点文本推断命中`
-                      : `Line "${activeLineTitle}" · 0 text-inferred graph hits`
+                      ? `研究线「${activeLineTitle}」· 文本匹配 0 个节点`
+                      : `Line "${activeLineTitle}" · 0 text matches`
                   }
                 >
                   <GitBranchIcon className="size-3 shrink-0 opacity-70" />
                   <span className="truncate">
                     {isZh
-                      ? `研究线「${activeLineTitle}」· 0 处图节点文本推断命中`
-                      : `Line "${activeLineTitle}" · 0 text-inferred hits`}
+                      ? `研究线「${activeLineTitle}」· 文本匹配 0 个节点`
+                      : `Line "${activeLineTitle}" · 0 text matches`}
                   </span>
                 </div>
               )}
@@ -4498,6 +4491,7 @@ function G6Canvas({
                   type="button"
                   onClick={onToggleResearchMatchedOnly}
                   aria-pressed={researchMatchedOnly}
+                  title={t("{title}: {count} text matches. This count is not a measure of progress or verified conclusions.", { title: activeLineTitle, count: researchMatchedIds.size })}
                   className={cn(
                     "inline-flex h-6 max-w-[min(300px,100%)] items-center gap-1.5 rounded-md border bg-card/95 px-2 font-medium shadow-sm backdrop-blur transition-colors hover:bg-accent",
                     researchMatchedOnly
@@ -4508,7 +4502,7 @@ function G6Canvas({
                   <GitBranchIcon className="size-3 shrink-0" />
                   <span className="truncate">{activeLineTitle}</span>
                   <span className="shrink-0 font-mono text-[10px] tabular-nums">
-                    {isZh ? `推断 ${researchMatchedIds.size}` : `${researchMatchedIds.size} inferred`}
+                    {t("Text matches: {count}", { count: researchMatchedIds.size })}
                   </span>
                 </button>
               )}
@@ -4517,8 +4511,8 @@ function G6Canvas({
                   <GitBranchIcon className="size-3 shrink-0 opacity-70" />
                   <span className="truncate">
                     {isZh
-                      ? `研究线「${activeLineTitle}」· 0 处图节点文本推断命中`
-                      : `Line "${activeLineTitle}" · 0 text-inferred hits`}
+                      ? `研究线「${activeLineTitle}」· 文本匹配 0 个节点`
+                      : `Line "${activeLineTitle}" · 0 text matches`}
                   </span>
                 </div>
               )}
@@ -4638,21 +4632,21 @@ function normalizeFrame(frame: string): string {
 
 function TraceSampleView({
   sample,
+  readable,
   index,
   defaultOpen,
   resolveFrame,
   onJump,
 }: {
-  sample: CallGraphTraceSample;
+  sample: TracePresentation;
+  readable: boolean;
   index: number;
   defaultOpen: boolean;
   resolveFrame: (frame: string) => string | undefined;
   onJump: (id: string) => void;
 }) {
-  return (
-    <details open={defaultOpen} className="group border-b last:border-b-0">
-      <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-1.5 text-[11px] hover:bg-muted/50 [&::-webkit-details-marker]:hidden">
-        <ChevronRightIcon className="size-3 text-muted-foreground transition-transform group-open:rotate-90" />
+  const summary = (
+    <>
         <span className="font-mono text-muted-foreground">#{index + 1}</span>
         {sample.timestamp !== undefined && <span className="font-mono">{formatTime(sample.timestamp)}</span>}
         {sample.thread && (
@@ -4670,12 +4664,27 @@ function TraceSampleView({
             → {sample.ret}
           </span>
         )}
+    </>
+  );
+  if (!readable) {
+    return (
+      <div data-testid="detail-unavailable" className="space-y-1 border-b px-3 py-2 text-xs text-muted-foreground last:border-b-0">
+        <div className="flex flex-wrap items-center gap-2 text-[11px]">{summary}</div>
+        <p>{t("No expandable details for this record.")}</p>
+      </div>
+    );
+  }
+  return (
+    <details open={defaultOpen} className="group border-b last:border-b-0">
+      <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-1.5 text-[11px] hover:bg-muted/50 [&::-webkit-details-marker]:hidden">
+        <ChevronRightIcon className="size-3 text-muted-foreground transition-transform group-open:rotate-90" />
+        {summary}
       </summary>
       <div className="space-y-2 px-3 pb-2.5">
-        {sample.args && sample.args.length > 0 && (
+        {((sample.args?.length??0)>0 || sample.ret!==undefined) && (
           <table className="w-full font-mono text-[11px]">
             <tbody>
-              {sample.args.map((arg, i) => (
+              {(sample.args??[]).map((arg, i) => (
                 // biome-ignore lint/suspicious/noArrayIndexKey: argument slots are positional.
                 <tr key={i} className="align-top">
                   <td className="w-10 pr-2 text-muted-foreground">arg{i}</td>
@@ -4691,6 +4700,7 @@ function TraceSampleView({
             </tbody>
           </table>
         )}
+        {sample.raw&&<pre data-testid="trace-raw" className="max-h-64 overflow-auto whitespace-pre-wrap break-all rounded bg-muted/40 p-2 font-mono text-xs">{sample.raw}</pre>}
         {sample.stack && sample.stack.length > 0 && (
           <ol className="rounded-md bg-muted/40 py-1 font-mono text-[10.5px]">
             {sample.stack.map((frame, i) => {
@@ -4923,13 +4933,13 @@ function NodeInspectorPanel({
   }, [data.nodes]);
   const resolveFrame = React.useCallback((f: string) => frameIndex.get(normalizeFrame(f)), [frameIndex]);
 
-  const samples = Array.isArray(node.trace_samples) ? node.trace_samples : [];
+  const samples = summarizeDetails(Array.isArray(node.trace_samples)?node.trace_samples.map(presentTrace):[], traceHasBody);
   const evidence = Array.isArray(node.evidence_links) ? node.evidence_links : [];
   const traffic = evidence.filter((l) => l.kind === "traffic");
   const otherEvidence = evidence.filter((l) => l.kind !== "traffic");
   const staticEvidence = asStringList(node.static_evidence);
   const raw = rawSignature(node);
-  const evidenceTotal = staticEvidence.length + samples.length + evidence.length;
+  const evidenceTotal = staticEvidence.length + samples.readable + evidence.length;
 
   const neighborChip = (n: CallGraphNode, e: CallGraphEdge) => {
     const v = edgeVisual(e);
@@ -5234,16 +5244,15 @@ function NodeInspectorPanel({
             <PanelSection
               icon={ActivityIcon}
               title={t("Runtime trace")}
-              meta={samples.length ? t("{n} samples", { n: samples.length }) : undefined}
+              meta={samples.total ? t("Showing {shown} of {total} · {readable} with details", { shown: samples.shown.length, total: samples.total, readable: samples.readable }) : undefined}
               bodyClassName="max-h-[300px]"
             >
-              {samples.length ? (
-                samples
-                  .slice(0, 50)
-                  .map((s, i) => (
+              {samples.total ? (
+                samples.shown.map(({ item: s, index: i, readable }) => (
                     <TraceSampleView
-                      key={s.id ?? i}
-                      sample={s}
+                      key={s?.id ?? i}
+                      readable={readable}
+                      sample={s ?? {}}
                       index={i}
                       defaultOpen={i === 0}
                       resolveFrame={resolveFrame}
@@ -7544,9 +7553,7 @@ export function CallGraph({
                       <span className="flex items-center gap-1.5">
                         <GitBranchIcon className="size-3.5 shrink-0 text-indigo-500" />
                         <span className="truncate">
-                          {isZh
-                            ? `仅显示当前研究线（文本推断 ${researchMatchedIds.size}）`
-                            : `Current line only (${researchMatchedIds.size} text-inferred)`}
+                          {t("Current line only · {count} text matches", { count: researchMatchedIds.size })}
                         </span>
                       </span>
                       <span className="block truncate pl-5 text-[10px] text-muted-foreground">{activeLine.title}</span>
@@ -7561,8 +7568,8 @@ export function CallGraph({
                   {researchMatchedIds.size === 0 && (
                     <div className="rounded border border-border/60 bg-muted/40 px-2 py-1 text-[10.5px] text-muted-foreground">
                       {isZh
-                        ? `研究线「${activeLine.title}」· 0 处图节点文本推断命中`
-                        : `Line "${activeLine.title}" · 0 text-inferred graph hits`}
+                        ? `研究线「${activeLine.title}」· 文本匹配 0 个节点`
+                        : `Line "${activeLine.title}" · 0 text matches`}
                     </div>
                   )}
                 </div>

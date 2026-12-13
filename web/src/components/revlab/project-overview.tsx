@@ -67,6 +67,7 @@ import {
 } from "./workflow-pipeline";
 
 interface ProjectOverviewProps {
+  outcome?:React.ReactNode;
   project: RevlabTarget;
   businessProjectId?: string;
   boundDevice?: RevlabDevice;
@@ -147,6 +148,7 @@ export function ProjectOverview({
   tasks,
   research,
   activeLineId,
+  outcome,
   lastWorkSub = "graph",
   graphSignals,
   onResearchGoalSaved,
@@ -340,6 +342,7 @@ export function ProjectOverview({
 
   return (
     <div className="flex flex-col gap-4">
+      {outcome}
       {/* Session Resume Card (研究接班卡) */}
       <section
         aria-label={t("Session Resume Card")}

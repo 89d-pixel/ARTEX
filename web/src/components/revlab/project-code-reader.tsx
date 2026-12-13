@@ -35,6 +35,7 @@ import {
   XIcon,
 } from "lucide-react";
 import { toast } from "sonner";
+import { ReviewWorkbench } from "@/components/text-review/review-workbench";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -1166,6 +1167,14 @@ export function ProjectCodeReader({
 
   return (
     <div className="flex min-w-0 flex-col gap-3">
+      <div className="flex min-w-0 items-center justify-between gap-2">
+        <span className="truncate text-xs text-muted-foreground">{activeTab?.title ?? targetLabel(project)}</span>
+        <ReviewWorkbench
+          scope={JSON.stringify(["reader", project.id, project.sha256])}
+          initial={activeTab?.content && !activeTab.loading && !activeTab.error && !activeTab.content.truncated && !activeTab.content.is_binary && !activeTab.content.is_synthetic
+            ? { title: activeTab.path ?? activeTab.title, before: activeTab.content.content } : undefined}
+        />
+      </div>
       {treeError && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-destructive/40 bg-destructive/5 px-3 py-2 text-destructive text-xs">
           <span className="min-w-0 break-all">

@@ -58,6 +58,8 @@ export type LaunchTemplateId = "full_mapping" | "protocol_crypto" | "native_deep
 
 /** Everything a caller may know about what the operator wants analysed. */
 export interface LaunchTaskRequest {
+  analysisMode?:"full"|"feature";
+  businessProjectId?:string;
   target?: RevlabTarget | null;
   /** Used when only the id is known (e.g. a call graph fed by `data`). */
   targetId?: string;
@@ -512,6 +514,8 @@ export function LaunchTaskDialog({
   researchGoal,
   researchLine,
   template: initialTemplate,
+  analysisMode,
+  businessProjectId,
   onCreated,
 }: LaunchTaskDialogProps) {
   const router = useRouter();
@@ -545,10 +549,10 @@ export function LaunchTaskDialog({
       const targetRef = target ? (sampleRelPath(target) ?? target.id) : targetId;
       const goalPrefix = targetRef ? `[targetless] (${targetRef}) ` : "[targetless] ";
       const customGoal = (researchGoal ?? target?.research_goal ?? "").trim();
-      const bodyGoal = tpl.goal || customGoal;
+      const bodyGoal = analysisMode==="feature" ? (customGoal||researchLine?.summary||researchLine?.title||"") : [tpl.goal,customGoal].filter(Boolean).join("\n");
       setGoal(bodyGoal ? `${goalPrefix}${bodyGoal}` : goalPrefix);
     },
-    [tpls, target, targetId, focusNode, focusFlow, researchGoal, researchLine, sampleName],
+    [tpls, target, targetId, focusNode, focusFlow, researchGoal, researchLine, sampleName,analysisMode],
   );
 
   // Every open starts from a fresh template fill; edits from a previous open are stale context.
@@ -596,6 +600,9 @@ export function LaunchTaskDialog({
         name,
         description,
         goal: finalGoal,
+        analysis_mode:analysisMode??(researchLine?"feature":"full"),
+        project_id:businessProjectId,
+        research_line_id:analysisMode!=="full"?researchLine?.id:undefined,
         device_id: device?.id,
         host_id: device?.host_id,
       });

@@ -1,3 +1,8 @@
+mod desktop_ipc;
+mod review_export;
+#[cfg(target_os = "macos")]
+mod review_window;
+
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io::Write;
@@ -405,9 +410,7 @@ fn load_or_init_config(path: &Path) -> Result<DesktopConfig, String> {
 }
 
 fn save_config(path: &Path, cfg: &DesktopConfig) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| "无效的配置路径".to_string())?;
+    let parent = path.parent().ok_or_else(|| "无效的配置路径".to_string())?;
     fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
     let body = serde_json::to_string_pretty(cfg).map_err(|e| format!("序列化配置失败: {e}"))?;
 
@@ -1073,14 +1076,16 @@ async fn query_hostd_status(app: &AppHandle) -> HostdStatus {
                                 if status.devices.is_empty() {
                                     status.devices = parse_devices(pjson.get("devices"));
                                 }
-                                status.healthy = health_ok && (status.host_id.is_some() || !status.tool_paths.is_empty());
+                                status.healthy = health_ok
+                                    && (status.host_id.is_some() || !status.tool_paths.is_empty());
                                 if status.healthy && status.process_running {
                                     status.error = None;
                                 }
                             } else {
                                 status.healthy = false;
                                 let conflict = format!("端口冲突：{endpoint}/v1/probe 返回非 JSON，端口可能被其他服务占用");
-                                status.error = Some(merge_status_error(status.error.take(), conflict));
+                                status.error =
+                                    Some(merge_status_error(status.error.take(), conflict));
                             }
                         }
                         Ok(pr) if pr.status().as_u16() == 401 || pr.status().as_u16() == 403 => {
@@ -1378,9 +1383,50 @@ fn open_artex_ui(app: AppHandle, path: Option<String>) -> Result<String, String>
     navigate_to_workbench(&app, path.as_deref())
 }
 
+fn install_workbench_menu(app: &tauri::App) -> tauri::Result<()> {
+    let menu = app
+        .menu()
+        .unwrap_or(tauri::menu::Menu::default(app.handle())?);
+    let open = MenuItem::with_id(
+        app,
+        "workbench_menu",
+        "打开逆向工作台",
+        true,
+        Some("CmdOrCtrl+Shift+R"),
+    )?;
+    let home = MenuItem::with_id(
+        app,
+        "connection_menu",
+        "本机工具与连接",
+        true,
+        Some("CmdOrCtrl+Shift+H"),
+    )?;
+    if let Some(sub) = menu
+        .get(tauri::menu::WINDOW_SUBMENU_ID)
+        .and_then(|m| m.as_submenu().cloned())
+    {
+        sub.prepend_items(&[&open, &home])?;
+    }
+    app.set_menu(menu)?;
+    app.on_menu_event(|handle, event| match event.id().as_ref() {
+        "workbench_menu" => {
+            if let Err(error) = navigate_to_workbench(handle, None) {
+                let _ = handle.emit("revlab:navigation-error", error);
+                navigate_to_launcher(handle);
+            }
+        }
+        "connection_menu" => navigate_to_launcher(handle),
+        _ => {}
+    });
+    Ok(())
+}
+
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     let toggle_item =
         MenuItem::with_id(app, "toggle_window", "显示/隐藏主窗口", true, None::<&str>)?;
+    #[cfg(target_os = "macos")]
+    let review_item =
+        MenuItem::with_id(app, review_window::TRAY_ID, "文稿审阅", true, None::<&str>)?;
     let open_ui_item = MenuItem::with_id(
         app,
         "open_workbench",
@@ -1405,6 +1451,8 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
         &[
             &toggle_item,
             &open_ui_item,
+            #[cfg(target_os = "macos")]
+            &review_item,
             &restart_item,
             &probe_item,
             &sep,
@@ -1490,7 +1538,42 @@ pub fn run() {
                 http,
             });
 
+            #[cfg(target_os = "macos")]
+            review_window::install(app)?;
             setup_tray(app)?;
+            install_workbench_menu(app)?;
+            // Only leave the launcher after the configured backend has responded.
+            // A failed probe leaves connection controls and a retry path visible.
+            let probe_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let state = probe_handle.state::<AppState>();
+                let url = state.config.lock().ok().map(|cfg| cfg.server_url.clone());
+                if let Some(base) = url.and_then(|u| normalize_server_url(&u).ok()) {
+                    let ok = state
+                        .http
+                        .get(format!("{base}/api/health"))
+                        .send()
+                        .await
+                        .is_ok_and(|r| r.status().is_success());
+                    if ok {
+                        let handle = probe_handle.clone();
+                        let _ = probe_handle.run_on_main_thread(move || {
+                            let state = handle.state::<AppState>();
+                            let launcher = state.launcher_url.lock().ok().and_then(|u| u.clone());
+                            let current =
+                                handle.get_webview_window("main").and_then(|w| w.url().ok());
+                            if current.is_some() && current == launcher {
+                                let _ = navigate_to_workbench(&handle, None);
+                            }
+                        });
+                    } else {
+                        let _ = probe_handle.emit(
+                            "revlab:navigation-error",
+                            "ARTEX 服务未就绪，请检查连接地址后重试",
+                        );
+                    }
+                }
+            });
 
             // Auto-spawn embedded revlab-hostd sidecar on desktop startup (serialized).
             let handle = app.handle().clone();
@@ -1530,7 +1613,8 @@ pub fn run() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(desktop_ipc::guard(tauri::generate_handler![
+            desktop_ipc::desktop_build,
             get_hostd_status,
             restart_hostd,
             get_hostd_config,
@@ -1538,7 +1622,12 @@ pub fn run() {
             get_server_url,
             set_server_url,
             open_artex_ui,
-        ]);
+            review_export::save_review_text,
+            #[cfg(target_os = "macos")]
+            review_window::open_review_window,
+            #[cfg(target_os = "macos")]
+            review_window::dismiss_review_window,
+        ]));
 
     let app = builder
         .build(tauri::generate_context!())

@@ -305,6 +305,9 @@ export async function updateTarget(targetId: string, patch: RevlabTargetPatch): 
 }
 
 export interface LaunchProjectTaskInput {
+  analysis_mode?:"full"|"feature";
+  research_line_id?:string;
+  project_id?:string;
   name: string;
   description: string;
   goal: string;

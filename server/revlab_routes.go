@@ -315,6 +315,7 @@ func (s *Server) registerRevlabRoutes(mux *apiMux) {
 	handle("GET /api/revlab/targets/{id}/tasks", s.revlabTargetTasks)
 	// Unified project research workspace: goal, research lines, structured evidence entries & snapshot import.
 	handle("GET /api/revlab/targets/{id}/research", s.revlabGetResearch)
+	handle("GET /api/revlab/targets/{id}/analysis-summary", s.revlabAnalysisSummary)
 	handle("PUT /api/revlab/targets/{id}/research/goal", s.revlabUpdateResearchGoal)
 	handle("POST /api/revlab/targets/{id}/research/lines", s.revlabCreateResearchLine)
 	handle("PATCH /api/revlab/targets/{id}/research/lines/{lineId}", s.revlabUpdateResearchLine)
@@ -2378,13 +2379,21 @@ func revlabSHA16(sha string) string {
 
 // revlabLinkTask records that taskID works on this project.
 func (s *Server) revlabLinkTask(ctx context.Context, targetID string, taskID int64, via string) error {
+	return s.revlabLinkAnalysisTask(ctx, targetID, taskID, via, revlabAnalysisScope{})
+}
+
+func (s *Server) revlabLinkAnalysisTask(ctx context.Context, targetID string, taskID int64, via string, scope revlabAnalysisScope) error {
 	id := strconv.FormatInt(taskID, 10)
+	attrs := map[string]any{"task_id": id, "via": via, "linked_at": time.Now().UTC().Format(time.RFC3339)}
+	if scope.Mode != "" {
+		attrs["project_id"], attrs["analysis_mode"], attrs["research_line_id"] = scope.ProjectID, scope.Mode, scope.LineID
+	}
 	return s.revlabSvc().store.UpsertEntities(ctx, []revlabstore.EntityRecord{{
 		ID:       revlabProjectTaskEntityID(targetID, id),
 		TargetID: targetID,
 		Kind:     revlabstore.ProjectTaskEntityKind,
 		Name:     id,
-		Attrs:    map[string]any{"task_id": id, "via": via, "linked_at": time.Now().UTC().Format(time.RFC3339)},
+		Attrs:    attrs,
 	}})
 }
 
@@ -3206,14 +3215,21 @@ func (s *Server) revlabPatchTarget(w http.ResponseWriter, r *http.Request) {
 func (s *Server) revlabLaunchTask(w http.ResponseWriter, r *http.Request) {
 	svc := s.revlabSvc()
 	var req struct {
+		revlabAnalysisScope
 		Name        string `json:"name"`
 		Description string `json:"description"`
 		Goal        string `json:"goal"`
 		DeviceID    string `json:"device_id"`
 		HostID      string `json:"host_id"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, revlabMaxLaunchBodyBytes)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, revlabMaxLaunchBodyBytes))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil && !errors.Is(err, io.EOF) {
 		writeErr(w, http.StatusBadRequest, "invalid launch-task JSON: "+err.Error())
+		return
+	}
+	if err := dec.Decode(new(json.RawMessage)); !errors.Is(err, io.EOF) {
+		writeErr(w, http.StatusBadRequest, "expected one launch-task request")
 		return
 	}
 	req.DeviceID, req.HostID = strings.TrimSpace(req.DeviceID), strings.TrimSpace(req.HostID)
@@ -3241,6 +3257,19 @@ func (s *Server) revlabLaunchTask(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if !req.revlabAnalysisScope.validate(w, r, s, t.ID) {
+		return
+	}
+	if req.Mode == "feature" {
+		question := revlabCleanText(req.Goal, revlabMaxTaskGoalBytes)
+		if strings.TrimSpace(goalTargetlessRE.ReplaceAllString(question, "")) == "" {
+			writeErr(w, http.StatusBadRequest, "feature requires a specific question in goal")
+			return
+		}
+		if _, ok := s.revlabAnalysisLine(w, r, t.ID, req.revlabAnalysisScope); !ok {
+			return
+		}
+	}
 	// Refuse before creating anything: a task without its sample is exactly
 	// the failure this route exists to prevent.
 	if _, err := svc.revlabTargetSamplePath(t); err != nil {
@@ -3265,6 +3294,7 @@ func (s *Server) revlabLaunchTask(w http.ResponseWriter, r *http.Request) {
 
 	rel := path.Join("revlab", filename)
 	spec := revlabBuildLaunchSpec(t, req.Name, req.Description, req.Goal, rel, deviceID, hostID, pkg)
+	spec.Description += req.revlabAnalysisScope.deliveryRequirements()
 	tasks := s.revlabTasks()
 	taskID, err := tasks.create(r.Context(), spec)
 	if err != nil {
@@ -3290,7 +3320,7 @@ func (s *Server) revlabLaunchTask(w http.ResponseWriter, r *http.Request) {
 		failPreparation("workspace preparation", err)
 		return
 	}
-	if err := s.revlabLinkTask(r.Context(), t.ID, taskNum, "launch-task"); err != nil {
+	if err := s.revlabLinkAnalysisTask(r.Context(), t.ID, taskNum, "launch-task", req.revlabAnalysisScope); err != nil {
 		failPreparation("project association", err)
 		return
 	}

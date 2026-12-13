@@ -1,6 +1,9 @@
 "use client";
 
+import { progressCounts } from "@/components/revlab/detail-availability";
 import * as React from "react";
+import {AnalysisOutcomePanel} from "@/components/revlab/analysis-outcome-panel";
+import {analysisScopeKey,type AnalysisMode} from "@/components/revlab/analysis-summary";
 
 import Link from "next/link";
 
@@ -1486,13 +1489,17 @@ function ProjectWorkspace({
   onPatchProject,
   onAddSample,
   onDelete,
-  onLaunchTask,
+  onLaunchTask:launchTask,
   onDeviceStatus,
   onOpenDeviceCenter,
   businessProject,
 }: ProjectWorkspaceProps) {
   const { tasks, loading: tasksLoading, error: tasksError, running, reload } = useProjectTasks(project, tasksReloadKey);
   const [research, setResearch] = React.useState<RevlabResearchWorkspace | null>(null);
+  const modeKey=analysisScopeKey(project.id,businessProject?.id);
+  const [modePref,setModePref]=React.useState<{key:string;mode:AnalysisMode}>({key:modeKey,mode:lsGet(modeKey)==='feature'?'feature':'full'});
+  const analysisMode:AnalysisMode=modePref.key===modeKey?modePref.mode:(lsGet(modeKey)==='feature'?'feature':'full');
+  const changeMode=(mode:AnalysisMode)=>{lsSet(modeKey,mode);setModePref({key:modeKey,mode})};
   const [researchLoading, setResearchLoading] = React.useState(true);
   const [researchLoaded, setResearchLoaded] = React.useState(false);
   const [researchError, setResearchError] = React.useState<string | null>(null);
@@ -1524,6 +1531,12 @@ function ProjectWorkspace({
   const [timelineFocusReq, setTimelineFocusReq] = React.useState<{ seq: number; requestSeq: number } | null>(null);
   const focusSeqRef = React.useRef(0);
   const [activeLineId, setActiveLineId] = React.useState<string>("");
+  const onLaunchTask=(request:LaunchTaskRequest)=>{
+    const line=request.researchLine??research?.lines.find(l=>l.id===activeLineId);
+    const mode=request.analysisMode??(request.researchLine?'feature':analysisMode);
+    if(mode==='feature'&&!line){toast.error(t('Select a research line to constrain the analysis.'));onSubChange('research');return;}
+    launchTask({...request,analysisMode:mode,businessProjectId:request.businessProjectId??businessProject?.id,researchLine:mode==='feature'?line:request.researchLine,researchGoal:mode==='feature'?(request.researchGoal||line?.summary||line?.title):request.researchGoal});
+  };
   const [layoutPreset, setLayoutPreset] = React.useState<RevlabIDELayoutPreset>("focus");
   const [lockSelection, setLockSelection] = React.useState(false);
   const [searchOpen, setSearchOpen] = React.useState(false);
@@ -2576,6 +2589,7 @@ function ProjectWorkspace({
               {sub === "overview" && (
                 <div className="min-h-0 min-w-0 flex-1 overflow-y-auto p-4">
                   <ProjectOverview
+                    outcome={<AnalysisOutcomePanel targetId={project.id} projectId={businessProject?.id} mode={analysisMode} lineId={activeLineId} lines={research?.lines??[]} onMode={changeMode} onLine={setActiveLineId} onResearch={()=>navigateToVisiblePanel('research')} onTask={()=>navigateToVisiblePanel('tasks')} onNode={jumpToGraphNode}/>}
                     project={project}
                     businessProjectId={businessProject?.id}
                     boundDevice={boundDevice}
@@ -3263,7 +3277,7 @@ function ProjectTasks({
         </div>
       )}
 
-      {loading && tasks.length === 0 ? (
+      {error && tasks.length === 0 ? null : loading && tasks.length === 0 ? (
         <div className="text-muted-foreground flex min-h-[200px] items-center justify-center gap-2 text-sm">
           <Loader2Icon className="size-4 animate-spin" />
           {t("Loading tasks…")}
@@ -3281,8 +3295,7 @@ function ProjectTasks({
         <div className="grid gap-2.5 md:grid-cols-2 xl:grid-cols-3">
           {tasks.map((task) => {
             const findings = findingsTotal(task.findings);
-            const goalsTotal = task.goals_total ?? 0;
-            const goalsMet = task.goals_met ?? 0;
+            const goals = progressCounts(task.goals_met, task.goals_total);
             const numericId = /^\d+$/.test(task.id) ? Number(task.id) : 0;
             const isScoped = numericId > 0 && activeScopeTaskId === numericId;
             return (
@@ -3309,13 +3322,13 @@ function ProjectTasks({
                   </dd>
                   <dt className="text-muted-foreground">{t("Goals")}</dt>
                   <dd className="flex items-center gap-2 tabular-nums">
-                    {goalsTotal > 0 ? (
+                    {goals ? (
                       <>
-                        {goalsMet}/{goalsTotal}
+                        {goals.completed}/{goals.total}
                         <span className="bg-muted h-1.5 flex-1 overflow-hidden rounded-full">
                           <span
                             className="block h-full rounded-full bg-emerald-500"
-                            style={{ width: `${Math.min(100, (goalsMet / goalsTotal) * 100)}%` }}
+                            style={{ width: `${Math.min(100, (goals.completed / goals.total) * 100)}%` }}
                           />
                         </span>
                       </>

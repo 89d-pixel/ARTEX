@@ -1,6 +1,6 @@
 [package]
 name = "artex-revlab-desktop"
-version = "0.1.0"
+version = "3.0.0"
 description = "ARTEX RevLab cross-platform desktop shell with embedded revlab-hostd sidecar"
 authors = ["ARTEX Contributors"]
 edition = "2021"
@@ -18,5 +18,11 @@ tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-shell = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 getrandom = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSSavePanel", "NSPanel", "NSWindow", "NSResponder", "NSApplication"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSURL", "NSData"] }

@@ -81,9 +81,12 @@ function findChromeBinary() {
 }
 
 async function loginAndDiscoverTarget() {
-  if (!PASS) {
+  const tokenPath=process.env.ARTEX_E2E_TOKEN_FILE;
+  let token=tokenPath?(await fs.readFile(tokenPath,"utf8")).trim():"";
+  if (!token && !PASS) {
     throw new Error("Missing ARTEX_E2E_PASS (or ARTEX_LOGIN_PASS) environment variable.");
   }
+  if(!token){
   const loginRes = await fetch(`${BASE}/api/auth/login`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -92,7 +95,8 @@ async function loginAndDiscoverTarget() {
   assert.equal(loginRes.status, 200, `Login failed with HTTP ${loginRes.status}`);
   const loginJson = await loginRes.json();
   assert.ok(loginJson.token, "Login response missing token");
-  const token = loginJson.token;
+  token = loginJson.token;
+  }
 
   const requested = process.env.ARTEX_E2E_TARGET;
   const res = await fetch(`${BASE}/api/revlab/targets`, {

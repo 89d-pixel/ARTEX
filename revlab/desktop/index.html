@@ -1234,9 +1234,13 @@
     <header class="topbar">
       <div class="brand" aria-label="ARTEX RevLab">
         <div class="brand-mark" aria-hidden="true">A/</div>
-        <div class="brand-name">ARTEX <span>/ REVLAB</span></div>
+        <div class="brand-name">ARTEX <span>/ REVLAB · <span id="desktop-build">v__REVIEW_VERSION__</span></span></div>
       </div>
       <div class="topbar-actions">
+        <button class="theme-toggle" id="review-button" title="文稿审阅" type="button" aria-label="文稿审阅">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M12 3v18"/></svg>
+          文稿审阅
+        </button>
         <div id="hostd-pill" class="status-pill" role="status" aria-live="polite">
           <span class="status-dot" aria-hidden="true"></span>
           <span id="hostd-pill-text">正在连接 hostd</span>
@@ -1710,6 +1714,14 @@
           return tauri.core.invoke(command, args);
         }
 
+        const desktopBuild = document.getElementById("desktop-build");
+        invoke("desktop_build").then(([version, hash]) => {
+          desktopBuild.textContent = `v${version} · ${hash.slice(0, 12)}`;
+          desktopBuild.title = `ARTEX RevLab Desktop ${version}\nSHA-256: ${hash}`;
+        }).catch(() => {
+          desktopBuild.title = "桌面程序指纹不可用";
+        });
+
         function showToast(message, isError = false) {
           const toast = byId("toast");
           window.clearTimeout(state.toastTimer);
@@ -2124,6 +2136,13 @@
           });
           applyTheme(document.documentElement.getAttribute("data-theme") || "dark");
           byId("restart-button").addEventListener("click", restartHostd);
+          byId("review-button").addEventListener("click", () => {
+            if (window.__TAURI__ && navigator.platform.startsWith("Mac")) {
+              invoke("open_review_window").catch((error) => showToast(`无法打开文稿审阅：${errorMessage(error)}`, true));
+            } else {
+              window.location.assign(new URL("review.html", window.location.href).href);
+            }
+          });
           byId("workbench-button").addEventListener("click", openWorkbench);
           document.addEventListener("visibilitychange", () => {
             if (!document.hidden) refreshStatus({ silent: true });
