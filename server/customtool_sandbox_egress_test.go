@@ -3,11 +3,13 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 
 	"github.com/Autumn-27/artex/agent"
@@ -24,8 +26,7 @@ func sandboxRequired(t *testing.T) {
 	t.Cleanup(func() { agent.SetSandboxExecutor(prev) })
 }
 
-// canaryServer counts every request it receives. ip is the loopback address it
-// listens on (127.0.0.1 or 127.0.0.2, both on lo).
+// canaryServer binds distinct loopback hosts so IP scope tests cannot pass by port alone.
 func canaryServer(t *testing.T, ip string, h http.HandlerFunc) (*httptest.Server, *atomic.Int32) {
 	t.Helper()
 	hits := new(atomic.Int32)
@@ -37,7 +38,13 @@ func canaryServer(t *testing.T, ip string, h http.HandlerFunc) (*httptest.Server
 		}
 		_, _ = w.Write([]byte("CANARY_BODY"))
 	}))
-	ln, err := net.Listen("tcp", ip+":0")
+	_ = srv.Listener.Close() // NewUnstartedServer allocated a default listener.
+	ln, err := net.Listen("tcp", net.JoinHostPort(ip, "0"))
+	// Not all hosts assign the whole IPv4 loopback block (notably macOS).
+	if ip == "127.0.0.2" && errors.Is(err, syscall.EADDRNOTAVAIL) {
+		ip = "::1"
+		ln, err = net.Listen("tcp", net.JoinHostPort(ip, "0"))
+	}
 	if err != nil {
 		t.Fatalf("listen %s: %v", ip, err)
 	}

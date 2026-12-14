@@ -1,0 +1,2307 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta id="color-scheme-meta" name="color-scheme" content="dark light" />
+    <title>ARTEX RevLab · 本机控制台</title>
+    <script>
+      (function () {
+        try {
+          var saved = window.localStorage.getItem("revlab_desktop_theme");
+          var theme = saved === "light" || saved === "dark" ? saved : "dark";
+          document.documentElement.setAttribute("data-theme", theme);
+        } catch (e) {
+          document.documentElement.setAttribute("data-theme", "dark");
+        }
+      })();
+    </script>
+    <style>
+      :root {
+        font-family:
+          Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI",
+          "PingFang SC", "Microsoft YaHei", sans-serif;
+        color: #e8edf5;
+        background: #090d14;
+        font-synthesis: none;
+        --bg: #090d14;
+        --bg-radial-1: rgba(63, 211, 163, 0.11);
+        --bg-radial-2: rgba(92, 128, 222, 0.1);
+        --grid-line: rgba(148, 163, 184, 0.035);
+        --panel-bg: linear-gradient(145deg, rgba(20, 28, 42, 0.94), rgba(14, 20, 31, 0.9));
+        --panel-shadow: 0 18px 50px rgba(0, 0, 0, 0.18);
+        --card-bg: rgba(17, 24, 36, 0.76);
+        --card-ready-bg: linear-gradient(145deg, rgba(24, 39, 43, 0.82), rgba(15, 24, 34, 0.88));
+        --card-ready-border: rgba(117, 230, 189, 0.22);
+        --card-shadow: none;
+        --input-bg: rgba(5, 9, 15, 0.55);
+        --code-bg: rgba(4, 8, 13, 0.55);
+        --pill-bg: rgba(148, 163, 184, 0.06);
+        --btn-bg: rgba(148, 163, 184, 0.06);
+        --btn-hover-bg: rgba(148, 163, 184, 0.12);
+        --chip-bg: rgba(130, 170, 255, 0.08);
+        --chip-border: rgba(130, 170, 255, 0.18);
+        --chip-text: #c3d2e8;
+        --line: rgba(148, 163, 184, 0.14);
+        --line-strong: rgba(148, 163, 184, 0.26);
+        --text: #e8edf5;
+        --text-secondary: #c7d0dd;
+        --muted: #8d99ac;
+        --subtle: #64748b;
+        --accent: #75e6bd;
+        --accent-strong: #39d79f;
+        --accent-hover: #91edca;
+        --accent-ink: #06271d;
+        --accent-soft: rgba(117, 230, 189, 0.09);
+        --accent-border: rgba(117, 230, 189, 0.26);
+        --blue: #82aaff;
+        --warning: #f5c77e;
+        --danger: #ff9b9b;
+        --error-bg: rgba(196, 80, 80, 0.09);
+        --error-border: rgba(255, 155, 155, 0.22);
+        --error-text: #f3bcbc;
+        --toast-bg: #172a28;
+        --toast-text: #cde9de;
+        --toast-border: rgba(117, 230, 189, 0.28);
+        --toast-err-bg: #2c1c22;
+        --toast-err-text: #f0c2c2;
+        --toast-err-border: rgba(255, 155, 155, 0.28);
+        --mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+      }
+
+      :root[data-theme="light"] {
+        color: #0f172a;
+        background: #f4f7fb;
+        --bg: #f4f7fb;
+        --bg-radial-1: rgba(13, 148, 136, 0.07);
+        --bg-radial-2: rgba(37, 99, 235, 0.06);
+        --grid-line: rgba(15, 23, 42, 0.03);
+        --panel-bg: linear-gradient(180deg, #ffffff, #fbfdff);
+        --panel-shadow: 0 1px 2px rgba(15, 23, 42, 0.05), 0 10px 28px rgba(15, 23, 42, 0.05);
+        --card-bg: #ffffff;
+        --card-ready-bg: linear-gradient(155deg, #ffffff 0%, #f0fdfa 100%);
+        --card-ready-border: rgba(13, 148, 136, 0.28);
+        --card-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 6px 18px rgba(15, 23, 42, 0.04);
+        --input-bg: #f8fafc;
+        --code-bg: #f1f5f9;
+        --pill-bg: #ffffff;
+        --btn-bg: #ffffff;
+        --btn-hover-bg: #f1f5f9;
+        --chip-bg: #eff6ff;
+        --chip-border: rgba(37, 99, 235, 0.18);
+        --chip-text: #1e40af;
+        --line: rgba(15, 23, 42, 0.1);
+        --line-strong: rgba(15, 23, 42, 0.18);
+        --text: #0f172a;
+        --text-secondary: #1e293b;
+        --muted: #475569;
+        --subtle: #64748b;
+        --accent: #0d9488;
+        --accent-strong: #0f766e;
+        --accent-hover: #0f766e;
+        --accent-ink: #ffffff;
+        --accent-soft: rgba(13, 148, 136, 0.1);
+        --accent-border: rgba(13, 148, 136, 0.28);
+        --blue: #2563eb;
+        --warning: #b45309;
+        --danger: #dc2626;
+        --error-bg: #fef2f2;
+        --error-border: rgba(220, 38, 38, 0.24);
+        --error-text: #991b1b;
+        --toast-bg: #ecfdf5;
+        --toast-text: #065f46;
+        --toast-border: rgba(13, 148, 136, 0.3);
+        --toast-err-bg: #fef2f2;
+        --toast-err-text: #991b1b;
+        --toast-err-border: rgba(220, 38, 38, 0.28);
+      }
+
+      .theme-toggle {
+        display: inline-flex;
+        gap: 6px;
+        align-items: center;
+        height: 32px;
+        padding: 0 11px;
+        color: var(--text);
+        font-size: 12px;
+        font-weight: 500;
+        background: var(--btn-bg);
+        border: 1px solid var(--line-strong);
+        border-radius: 999px;
+        transition: background 150ms ease, border-color 150ms ease;
+      }
+
+      .theme-toggle:hover {
+        background: var(--btn-hover-bg);
+        border-color: var(--line-strong);
+      }
+
+      .theme-toggle svg {
+        width: 14px;
+        height: 14px;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        min-width: 320px;
+        min-height: 100vh;
+        color: var(--text);
+        background:
+          radial-gradient(circle at 8% -10%, var(--bg-radial-1), transparent 32rem),
+          radial-gradient(circle at 96% 4%, var(--bg-radial-2), transparent 30rem),
+          var(--bg);
+      }
+
+      body::before {
+        position: fixed;
+        inset: 0;
+        z-index: -1;
+        content: "";
+        pointer-events: none;
+        opacity: 0.22;
+        background-image:
+          linear-gradient(var(--grid-line) 1px, transparent 1px),
+          linear-gradient(90deg, var(--grid-line) 1px, transparent 1px);
+        background-size: 42px 42px;
+        mask-image: linear-gradient(to bottom, black, transparent 80%);
+      }
+
+      button,
+      input {
+        font: inherit;
+      }
+
+      button {
+        cursor: pointer;
+      }
+
+      button:disabled {
+        cursor: wait;
+        opacity: 0.58;
+      }
+
+      button:focus-visible,
+      input:focus-visible,
+      summary:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 3px;
+      }
+
+      .topbar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        width: min(1180px, calc(100% - 64px));
+        height: 82px;
+        margin: 0 auto;
+        border-bottom: 1px solid var(--line);
+      }
+
+      .brand {
+        display: flex;
+        gap: 12px;
+        align-items: center;
+      }
+
+      .brand-mark {
+        display: grid;
+        width: 36px;
+        height: 36px;
+        place-items: center;
+        color: var(--accent);
+        font-family: var(--mono);
+        font-size: 15px;
+        font-weight: 700;
+        letter-spacing: -1px;
+        background: var(--accent-soft);
+        border: 1px solid var(--accent-border);
+        border-radius: 10px;
+      }
+
+      .brand-name {
+        font-size: 14px;
+        font-weight: 700;
+        letter-spacing: 0.13em;
+      }
+
+      .brand-name span {
+        color: var(--muted);
+        font-weight: 500;
+      }
+
+      .topbar-actions,
+      .hero-actions,
+      .inline-actions {
+        display: flex;
+        gap: 10px;
+        align-items: center;
+      }
+
+      .status-pill {
+        display: inline-flex;
+        gap: 8px;
+        align-items: center;
+        min-height: 32px;
+        padding: 0 12px;
+        color: var(--muted);
+        font-size: 12px;
+        font-weight: 600;
+        background: var(--pill-bg);
+        border: 1px solid var(--line);
+        border-radius: 999px;
+      }
+
+      .status-dot {
+        width: 7px;
+        height: 7px;
+        background: var(--subtle);
+        border-radius: 50%;
+        transition: background 180ms ease;
+      }
+
+      .status-pill.online {
+        color: var(--accent);
+        background: var(--accent-soft);
+        border-color: var(--accent-border);
+      }
+
+      .status-pill.online .status-dot {
+        background: var(--accent-strong);
+        box-shadow: 0 0 0 4px rgba(57, 215, 159, 0.1), 0 0 14px rgba(57, 215, 159, 0.5);
+      }
+
+      .status-pill.starting {
+        color: var(--warning);
+        border-color: rgba(245, 199, 126, 0.2);
+      }
+
+      .status-pill.starting .status-dot {
+        background: var(--warning);
+        animation: pulse 1.4s ease-in-out infinite;
+      }
+
+      .status-pill.offline {
+        color: var(--danger);
+      }
+
+      .status-pill.offline .status-dot {
+        background: var(--danger);
+      }
+
+      .icon-button {
+        display: grid;
+        width: 34px;
+        height: 34px;
+        padding: 0;
+        place-items: center;
+        color: var(--muted);
+        background: var(--btn-bg);
+        border: 1px solid var(--line-strong);
+        border-radius: 9px;
+        transition: 150ms ease;
+      }
+
+      .icon-button:hover:not(:disabled) {
+        color: var(--text);
+        background: var(--btn-hover-bg);
+        border-color: var(--line-strong);
+      }
+
+      .icon-button svg {
+        width: 15px;
+        height: 15px;
+      }
+
+      .icon-button.loading svg {
+        animation: spin 900ms linear infinite;
+      }
+
+      main {
+        width: min(1180px, calc(100% - 64px));
+        margin: 0 auto;
+        padding: 62px 0 34px;
+      }
+
+      #workbench-button[hidden], #startup-retry[hidden] { display: none; }
+      .startup { margin: 0 0 24px; padding: 14px 0; border-block: 1px solid var(--line); }
+      .startup-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 18px; font-size: 13px; color: var(--muted); }
+      #startup-message { color: var(--text); font-weight: 600; }
+      #startup-message.slow { color: var(--warning); }
+      #startup-clock { margin-inline-start: auto; font-variant-numeric: tabular-nums; }
+      #startup-progress { display: block; width: 100%; height: 6px; margin: 12px 0; border: 0;
+        border-radius: 4px; overflow: hidden; appearance: none; -webkit-appearance: none; background: var(--line); }
+      #startup-progress::-webkit-progress-bar { background: var(--line); }
+      #startup-progress::-webkit-progress-value { background: var(--accent-strong); }
+      #startup-progress::-moz-progress-bar { background: var(--accent-strong); }
+      .startup-row .passed { color: var(--accent); }
+      #startup-retry { min-height: 28px; padding: 4px 10px; font-size: 12px; }
+      .hero {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto;
+        gap: 32px;
+        align-items: end;
+        margin-bottom: 38px;
+      }
+
+      .eyebrow {
+        display: flex;
+        gap: 9px;
+        align-items: center;
+        margin: 0 0 14px;
+        color: var(--accent);
+        font-family: var(--mono);
+        font-size: 11px;
+        font-weight: 600;
+        letter-spacing: 0.13em;
+        text-transform: uppercase;
+      }
+
+      .eyebrow::before {
+        width: 20px;
+        height: 1px;
+        content: "";
+        background: var(--accent);
+      }
+
+      h1 {
+        max-width: 720px;
+        margin: 0;
+        font-size: clamp(32px, 4vw, 48px);
+        font-weight: 650;
+        line-height: 1.14;
+        letter-spacing: -0.045em;
+      }
+
+      h1 span {
+        color: var(--muted);
+      }
+
+      .hero-copy {
+        max-width: 680px;
+        margin: 17px 0 0;
+        color: var(--muted);
+        font-size: 14px;
+        line-height: 1.8;
+      }
+
+      .button {
+        display: inline-flex;
+        gap: 9px;
+        align-items: center;
+        justify-content: center;
+        min-height: 42px;
+        padding: 0 17px;
+        color: var(--text);
+        font-size: 13px;
+        font-weight: 650;
+        white-space: nowrap;
+        background: var(--btn-bg);
+        border: 1px solid var(--line-strong);
+        border-radius: 10px;
+        transition: transform 150ms ease, background 150ms ease, border-color 150ms ease;
+      }
+
+      .button:hover:not(:disabled) {
+        background: var(--btn-hover-bg);
+        border-color: var(--line-strong);
+        transform: translateY(-1px);
+      }
+
+      .button.primary {
+        color: var(--accent-ink);
+        background: var(--accent);
+        border-color: var(--accent);
+        box-shadow: 0 8px 28px rgba(13, 148, 136, 0.16);
+      }
+
+      .button.primary:hover:not(:disabled) {
+        background: var(--accent-hover);
+        border-color: var(--accent-hover);
+      }
+
+      .button.small {
+        min-height: 38px;
+        padding: 0 14px;
+        font-size: 12px;
+      }
+
+      .button svg {
+        width: 16px;
+        height: 16px;
+        flex: 0 0 auto;
+      }
+
+      .panel {
+        background: var(--panel-bg);
+        border: 1px solid var(--line);
+        border-radius: 15px;
+        box-shadow: var(--panel-shadow);
+      }
+
+      .setup-grid {
+        display: grid;
+        grid-template-columns: minmax(0, 1.35fr) minmax(300px, 0.65fr);
+        gap: 16px;
+        margin-bottom: 18px;
+      }
+
+      .config-panel,
+      .runtime-panel {
+        padding: 23px 24px;
+      }
+
+      .panel-heading {
+        display: flex;
+        gap: 12px;
+        align-items: flex-start;
+        justify-content: space-between;
+        margin-bottom: 18px;
+      }
+
+      .panel-title {
+        margin: 0;
+        font-size: 14px;
+        font-weight: 650;
+        letter-spacing: -0.01em;
+      }
+
+      .panel-description {
+        margin: 6px 0 0;
+        color: var(--muted);
+        font-size: 12px;
+        line-height: 1.6;
+      }
+
+      .field-label {
+        display: block;
+        margin-bottom: 8px;
+        color: var(--text-secondary);
+        font-size: 11px;
+        font-weight: 600;
+        letter-spacing: 0.04em;
+      }
+
+      .url-row {
+        display: flex;
+        gap: 10px;
+      }
+
+      .url-input-wrap {
+        position: relative;
+        flex: 1;
+        min-width: 0;
+      }
+
+      .url-input-wrap svg {
+        position: absolute;
+        top: 50%;
+        left: 13px;
+        width: 15px;
+        height: 15px;
+        color: var(--subtle);
+        pointer-events: none;
+        transform: translateY(-50%);
+      }
+
+      .url-input {
+        width: 100%;
+        height: 40px;
+        padding: 0 13px 0 38px;
+        color: var(--text);
+        font-family: var(--mono);
+        font-size: 12px;
+        background: var(--input-bg);
+        border: 1px solid var(--line-strong);
+        border-radius: 9px;
+        transition: border-color 150ms ease, box-shadow 150ms ease;
+      }
+
+      .url-input:hover {
+        border-color: var(--accent-border);
+      }
+
+      .url-input:focus {
+        border-color: var(--accent);
+        box-shadow: 0 0 0 3px var(--accent-soft);
+      }
+
+      .field-hint {
+        display: flex;
+        gap: 6px;
+        align-items: center;
+        margin: 10px 0 0;
+        color: var(--subtle);
+        font-size: 11px;
+      }
+
+      .field-hint.saved {
+        color: var(--accent);
+      }
+
+      .runtime-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 15px 20px;
+      }
+
+      .meta-item {
+        min-width: 0;
+      }
+
+      .meta-label {
+        display: block;
+        margin-bottom: 5px;
+        color: var(--subtle);
+        font-size: 10px;
+        font-weight: 600;
+        letter-spacing: 0.07em;
+        text-transform: uppercase;
+      }
+
+      .meta-value {
+        display: block;
+        overflow: hidden;
+        color: var(--text-secondary);
+        font-family: var(--mono);
+        font-size: 11px;
+        line-height: 1.5;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .section-heading {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin: 29px 0 13px;
+      }
+
+      .section-heading h2 {
+        margin: 0;
+        color: var(--text-secondary);
+        font-size: 12px;
+        font-weight: 650;
+        letter-spacing: 0.04em;
+      }
+
+      .last-updated {
+        color: var(--subtle);
+        font-family: var(--mono);
+        font-size: 10px;
+      }
+
+      .capability-grid {
+        display: grid;
+        grid-template-columns: repeat(5, minmax(0, 1fr));
+        gap: 12px;
+      }
+
+      .capability {
+        position: relative;
+        min-width: 0;
+        min-height: 168px;
+        padding: 18px 16px;
+        overflow: hidden;
+        background: var(--card-bg);
+        border: 1px solid var(--line);
+        border-radius: 13px;
+        box-shadow: var(--card-shadow);
+        transition: border-color 180ms ease, background 180ms ease;
+      }
+
+      .capability.ready {
+        background: var(--card-ready-bg);
+        border-color: var(--card-ready-border);
+      }
+
+      .capability-top {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 18px;
+      }
+
+      .capability-icon {
+        display: grid;
+        width: 33px;
+        height: 33px;
+        place-items: center;
+        color: var(--muted);
+        background: var(--pill-bg);
+        border: 1px solid var(--line);
+        border-radius: 9px;
+      }
+
+      .ready .capability-icon {
+        color: var(--accent);
+        background: var(--accent-soft);
+        border-color: var(--accent-border);
+      }
+
+      .capability-icon svg {
+        width: 17px;
+        height: 17px;
+      }
+
+      .capability-badge {
+        padding: 4px 7px;
+        color: var(--subtle);
+        font-family: var(--mono);
+        font-size: 9px;
+        font-weight: 600;
+        letter-spacing: 0.04em;
+        background: var(--pill-bg);
+        border-radius: 5px;
+      }
+
+      .ready .capability-badge {
+        color: var(--accent);
+        background: var(--accent-soft);
+      }
+
+      .capability h3 {
+        margin: 0 0 4px;
+        color: var(--text);
+        font-size: 13px;
+        font-weight: 650;
+      }
+
+      .capability-subtitle {
+        display: block;
+        margin: 0 0 8px;
+        color: var(--subtle);
+        font-size: 10px;
+        font-weight: 500;
+      }
+
+      .capability p {
+        display: -webkit-box;
+        margin: 0;
+        overflow: hidden;
+        color: var(--muted);
+        font-size: 11px;
+        line-height: 1.65;
+        overflow-wrap: anywhere;
+        -webkit-box-orient: vertical;
+        -webkit-line-clamp: 3;
+      }
+
+      .hostd-config-panel {
+        margin-top: 0;
+        margin-bottom: 18px;
+      }
+
+      .summary-main {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 10px;
+        align-items: center;
+        min-width: 0;
+      }
+
+      .summary-badge {
+        display: inline-flex;
+        gap: 6px;
+        align-items: center;
+        padding: 3px 9px;
+        color: var(--muted);
+        font-family: var(--mono);
+        font-size: 10px;
+        font-weight: 600;
+        background: var(--pill-bg);
+        border: 1px solid var(--line);
+        border-radius: 999px;
+      }
+
+      .summary-badge.docker {
+        color: var(--accent);
+        background: var(--accent-soft);
+        border-color: var(--accent-border);
+      }
+
+      .summary-badge.configured {
+        color: var(--blue);
+        background: var(--chip-bg);
+        border-color: var(--chip-border);
+      }
+
+      .hostd-config-body {
+        padding: 20px 21px 22px;
+        border-top: 1px solid var(--line);
+      }
+
+      .config-section + .config-section {
+        margin-top: 20px;
+        padding-top: 18px;
+        border-top: 1px solid var(--line);
+      }
+
+      .config-section-head {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        align-items: baseline;
+        justify-content: space-between;
+        margin-bottom: 12px;
+      }
+
+      .config-section-title {
+        margin: 0;
+        color: var(--text-secondary);
+        font-size: 12px;
+        font-weight: 650;
+      }
+
+      .config-section-note {
+        color: var(--subtle);
+        font-size: 11px;
+      }
+
+      .mode-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 10px;
+        margin-bottom: 12px;
+      }
+
+      .mode-option {
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+        padding: 13px 15px;
+        color: var(--text);
+        text-align: left;
+        background: var(--card-bg);
+        border: 1px solid var(--line-strong);
+        border-radius: 11px;
+        transition: border-color 150ms ease, background 150ms ease, box-shadow 150ms ease;
+      }
+
+      .mode-option:hover {
+        border-color: var(--accent-border);
+        background: var(--btn-hover-bg);
+      }
+
+      .mode-option.active {
+        background: var(--card-ready-bg);
+        border-color: var(--accent);
+        box-shadow: 0 0 0 2px var(--accent-soft);
+      }
+
+      .mode-option-top {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+        justify-content: space-between;
+        width: 100%;
+      }
+
+      .mode-option-title {
+        font-size: 12px;
+        font-weight: 650;
+      }
+
+      .mode-option-addr {
+        padding: 2px 7px;
+        color: var(--muted);
+        font-family: var(--mono);
+        font-size: 10px;
+        background: var(--pill-bg);
+        border: 1px solid var(--line);
+        border-radius: 5px;
+      }
+
+      .mode-option.active .mode-option-addr {
+        color: var(--accent);
+        background: var(--accent-soft);
+        border-color: var(--accent-border);
+      }
+
+      .mode-option-desc {
+        color: var(--muted);
+        font-size: 11px;
+        line-height: 1.5;
+      }
+
+      .form-grid-2 {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 14px;
+      }
+
+      .field-group {
+        min-width: 0;
+      }
+
+      .field-label-row {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 7px;
+      }
+
+      .field-label-row .field-label {
+        margin-bottom: 0;
+      }
+
+      .inline-tag {
+        color: var(--accent);
+        font-family: var(--mono);
+        font-size: 10px;
+        font-weight: 600;
+      }
+
+      .inline-tag.muted {
+        color: var(--subtle);
+      }
+
+      .plain-input {
+        width: 100%;
+        height: 38px;
+        padding: 0 12px;
+        color: var(--text);
+        font-family: var(--mono);
+        font-size: 11.5px;
+        background: var(--input-bg);
+        border: 1px solid var(--line-strong);
+        border-radius: 9px;
+        transition: border-color 150ms ease, box-shadow 150ms ease;
+      }
+
+      .plain-input:hover {
+        border-color: var(--accent-border);
+      }
+
+      .plain-input:focus {
+        border-color: var(--accent);
+        box-shadow: 0 0 0 3px var(--accent-soft);
+      }
+
+      .quick-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        margin-top: 8px;
+      }
+
+      .mini-button {
+        display: inline-flex;
+        align-items: center;
+        height: 27px;
+        padding: 0 10px;
+        color: var(--text-secondary);
+        font-size: 11px;
+        font-weight: 550;
+        background: var(--btn-bg);
+        border: 1px solid var(--line-strong);
+        border-radius: 7px;
+        transition: background 150ms ease, border-color 150ms ease;
+      }
+
+      .mini-button:hover:not(:disabled) {
+        background: var(--btn-hover-bg);
+        border-color: var(--accent-border);
+      }
+
+      .tool-env-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 12px 14px;
+      }
+
+      .env-key-label {
+        display: flex;
+        gap: 8px;
+        align-items: baseline;
+        justify-content: space-between;
+        margin-bottom: 6px;
+      }
+
+      .env-key-code {
+        color: var(--text-secondary);
+        font-family: var(--mono);
+        font-size: 11px;
+        font-weight: 650;
+      }
+
+      .env-key-desc {
+        color: var(--subtle);
+        font-size: 10px;
+      }
+
+      .config-footer {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 12px;
+        align-items: center;
+        justify-content: space-between;
+        margin-top: 20px;
+        padding-top: 16px;
+        border-top: 1px solid var(--line);
+      }
+
+      .config-footer .field-hint {
+        margin: 0;
+      }
+
+      .error-banner {
+        display: flex;
+        gap: 11px;
+        align-items: flex-start;
+        margin-top: 16px;
+        padding: 13px 15px;
+        color: var(--error-text);
+        font-size: 11px;
+        line-height: 1.6;
+        background: var(--error-bg);
+        border: 1px solid var(--error-border);
+        border-radius: 10px;
+      }
+
+      .error-banner[hidden] {
+        display: none;
+      }
+
+      .error-banner strong {
+        flex: 0 0 auto;
+        color: var(--danger);
+        font-weight: 650;
+      }
+
+      .error-text {
+        overflow-wrap: anywhere;
+      }
+
+      .details-panel {
+        margin-top: 18px;
+        overflow: hidden;
+      }
+
+      .details-panel summary {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 17px 21px;
+        color: var(--text-secondary);
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+        list-style: none;
+        user-select: none;
+      }
+
+      .details-panel summary::-webkit-details-marker {
+        display: none;
+      }
+
+      .details-panel summary::after {
+        color: var(--subtle);
+        font-family: var(--mono);
+        font-size: 15px;
+        content: "+";
+      }
+
+      .details-panel[open] summary::after {
+        content: "−";
+      }
+
+      .details-content {
+        display: grid;
+        grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.2fr);
+        gap: 24px;
+        padding: 0 21px 21px;
+        border-top: 1px solid var(--line);
+      }
+
+      .detail-block {
+        min-width: 0;
+        padding-top: 19px;
+      }
+
+      .detail-block h3 {
+        margin: 0 0 12px;
+        color: var(--subtle);
+        font-size: 10px;
+        font-weight: 650;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+      }
+
+      .detail-list {
+        display: grid;
+        gap: 10px;
+        margin: 0;
+      }
+
+      .detail-row {
+        display: grid;
+        grid-template-columns: 82px minmax(0, 1fr);
+        gap: 12px;
+        font-size: 11px;
+      }
+
+      .detail-row dt {
+        color: var(--subtle);
+      }
+
+      .detail-row dd {
+        margin: 0;
+        overflow: hidden;
+        color: var(--text-secondary);
+        font-family: var(--mono);
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .tool-list {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin-bottom: 18px;
+      }
+
+      .tool-chip {
+        padding: 4px 7px;
+        color: var(--chip-text);
+        font-family: var(--mono);
+        font-size: 9px;
+        background: var(--chip-bg);
+        border: 1px solid var(--chip-border);
+        border-radius: 5px;
+      }
+
+      .empty-tools {
+        color: var(--subtle);
+        font-size: 11px;
+      }
+
+      .logs {
+        max-height: 150px;
+        margin: 0;
+        padding: 12px;
+        overflow: auto;
+        color: var(--muted);
+        font-family: var(--mono);
+        font-size: 9px;
+        line-height: 1.7;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        background: var(--code-bg);
+        border: 1px solid var(--line);
+        border-radius: 8px;
+      }
+
+      footer {
+        display: flex;
+        gap: 12px;
+        align-items: center;
+        justify-content: space-between;
+        width: min(1180px, calc(100% - 64px));
+        margin: 0 auto;
+        padding: 20px 0 28px;
+        color: var(--subtle);
+        font-size: 10px;
+        border-top: 1px solid var(--line);
+      }
+
+      .footer-notes {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+
+      .footer-mono {
+        flex-shrink: 0;
+        font-family: var(--mono);
+        letter-spacing: 0.04em;
+      }
+
+      .toast {
+        position: fixed;
+        right: 26px;
+        bottom: 26px;
+        z-index: 10;
+        max-width: min(420px, calc(100vw - 52px));
+        padding: 12px 15px;
+        color: var(--toast-text);
+        font-size: 12px;
+        line-height: 1.55;
+        background: var(--toast-bg);
+        border: 1px solid var(--toast-border);
+        border-radius: 10px;
+        box-shadow: 0 16px 50px rgba(0, 0, 0, 0.22);
+        opacity: 0;
+        pointer-events: none;
+        transform: translateY(8px);
+        transition: opacity 160ms ease, transform 160ms ease;
+      }
+
+      .toast.visible {
+        opacity: 1;
+        transform: translateY(0);
+      }
+
+      .toast.error {
+        color: var(--toast-err-text);
+        background: var(--toast-err-bg);
+        border-color: var(--toast-err-border);
+      }
+
+      @keyframes spin {
+        to { transform: rotate(360deg); }
+      }
+
+      @keyframes pulse {
+        50% { opacity: 0.35; }
+      }
+
+      @media (max-width: 1080px) {
+        .capability-grid {
+          grid-template-columns: repeat(3, minmax(0, 1fr));
+        }
+      }
+
+      @media (max-width: 980px) {
+        .hero {
+          grid-template-columns: 1fr;
+          align-items: start;
+        }
+
+        .setup-grid {
+          grid-template-columns: 1fr;
+        }
+      }
+
+      @media (max-width: 780px) {
+        .capability-grid {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+
+        .mode-grid,
+        .form-grid-2,
+        .tool-env-grid {
+          grid-template-columns: 1fr;
+        }
+      }
+
+      @media (max-width: 680px) {
+        .topbar,
+        main,
+        footer {
+          width: min(100% - 32px, 1180px);
+        }
+
+        main {
+          padding-top: 38px;
+        }
+
+        .brand-name span {
+          display: none;
+        }
+
+        .hero-actions,
+        .url-row {
+          align-items: stretch;
+          flex-direction: column;
+        }
+
+        .hero-actions .button {
+          width: 100%;
+        }
+
+        .details-content {
+          grid-template-columns: 1fr;
+        }
+
+        footer {
+          gap: 8px;
+          align-items: flex-start;
+          flex-direction: column;
+        }
+      }
+
+      @media (max-width: 520px) {
+        .capability-grid {
+          grid-template-columns: 1fr;
+        }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        *,
+        *::before,
+        *::after {
+          scroll-behavior: auto !important;
+          animation-duration: 0.01ms !important;
+          animation-iteration-count: 1 !important;
+          transition-duration: 0.01ms !important;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand" aria-label="ARTEX RevLab">
+        <div class="brand-mark" aria-hidden="true">A/</div>
+        <div class="brand-name">ARTEX <span>/ REVLAB · <span id="desktop-build">v__REVIEW_VERSION__</span></span></div>
+      </div>
+      <div class="topbar-actions">
+        <button class="theme-toggle" id="review-button" title="文稿审阅" type="button" aria-label="文稿审阅">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M12 3v18"/></svg>
+          文稿审阅
+        </button>
+        <div id="hostd-pill" class="status-pill" role="status" aria-live="polite">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="hostd-pill-text">正在连接 hostd</span>
+        </div>
+        <button id="theme-toggle-button" class="theme-toggle" type="button" title="切换日间 / 夜间模式" aria-label="切换日间或夜间模式">
+          <svg id="theme-icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4" />
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+          </svg>
+          <svg id="theme-icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden>
+            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+          </svg>
+          <span id="theme-toggle-label">日间</span>
+        </button>
+        <button id="refresh-button" class="icon-button" type="button" title="刷新本机探测状态" aria-label="刷新本机探测状态">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M20 11a8.1 8.1 0 0 0-15.5-2M4 4v5h5" />
+            <path d="M4 13a8.1 8.1 0 0 0 15.5 2M20 20v-5h-5" />
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <main>
+      <section class="hero" aria-labelledby="page-title">
+        <div>
+          <p class="eyebrow">Local reverse engineering control</p>
+          <h1 id="page-title">ARTEX RevLab <span>启动检查</span></h1>
+          <p class="hero-copy">
+            统一管理内嵌 revlab-hostd，实时探测 IDA Pro、NeverD CLI、Ghidra、Frida 与移动设备。
+            连接 ARTEX Server 后，即可进入跨主机联合逆向工作台。
+          </p>
+        </div>
+        <div class="hero-actions">
+          <button id="restart-button" class="button" type="button">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+              <path d="M3 3v5h5" />
+            </svg>
+            <span id="restart-button-text">重启本机 hostd</span>
+          </button>
+          <button id="workbench-button" class="button primary" type="button" hidden disabled>
+            <span>进入 ARTEX RevLab 工作台</span>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M5 12h14M13 6l6 6-6 6" />
+            </svg>
+          </button>
+        </div>
+      </section>
+
+      <section class="startup" aria-label="工作台启动状态">
+        <div class="startup-row">
+          <strong id="startup-message" role="status">正在读取连接配置…</strong>
+          <span id="startup-clock">0 / 3 · 0 秒</span>
+          <button type="button" class="button" id="startup-retry" hidden>重新检查</button>
+        </div>
+        <progress id="startup-progress" max="3" value="0" aria-label="已通过的启动检查"></progress>
+        <div class="startup-row">
+          <span id="startup-host">本机代理 · 检查中</span>
+          <span id="startup-api">工作台服务 · 检查中</span>
+          <span id="startup-page">工作台页面 · 等待服务</span>
+        </div>
+      </section>
+
+      <section class="setup-grid" aria-label="连接与运行状态">
+        <div class="panel config-panel">
+          <div class="panel-heading">
+            <div>
+              <h2 class="panel-title">ARTEX Server 连接</h2>
+              <p class="panel-description">Server URL 由桌面端安全持久化，下次启动自动恢复。</p>
+            </div>
+          </div>
+          <form id="server-form">
+            <label class="field-label" for="server-url">SERVER URL</label>
+            <div class="url-row">
+              <div class="url-input-wrap">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="12" r="9" />
+                  <path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18" />
+                </svg>
+                <input
+                  id="server-url"
+                  class="url-input"
+                  name="server-url"
+                  type="text"
+                  value="http://127.0.0.1:8787"
+                  placeholder="http://127.0.0.1:8787"
+                  autocomplete="url"
+                  spellcheck="false"
+                  required
+                />
+              </div>
+              <button id="save-button" class="button small" type="submit">保存配置</button>
+            </div>
+            <p id="config-hint" class="field-hint" aria-live="polite">默认连接本机 ARTEX Server · 支持 http / https</p>
+          </form>
+        </div>
+
+        <div class="panel runtime-panel">
+          <div class="panel-heading">
+            <div>
+              <h2 class="panel-title">本机 hostd 运行时</h2>
+              <p class="panel-description">内嵌 sidecar 与实时健康检查</p>
+            </div>
+          </div>
+          <div class="runtime-grid">
+            <div class="meta-item">
+              <span class="meta-label">Endpoint</span>
+              <span id="runtime-endpoint" class="meta-value" title="http://127.0.0.1:9100">http://127.0.0.1:9100</span>
+            </div>
+            <div class="meta-item">
+              <span class="meta-label">Process</span>
+              <span id="runtime-process" class="meta-value">等待状态</span>
+            </div>
+            <div class="meta-item">
+              <span class="meta-label">Host</span>
+              <span id="runtime-host" class="meta-value">—</span>
+            </div>
+            <div class="meta-item">
+              <span class="meta-label">Version / Uptime</span>
+              <span id="runtime-version" class="meta-value">—</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <details id="hostd-config-panel" class="panel details-panel hostd-config-panel">
+        <summary>
+          <span class="summary-main">
+            <span>hostd 网络模式与配对设置</span>
+            <span id="hostd-mode-pill" class="summary-badge">127.0.0.1:9100 · 仅本机</span>
+            <span id="hostd-token-pill" class="summary-badge configured">令牌已配置</span>
+          </span>
+        </summary>
+        <form id="hostd-config-form" class="hostd-config-body">
+          <div class="config-section">
+            <div class="config-section-head">
+              <h3 class="config-section-title">监听模式与地址</h3>
+              <span class="config-section-note">连接 Docker 容器内 ARTEX Server 时请切换至 0.0.0.0:9100</span>
+            </div>
+            <div class="mode-grid" role="group" aria-label="hostd 监听模式">
+              <button id="mode-loopback" class="mode-option active" type="button" data-listen-host="127.0.0.1">
+                <span class="mode-option-top">
+                  <span class="mode-option-title">仅本机访问</span>
+                  <span class="mode-option-addr">127.0.0.1:9100</span>
+                </span>
+                <span class="mode-option-desc">仅绑定本机回环地址，适合本机直接运行 ARTEX Server。</span>
+              </button>
+              <button id="mode-docker" class="mode-option" type="button" data-listen-host="0.0.0.0">
+                <span class="mode-option-top">
+                  <span class="mode-option-title">允许 Docker 容器连接</span>
+                  <span class="mode-option-addr">0.0.0.0:9100</span>
+                </span>
+                <span class="mode-option-desc">允许本机 Docker 容器通过 host.docker.internal:9100 桥接访问 hostd。</span>
+              </button>
+            </div>
+            <div class="field-group">
+              <div class="field-label-row">
+                <label class="field-label" for="hostd-listen">LISTEN ADDRESS</label>
+                <span class="inline-tag muted">允许 127.0.0.1:&lt;port&gt; 或 0.0.0.0:&lt;port&gt;（1024-65535）</span>
+              </div>
+              <input
+                id="hostd-listen"
+                class="plain-input"
+                type="text"
+                value="127.0.0.1:9100"
+                placeholder="127.0.0.1:9100 或 0.0.0.0:9100"
+                autocomplete="off"
+                spellcheck="false"
+                required
+              />
+            </div>
+          </div>
+
+          <div class="config-section">
+            <div class="config-section-head">
+              <h3 class="config-section-title">配对令牌与自动心跳注册</h3>
+              <span class="config-section-note">令牌仅写入 0600 配置文件，界面绝不明文显示</span>
+            </div>
+            <div class="form-grid-2">
+              <div class="field-group">
+                <div class="field-label-row">
+                  <label class="field-label" for="hostd-token">配对 TOKEN</label>
+                  <span id="token-status-tag" class="inline-tag">已配置（留空不变）</span>
+                </div>
+                <input
+                  id="hostd-token"
+                  class="plain-input"
+                  type="password"
+                  placeholder="留空保持当前令牌；若连本机 Docker ARTEX 请填 .env 中的 ARTEX_REVLAB_HOSTD_TOKEN"
+                  autocomplete="new-password"
+                  spellcheck="false"
+                />
+              </div>
+              <div class="field-group">
+                <div class="field-label-row">
+                  <label class="field-label" for="hostd-register-url">自动心跳注册 URL</label>
+                  <span class="inline-tag muted">可选 · 支持 http / https</span>
+                </div>
+                <input
+                  id="hostd-register-url"
+                  class="plain-input"
+                  type="text"
+                  placeholder="http://127.0.0.1:8787/api/revlab/hosts/heartbeat"
+                  autocomplete="off"
+                  spellcheck="false"
+                />
+                <div class="quick-actions">
+                  <button id="fill-heartbeat-button" class="mini-button" type="button">填入当前 Server 心跳地址</button>
+                  <button id="clear-heartbeat-button" class="mini-button" type="button">清空注册地址</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="config-section">
+            <div class="config-section-head">
+              <h3 class="config-section-title">常用工具环境变量路径</h3>
+              <span class="config-section-note">启动内嵌 revlab-hostd 时自动注入白名单环境变量，留空则沿用系统默认探测</span>
+            </div>
+            <div class="tool-env-grid">
+              <div class="field-group">
+                <div class="env-key-label">
+                  <label class="env-key-code" for="env-REVLAB_NEVERD_PATH">REVLAB_NEVERD_PATH</label>
+                  <span class="env-key-desc">NeverD CLI 路径</span>
+                </div>
+                <input
+                  id="env-REVLAB_NEVERD_PATH"
+                  class="plain-input"
+                  type="text"
+                  data-env-key="REVLAB_NEVERD_PATH"
+                  placeholder="如 /Users/you/Projects/NeverD/build/bin/neverd"
+                  autocomplete="off"
+                  spellcheck="false"
+                />
+              </div>
+              <div class="field-group">
+                <div class="env-key-label">
+                  <label class="env-key-code" for="env-REVLAB_IDA_PATH">REVLAB_IDA_PATH</label>
+                  <span class="env-key-desc">IDA Pro idat/idat64 路径</span>
+                </div>
+                <input
+                  id="env-REVLAB_IDA_PATH"
+                  class="plain-input"
+                  type="text"
+                  data-env-key="REVLAB_IDA_PATH"
+                  placeholder="如 /Applications/IDA Professional 9.0.app/Contents/MacOS/idat"
+                  autocomplete="off"
+                  spellcheck="false"
+                />
+              </div>
+              <div class="field-group">
+                <div class="env-key-label">
+                  <label class="env-key-code" for="env-GHIDRA_INSTALL_DIR">GHIDRA_INSTALL_DIR</label>
+                  <span class="env-key-desc">Ghidra 安装目录</span>
+                </div>
+                <input
+                  id="env-GHIDRA_INSTALL_DIR"
+                  class="plain-input"
+                  type="text"
+                  data-env-key="GHIDRA_INSTALL_DIR"
+                  placeholder="如 /opt/ghidra 或 C:\Tools\ghidra"
+                  autocomplete="off"
+                  spellcheck="false"
+                />
+              </div>
+              <div class="field-group">
+                <div class="env-key-label">
+                  <label class="env-key-code" for="env-REVLAB_PYTHON">REVLAB_PYTHON</label>
+                  <span class="env-key-desc">Python / Frida 解释器</span>
+                </div>
+                <input
+                  id="env-REVLAB_PYTHON"
+                  class="plain-input"
+                  type="text"
+                  data-env-key="REVLAB_PYTHON"
+                  placeholder="如 /opt/homebrew/bin/python3"
+                  autocomplete="off"
+                  spellcheck="false"
+                />
+              </div>
+              <div class="field-group">
+                <div class="env-key-label">
+                  <label class="env-key-code" for="env-ANDROID_HOME">ANDROID_HOME</label>
+                  <span class="env-key-desc">Android SDK 根目录</span>
+                </div>
+                <input
+                  id="env-ANDROID_HOME"
+                  class="plain-input"
+                  type="text"
+                  data-env-key="ANDROID_HOME"
+                  placeholder="如 /Users/you/Library/Android/sdk"
+                  autocomplete="off"
+                  spellcheck="false"
+                />
+              </div>
+              <div class="field-group">
+                <div class="env-key-label">
+                  <label class="env-key-code" for="env-REVLAB_X64DBG_PATH">REVLAB_X64DBG_PATH</label>
+                  <span class="env-key-desc">Windows x64dbg 路径</span>
+                </div>
+                <input
+                  id="env-REVLAB_X64DBG_PATH"
+                  class="plain-input"
+                  type="text"
+                  data-env-key="REVLAB_X64DBG_PATH"
+                  placeholder="如 C:\Tools\x64dbg\release\x64\x64dbg.exe"
+                  autocomplete="off"
+                  spellcheck="false"
+                />
+              </div>
+            </div>
+          </div>
+
+          <div class="config-footer">
+            <p id="hostd-config-hint" class="field-hint" aria-live="polite">
+              修改后点击右侧按钮将写入 0600 配置并重启 hostd，随后立即刷新能力探测结果。
+            </p>
+            <button id="save-hostd-config-button" class="button primary small" type="submit">
+              <span id="save-hostd-config-text">保存并重启 hostd</span>
+            </button>
+          </div>
+        </form>
+      </details>
+
+      <div id="error-banner" class="error-banner" role="alert" hidden>
+        <strong>hostd 提示</strong>
+        <span id="error-text" class="error-text"></span>
+      </div>
+
+      <section aria-labelledby="capability-title">
+        <div class="section-heading">
+          <h2 id="capability-title">本机能力探测</h2>
+          <span id="last-updated" class="last-updated">等待首次探测</span>
+        </div>
+        <div class="capability-grid">
+          <article id="capability-ida" class="capability">
+            <div class="capability-top">
+              <div class="capability-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="4" y="3" width="16" height="18" rx="2" />
+                  <path d="M8 7h8M8 11h5M8 15h3M15 15l2 2 3-4" />
+                </svg>
+              </div>
+              <span id="ida-badge" class="capability-badge">探测中</span>
+            </div>
+            <h3>IDA Pro</h3>
+            <span class="capability-subtitle">商业反编译 / 批处理</span>
+            <p id="ida-summary">等待 hostd 返回本机工具路径…</p>
+          </article>
+
+          <article id="capability-neverd" class="capability">
+            <div class="capability-top">
+              <div class="capability-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M13 2 4 14h7l-1 8 10-12h-7l0-8Z" />
+                </svg>
+              </div>
+              <span id="neverd-badge" class="capability-badge">探测中</span>
+            </div>
+            <h3>NeverD CLI</h3>
+            <span class="capability-subtitle">高速汇编 / 反编译</span>
+            <p id="neverd-summary">等待 hostd 返回 NeverD 引擎路径…</p>
+          </article>
+
+          <article id="capability-ghidra" class="capability">
+            <div class="capability-top">
+              <div class="capability-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 3 4 7v10l8 4 8-4V7l-8-4Z" />
+                  <path d="m4 7 8 4 8-4M12 11v10M8 5l8 4" />
+                </svg>
+              </div>
+              <span id="ghidra-badge" class="capability-badge">探测中</span>
+            </div>
+            <h3>Ghidra</h3>
+            <span class="capability-subtitle">开源无头反编译</span>
+            <p id="ghidra-summary">等待 hostd 返回 analyzeHeadless 路径…</p>
+          </article>
+
+          <article id="capability-emulator" class="capability">
+            <div class="capability-top">
+              <div class="capability-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="6" y="2" width="12" height="20" rx="3" />
+                  <path d="M10 5h4M11 18h2" />
+                </svg>
+              </div>
+              <span id="emulator-badge" class="capability-badge">探测中</span>
+            </div>
+            <h3>模拟器与设备</h3>
+            <span class="capability-subtitle">AVD / MuMu / USB</span>
+            <p id="emulator-summary">等待 AVD、MuMu、雷电与 USB 设备探测…</p>
+          </article>
+
+          <article id="capability-frida" class="capability">
+            <div class="capability-top">
+              <div class="capability-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M8 3 3 8l5 5M16 3l5 5-5 5M14 4l-4 16" />
+                  <path d="m8 16 4 5 4-5" />
+                </svg>
+              </div>
+              <span id="frida-badge" class="capability-badge">探测中</span>
+            </div>
+            <h3>Frida</h3>
+            <span class="capability-subtitle">动态 Hook / 插桩</span>
+            <p id="frida-summary">等待 Frida CLI 与 Python 模块探测…</p>
+          </article>
+        </div>
+      </section>
+
+      <details class="panel details-panel">
+        <summary>主机详情、工具清单与 hostd 日志</summary>
+        <div class="details-content">
+          <section class="detail-block" aria-labelledby="host-detail-title">
+            <h3 id="host-detail-title">Host details</h3>
+            <dl class="detail-list">
+              <div class="detail-row"><dt>Host ID</dt><dd id="detail-host-id">—</dd></div>
+              <div class="detail-row"><dt>OS / Arch</dt><dd id="detail-os">—</dd></div>
+              <div class="detail-row"><dt>Listen</dt><dd id="detail-listen">127.0.0.1:9100</dd></div>
+              <div class="detail-row"><dt>Workspace</dt><dd id="detail-workspace" title="">—</dd></div>
+            </dl>
+          </section>
+          <section class="detail-block" aria-labelledby="tool-detail-title">
+            <h3 id="tool-detail-title">Detected tools &amp; recent logs</h3>
+            <div id="tool-list" class="tool-list"><span class="empty-tools">尚未获取工具清单</span></div>
+            <pre id="hostd-logs" class="logs">暂无 hostd 日志</pre>
+          </section>
+        </div>
+      </details>
+    </main>
+
+    <footer>
+      <div class="footer-notes">
+        <span>访问令牌仅安全保存于本机 0600 配置文件，绝不在此页面明文回显。</span>
+        <span>关闭主窗口、Cmd+Q 或托盘「退出」都会停止本机代理和本应用管理的服务；数据保留。退出期间请等待服务停止。</span>
+      </div>
+      <span class="footer-mono">TAURI v2 · REVLAB HOSTD</span>
+    </footer>
+
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+    <script>
+      (() => {
+        "use strict";
+
+        const DEFAULT_SERVER_URL = "http://127.0.0.1:8787";
+        const DEFAULT_HOSTD_LISTEN = "127.0.0.1:9100";
+        const HEARTBEAT_PATH = "/api/revlab/hosts/heartbeat";
+        const WORKBENCH_PATH = "/function/revlab";
+        const THEME_STORAGE_KEY = "revlab_desktop_theme";
+        const POLL_INTERVAL_MS = 4000;
+        const EXTRA_TOOL_ENV_KEYS = ["ANDROID_SDK_ROOT", "UNIDBG_HOME"];
+        const state = {
+          theme: "dark",
+          refreshing: false,
+          restarting: false,
+          savingHostdConfig: false,
+          opening: false,
+          extraToolEnv: {},
+          toastTimer: null,
+          pollTimer: null,
+        };
+
+        const byId = (id) => document.getElementById(id);
+        const text = (id, value) => {
+          byId(id).textContent = value === null || value === undefined || value === "" ? "—" : String(value);
+        };
+        const errorMessage = (error) => {
+          if (error instanceof Error) return error.message;
+          if (typeof error === "string") return error;
+          try {
+            return JSON.stringify(error);
+          } catch {
+            return String(error);
+          }
+        };
+
+        function invoke(command, args) {
+          const tauri = window.__TAURI__;
+          if (!tauri || !tauri.core || typeof tauri.core.invoke !== "function") {
+            return Promise.reject(new Error("Tauri IPC 尚未就绪，请通过 ARTEX RevLab 桌面端打开此页面。"));
+          }
+          return tauri.core.invoke(command, args);
+        }
+
+        const desktopBuild = document.getElementById("desktop-build");
+        invoke("desktop_build").then(([version, hash]) => {
+          desktopBuild.textContent = `v${version} · ${hash.slice(0, 12)}`;
+          desktopBuild.title = `ARTEX RevLab Desktop ${version}\nSHA-256: ${hash}`;
+        }).catch(() => {
+          desktopBuild.title = "桌面程序指纹不可用";
+        });
+
+        function showToast(message, isError = false) {
+          const toast = byId("toast");
+          window.clearTimeout(state.toastTimer);
+          toast.textContent = message;
+          toast.classList.toggle("error", isError);
+          toast.classList.add("visible");
+          state.toastTimer = window.setTimeout(() => toast.classList.remove("visible"), 4200);
+        }
+
+        function formatUptime(seconds) {
+          const value = Number(seconds);
+          if (!Number.isFinite(value) || value < 0) return "—";
+          const days = Math.floor(value / 86400);
+          const hours = Math.floor((value % 86400) / 3600);
+          const minutes = Math.floor((value % 3600) / 60);
+          if (days > 0) return `${days}d ${hours}h`;
+          if (hours > 0) return `${hours}h ${minutes}m`;
+          if (minutes > 0) return `${minutes}m ${Math.floor(value % 60)}s`;
+          return `${Math.floor(value)}s`;
+        }
+
+        function setCapability(name, detected, summary, badge) {
+          const ready = Boolean(detected);
+          byId(`capability-${name}`).classList.toggle("ready", ready);
+          text(`${name}-badge`, badge || (ready ? "已就绪" : "未探测"));
+          text(`${name}-summary`, summary || (ready ? "已探测" : "未探测到对应工具"));
+        }
+
+        function renderTools(tools) {
+          const container = byId("tool-list");
+          container.replaceChildren();
+          const values = Array.isArray(tools) ? tools.filter(Boolean) : [];
+          if (values.length === 0) {
+            const empty = document.createElement("span");
+            empty.className = "empty-tools";
+            empty.textContent = "尚未探测到可用工具";
+            container.appendChild(empty);
+            return;
+          }
+          values.forEach((tool) => {
+            const chip = document.createElement("span");
+            chip.className = "tool-chip";
+            chip.textContent = tool;
+            container.appendChild(chip);
+          });
+        }
+
+        const startup = {
+          epoch: 0, started: performance.now(), readyAt: null, savedUrl: "",
+          host: false, hostEpoch: 0, api: false, page: false, pending: false, error: "", timer: null,
+        };
+
+        function renderStartup() {
+          const dirty = !startup.savedUrl || byId("server-url").value.trim() !== startup.savedUrl;
+          const host = startup.host && !state.restarting && !state.savingHostdConfig;
+          const api = !dirty && startup.api;
+          const page = api && startup.page;
+          const passed = Number(host) + Number(api) + Number(page);
+          const ready = passed === 3;
+          const now = performance.now();
+          if (!ready && startup.readyAt !== null) startup.started = now;
+          startup.readyAt = ready ? (startup.readyAt ?? now) : null;
+          const elapsed = Math.max(0, Math.floor(((startup.readyAt ?? now) - startup.started) / 1000));
+          const slow = !ready && !dirty && elapsed >= 30;
+          const enter = byId("workbench-button");
+          enter.hidden = !ready;
+          enter.disabled = !ready || state.opening;
+          byId("startup-progress").value = passed;
+          text("startup-clock", `${passed} / 3 · ${elapsed} 秒`);
+          for (const [id, name, ok, pending] of [
+            ["host", "本机代理", host, "等待响应"], ["api", "工作台服务", api, dirty ? "等待配置" : "等待响应"],
+            ["page", "工作台页面", page, api ? "检查中" : "等待服务"],
+          ]) {
+            text("startup-" + id, name + " · " + (ok ? "已就绪" : pending));
+            byId("startup-" + id).classList.toggle("passed", ok);
+          }
+          const waiting = !api ? "工作台服务" : !page ? "工作台页面" : "本机代理";
+          const message = state.opening ? "正在复核连接…" : ready ? "工作台已就绪" :
+            dirty ? "请先保存工作台地址" : startup.error || (slow ? waiting + "仍未就绪，正在自动重试" : "正在等待" + waiting + "…");
+          if (byId("startup-message").textContent !== message) text("startup-message", message);
+          byId("startup-message").classList.toggle("slow", slow || !!startup.error);
+          byId("startup-retry").hidden = ready || dirty || !(slow || startup.error);
+        }
+
+        function invalidateStartup() {
+          startup.epoch++;
+          startup.pending = startup.api = startup.page = false;
+          startup.error = "";
+          startup.started = performance.now();
+          clearTimeout(startup.timer);
+          renderStartup();
+        }
+
+        async function checkWorkbench() {
+          if (startup.pending || state.opening || document.hidden || !startup.savedUrl ||
+              byId("server-url").value.trim() !== startup.savedUrl) return;
+          const epoch = startup.epoch;
+          startup.pending = true;
+          try {
+            const result = await invoke("workbench_readiness");
+            if (epoch !== startup.epoch) return;
+            startup.error = result.server_url !== startup.savedUrl ? "工作台地址已变化，请重新保存" : "";
+            startup.api = !startup.error && result.api_ready === true;
+            startup.page = startup.api && result.page_ready === true;
+          } catch (err) {
+            if (epoch !== startup.epoch) return;
+            startup.api = startup.page = false;
+            startup.error = "连接检查失败：" + errorMessage(err);
+          } finally {
+            if (epoch === startup.epoch) {
+              startup.pending = false;
+              renderStartup();
+              clearTimeout(startup.timer);
+              startup.timer = setTimeout(checkWorkbench, startup.readyAt === null ? 1200 : 5000);
+            }
+          }
+        }
+
+        function renderStatus(status) {
+          startup.host = status?.healthy === true && status?.process_running === true;
+          renderStartup();
+          if (!status || typeof status !== "object") return;
+
+          const healthy = Boolean(status.healthy);
+          const running = Boolean(status.process_running);
+          const pill = byId("hostd-pill");
+          pill.classList.toggle("online", healthy);
+          pill.classList.toggle("starting", !healthy && running);
+          pill.classList.toggle("offline", !healthy && !running);
+          text("hostd-pill-text", healthy ? "hostd 在线" : running ? "hostd 启动中" : "hostd 离线");
+
+          const listenAddr = status.listen_addr || DEFAULT_HOSTD_LISTEN;
+          const isDockerMode = listenAddr.startsWith("0.0.0.0:");
+          const endpointDisplay = isDockerMode ? `${listenAddr} (Docker 可连)` : status.endpoint || "http://127.0.0.1:9100";
+          text("runtime-endpoint", endpointDisplay);
+          byId("runtime-endpoint").title = status.endpoint ? `${listenAddr} · 本地探测 ${status.endpoint}` : listenAddr;
+          text("runtime-process", status.pid ? `PID ${status.pid}` : running ? "运行中" : "未运行");
+          const hostLabel = status.host_name || status.host_id || "本机";
+          text("runtime-host", hostLabel);
+          byId("runtime-host").title = hostLabel;
+          const version = status.version ? `v${status.version}` : "—";
+          text("runtime-version", `${version} / ${formatUptime(status.uptime_sec)}`);
+
+          setCapability("ida", healthy && status.ida_detected, status.ida_summary);
+          setCapability("neverd", healthy && status.neverd_detected, status.neverd_summary);
+          setCapability("ghidra", healthy && status.ghidra_detected, status.ghidra_summary);
+          setCapability("frida", healthy && status.frida_detected, status.frida_summary);
+          const deviceCount = Number(status.emulator_count) || 0;
+          const onlineCount = Number(status.online_device_count) || 0;
+          const avdCount = Array.isArray(status.avd_names) ? status.avd_names.length : 0;
+          const hasDeviceEnvironment = deviceCount > 0 || avdCount > 0;
+          setCapability(
+            "emulator",
+            healthy && onlineCount > 0,
+            status.emulator_summary,
+            healthy && hasDeviceEnvironment ? `${onlineCount}/${deviceCount} 在线` : healthy ? "未探测" : "等待中",
+          );
+
+          text("detail-host-id", status.host_id);
+          text("detail-os", [status.os, status.arch].filter(Boolean).join(" / "));
+          text("detail-listen", listenAddr);
+          text("detail-workspace", status.workspace_root);
+          byId("detail-workspace").title = status.workspace_root || "";
+          updateModeSummaryPill(listenAddr);
+          renderTools(status.tools);
+          const logs = Array.isArray(status.recent_logs) ? status.recent_logs : [];
+          text("hostd-logs", logs.length ? logs.join("\n") : "暂无 hostd 日志");
+
+          const error = status.error || "";
+          byId("error-banner").hidden = !error;
+          text("error-text", error);
+          text("last-updated", `更新于 ${new Date().toLocaleTimeString("zh-CN", { hour12: false })}`);
+        }
+
+        function renderRefreshState() {
+          const button = byId("refresh-button");
+          button.disabled = state.refreshing || state.restarting || state.savingHostdConfig;
+          button.classList.toggle("loading", state.refreshing || state.restarting || state.savingHostdConfig);
+        }
+
+        function parseListenPort(listenValue) {
+          const trimmed = String(listenValue || "").trim();
+          const idx = trimmed.lastIndexOf(":");
+          if (idx > 0) {
+            const port = Number(trimmed.slice(idx + 1));
+            if (Number.isInteger(port) && port >= 1024 && port <= 65535) {
+              return port;
+            }
+          }
+          return 9100;
+        }
+
+        function updateModeSummaryPill(listenAddr) {
+          const value = String(listenAddr || DEFAULT_HOSTD_LISTEN).trim() || DEFAULT_HOSTD_LISTEN;
+          const isDocker = value.startsWith("0.0.0.0:");
+          const pill = byId("hostd-mode-pill");
+          if (!pill) return;
+          pill.textContent = isDocker ? `${value} · 允许 Docker 连接` : `${value} · 仅本机`;
+          pill.classList.toggle("docker", isDocker);
+        }
+
+        function syncListenModeUI(listenValue) {
+          const trimmed = String(listenValue || "").trim();
+          const isDocker = trimmed.startsWith("0.0.0.0:");
+          const isLoopback = trimmed.startsWith("127.0.0.1:");
+          const loopbackBtn = byId("mode-loopback");
+          const dockerBtn = byId("mode-docker");
+          if (loopbackBtn) loopbackBtn.classList.toggle("active", isLoopback);
+          if (dockerBtn) dockerBtn.classList.toggle("active", isDocker);
+        }
+
+        function updateTokenStatusUI(configured) {
+          const tag = byId("token-status-tag");
+          const pill = byId("hostd-token-pill");
+          if (tag) {
+            tag.textContent = configured ? "已配置（留空不变）" : "未配置";
+            tag.classList.toggle("muted", !configured);
+          }
+          if (pill) {
+            pill.textContent = configured ? "令牌已配置" : "令牌未配置";
+            pill.classList.toggle("configured", configured);
+          }
+        }
+
+        async function loadHostdConfig() {
+          try {
+            const cfg = await invoke("get_hostd_config");
+            if (!cfg || typeof cfg !== "object") return;
+            const listen = cfg.hostd_listen || DEFAULT_HOSTD_LISTEN;
+            byId("hostd-listen").value = listen;
+            syncListenModeUI(listen);
+            updateModeSummaryPill(listen);
+            byId("hostd-register-url").value = cfg.hostd_register_url || "";
+            byId("hostd-token").value = "";
+            updateTokenStatusUI(Boolean(cfg.token_configured));
+
+            const envMap = cfg.tool_env && typeof cfg.tool_env === "object" ? cfg.tool_env : {};
+            document.querySelectorAll("[data-env-key]").forEach((input) => {
+              const key = input.getAttribute("data-env-key");
+              input.value = typeof envMap[key] === "string" ? envMap[key] : "";
+            });
+            state.extraToolEnv = {};
+            EXTRA_TOOL_ENV_KEYS.forEach((key) => {
+              if (typeof envMap[key] === "string" && envMap[key].trim()) {
+                state.extraToolEnv[key] = envMap[key].trim();
+              }
+            });
+          } catch (error) {
+            showToast(`读取 hostd 配置失败：${errorMessage(error)}`, true);
+          }
+        }
+
+        function collectToolEnv() {
+          const env = { ...state.extraToolEnv };
+          document.querySelectorAll("[data-env-key]").forEach((input) => {
+            const key = input.getAttribute("data-env-key");
+            const val = input.value.trim();
+            if (key && val) {
+              env[key] = val;
+            }
+          });
+          return env;
+        }
+
+        async function saveHostdConfig(event) {
+          if (event) event.preventDefault();
+          if (state.savingHostdConfig || state.restarting) return;
+
+          const listenInput = byId("hostd-listen");
+          const listen = listenInput.value.trim();
+          if (!listen) {
+            listenInput.focus();
+            showToast("请填写有效的监听地址（127.0.0.1:9100 或 0.0.0.0:9100）。", true);
+            return;
+          }
+
+          const tokenInput = byId("hostd-token");
+          const rawToken = tokenInput.value.trim();
+          const registerUrl = byId("hostd-register-url").value.trim();
+          const toolEnv = collectToolEnv();
+
+          state.savingHostdConfig = true;
+          startup.hostEpoch++;
+          startup.host = false;
+          renderStartup();
+          byId("save-hostd-config-button").disabled = true;
+          byId("restart-button").disabled = true;
+          text("save-hostd-config-text", "正在保存并重启 hostd…");
+          renderRefreshState();
+
+          try {
+            const status = await invoke("set_hostd_config", {
+              listen,
+              token: rawToken ? rawToken : null,
+              registerUrl,
+              toolEnv,
+            });
+            tokenInput.value = "";
+            renderStatus(status);
+            await loadHostdConfig();
+            const hint = byId("hostd-config-hint");
+            hint.textContent = `已保存并重启 hostd · 当前监听 ${status.listen_addr || listen}`;
+            hint.classList.add("saved");
+            showToast(
+              status.healthy
+                ? "hostd 配置已保存，服务重启并完成重新探测。"
+                : "hostd 配置已保存并重启，正在等待健康检查通过。",
+              !status.healthy,
+            );
+          } catch (error) {
+            showToast(`保存 hostd 配置失败：${errorMessage(error)}`, true);
+          } finally {
+            state.savingHostdConfig = false;
+            byId("save-hostd-config-button").disabled = false;
+            byId("restart-button").disabled = false;
+            text("save-hostd-config-text", "保存并重启 hostd");
+            renderRefreshState();
+            window.setTimeout(() => refreshStatus({ silent: true }), 900);
+          }
+        }
+
+        function fillDefaultHeartbeatUrl() {
+          const rawServer = byId("server-url").value.trim() || DEFAULT_SERVER_URL;
+          const base = rawServer.replace(/\/+$/, "");
+          const withScheme = /^https?:\/\//i.test(base) ? base : `http://${base}`;
+          byId("hostd-register-url").value = `${withScheme}${HEARTBEAT_PATH}`;
+          const hint = byId("hostd-config-hint");
+          hint.textContent = "已填入当前 Server 心跳注册地址，点击「保存并重启 hostd」生效。";
+          hint.classList.remove("saved");
+        }
+
+        async function refreshStatus(options = {}) {
+          if (state.refreshing || state.restarting || state.savingHostdConfig) return;
+          state.refreshing = true;
+          const epoch = startup.hostEpoch;
+          renderRefreshState();
+          try {
+            const status = await invoke("get_hostd_status");
+            if (epoch !== startup.hostEpoch) return;
+            if (!state.restarting && !state.savingHostdConfig) renderStatus(status);
+          } catch (error) {
+            if (epoch !== startup.hostEpoch) return;
+            if (!options.silent) showToast(`状态刷新失败：${errorMessage(error)}`, true);
+            const pill = byId("hostd-pill");
+            pill.classList.remove("online", "starting");
+            pill.classList.add("offline");
+            text("hostd-pill-text", "状态不可用");
+            startup.host = false;
+            renderStartup();
+          } finally {
+            state.refreshing = false;
+            renderRefreshState();
+          }
+        }
+
+        async function saveServerUrl(options = {}) {
+          const input = byId("server-url");
+          const url = input.value.trim();
+          if (!url) {
+            input.focus();
+            throw new Error("请输入 ARTEX Server URL。");
+          }
+          byId("save-button").disabled = true;
+          input.readOnly = true;
+          invalidateStartup();
+          try {
+            const normalized = await invoke("set_server_url", { url });
+            input.value = normalized;
+            startup.savedUrl = normalized;
+            const hint = byId("config-hint");
+            hint.textContent = `已保存 · ${normalized}`;
+            hint.classList.add("saved");
+            if (!options.quiet) showToast("ARTEX Server URL 已保存。");
+            return normalized;
+          } catch (error) {
+            showToast(`配置保存失败：${errorMessage(error)}`, true);
+            throw error;
+          } finally {
+            input.readOnly = false;
+            byId("save-button").disabled = false;
+            void checkWorkbench();
+          }
+        }
+
+        async function restartHostd() {
+          if (state.restarting) return;
+          state.restarting = true;
+          startup.hostEpoch++;
+          startup.host = false;
+          renderStartup();
+          byId("restart-button").disabled = true;
+          text("restart-button-text", "正在重启 hostd…");
+          renderRefreshState();
+          try {
+            const status = await invoke("restart_hostd");
+            renderStatus(status);
+            showToast(status.healthy ? "本机 hostd 已重启并完成健康检查。" : "hostd 已重启，正在等待健康检查通过。", !status.healthy);
+          } catch (error) {
+            showToast(`hostd 重启失败：${errorMessage(error)}`, true);
+          } finally {
+            state.restarting = false;
+            byId("restart-button").disabled = false;
+            text("restart-button-text", "重启本机 hostd");
+            renderRefreshState();
+            window.setTimeout(() => refreshStatus({ silent: true }), 900);
+          }
+        }
+
+        function applyTheme(mode) {
+          const next = mode === "light" ? "light" : "dark";
+          state.theme = next;
+          document.documentElement.setAttribute("data-theme", next);
+          try {
+            window.localStorage.setItem(THEME_STORAGE_KEY, next);
+          } catch {}
+          const sun = byId("theme-icon-sun");
+          const moon = byId("theme-icon-moon");
+          const label = byId("theme-toggle-label");
+          if (sun) sun.hidden = next === "light";
+          if (moon) moon.hidden = next === "dark";
+          if (label) label.textContent = next === "dark" ? "日间" : "夜间";
+        }
+
+        async function openWorkbench() {
+          if (state.opening || startup.readyAt === null || byId("workbench-button").disabled) return;
+          state.opening = true;
+          byId("workbench-button").disabled = true;
+          try {
+            renderStartup();
+            const targetPath = `${WORKBENCH_PATH}?theme=${encodeURIComponent(state.theme)}`;
+            await invoke("open_artex_ui", { path: targetPath });
+          } catch (error) {
+            invalidateStartup();
+            showToast(`无法进入工作台：${errorMessage(error)}`, true);
+          } finally {
+            state.opening = false;
+            renderStartup();
+            void checkWorkbench();
+          }
+        }
+
+        async function loadServerUrl() {
+          try {
+            const url = await invoke("get_server_url");
+            startup.savedUrl = url || DEFAULT_SERVER_URL;
+            byId("server-url").value = startup.savedUrl;
+          } catch (error) {
+            byId("server-url").value = DEFAULT_SERVER_URL;
+            showToast(`读取配置失败，已使用默认地址：${errorMessage(error)}`, true);
+          }
+        }
+
+        function listenToDesktopEvents() {
+          const eventApi = window.__TAURI__ && window.__TAURI__.event;
+          if (!eventApi || typeof eventApi.listen !== "function") return;
+          eventApi.listen("revlab:hostd-restarted", (event) => renderStatus(event.payload)).catch(() => {});
+          eventApi.listen("revlab:hostd-exited", () => {
+            startup.hostEpoch++;
+            startup.host = false;
+            renderStartup();
+            void refreshStatus({ silent: true });
+          }).catch(() => {});
+          eventApi.listen("revlab:navigation-error", (event) => showToast(errorMessage(event.payload), true)).catch(() => {});
+          eventApi.listen("revlab:show-probe-status", () => refreshStatus({ silent: true })).catch(() => {});
+        }
+
+        function init() {
+          byId("server-form").addEventListener("submit", (event) => {
+            event.preventDefault();
+            saveServerUrl().catch(() => {});
+          });
+          byId("server-url").addEventListener("input", () => {
+            const hint = byId("config-hint");
+            invalidateStartup();
+            void checkWorkbench();
+            hint.textContent = "保存后将重新检查连接。";
+            hint.classList.remove("saved");
+          });
+          byId("hostd-config-form").addEventListener("submit", (event) => {
+            saveHostdConfig(event).catch(() => {});
+          });
+          ["mode-loopback", "mode-docker"].forEach((btnId) => {
+            byId(btnId).addEventListener("click", () => {
+              const host = byId(btnId).getAttribute("data-listen-host") || "127.0.0.1";
+              const port = parseListenPort(byId("hostd-listen").value);
+              const nextListen = `${host}:${port}`;
+              byId("hostd-listen").value = nextListen;
+              syncListenModeUI(nextListen);
+              const hint = byId("hostd-config-hint");
+              hint.textContent =
+                host === "0.0.0.0"
+                  ? "已切换为允许 Docker 容器连接模式，点击「保存并重启 hostd」生效。"
+                  : "已切换为仅本机访问模式，点击「保存并重启 hostd」生效。";
+              hint.classList.remove("saved");
+            });
+          });
+          byId("hostd-listen").addEventListener("input", (event) => {
+            syncListenModeUI(event.target.value);
+            byId("hostd-config-hint").classList.remove("saved");
+          });
+          byId("fill-heartbeat-button").addEventListener("click", fillDefaultHeartbeatUrl);
+          byId("clear-heartbeat-button").addEventListener("click", () => {
+            byId("hostd-register-url").value = "";
+            const hint = byId("hostd-config-hint");
+            hint.textContent = "已清空自动注册地址，点击「保存并重启 hostd」生效。";
+            hint.classList.remove("saved");
+          });
+          const retryChecks = () => {
+            invalidateStartup();
+            void checkWorkbench();
+            void refreshStatus();
+          };
+          byId("startup-retry").addEventListener("click", retryChecks);
+          byId("refresh-button").addEventListener("click", retryChecks);
+          byId("theme-toggle-button").addEventListener("click", () => {
+            applyTheme(state.theme === "dark" ? "light" : "dark");
+          });
+          applyTheme(document.documentElement.getAttribute("data-theme") || "dark");
+          byId("restart-button").addEventListener("click", restartHostd);
+          byId("review-button").addEventListener("click", () => {
+            if (window.__TAURI__ && navigator.platform.startsWith("Mac")) {
+              invoke("open_review_window").catch((error) => showToast(`无法打开文稿审阅：${errorMessage(error)}`, true));
+            } else {
+              window.location.assign(new URL("review.html", window.location.href).href);
+            }
+          });
+          byId("workbench-button").addEventListener("click", openWorkbench);
+          document.addEventListener("visibilitychange", () => {
+            startup.hostEpoch++;
+            startup.host = false;
+            invalidateStartup();
+            if (!document.hidden) {
+              void checkWorkbench();
+              void refreshStatus({ silent: true });
+            }
+          });
+
+          listenToDesktopEvents();
+          void loadServerUrl().finally(() => { renderStartup(); void checkWorkbench(); });
+          void loadHostdConfig();
+          void refreshStatus({ silent: true });
+          window.setInterval(() => { if (!document.hidden && startup.readyAt === null) renderStartup(); }, 1000);
+          state.pollTimer = window.setInterval(() => {
+            if (!document.hidden) refreshStatus({ silent: true });
+          }, POLL_INTERVAL_MS);
+        }
+
+        if (document.readyState === "loading") {
+          document.addEventListener("DOMContentLoaded", init, { once: true });
+        } else {
+          init();
+        }
+      })();
+    </script>
+  </body>
+</html>

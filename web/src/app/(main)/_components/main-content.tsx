@@ -8,6 +8,7 @@ import { X } from "lucide-react";
 
 import { Separator } from "@/components/ui/separator";
 import { SidebarTrigger } from "@/components/ui/sidebar";
+import { ThemeToggle } from "@/components/revlab/theme-toggle";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
@@ -115,6 +116,9 @@ export function MainContent({ children }: { children: ReactNode }) {
               className="mx-2 data-[orientation=vertical]:h-4 data-[orientation=vertical]:self-center"
             />
             <SearchDialog />
+          </div>
+          <div className="flex items-center gap-1">
+            <ThemeToggle />
           </div>
         </div>
       </header>

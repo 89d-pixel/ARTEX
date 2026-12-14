@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>ARTEX RevLab · 文稿审阅</title>
+    <link rel="stylesheet" href="./review.css" />
+    <script>
+      const dark = localStorage.getItem("revlab_desktop_theme") !== "light";
+      document.documentElement.classList.toggle("dark",dark);
+      if (!localStorage.getItem("artex.locale")) localStorage.setItem("artex.locale","zh-CN");
+    </script>
+    <script src="./review.js" defer></script>
+  </head>
+  <body><div id="review-root"><a href="./index.html">返回控制台</a></div></body>
+</html>

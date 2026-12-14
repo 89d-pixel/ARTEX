@@ -32,15 +32,25 @@
 #   docker compose -f docker-compose.yml -f docker-compose.desktop.yml cp ./skills/. artex:/app/skills
 services:
   artex:
-    # Overrides the base artex bind mounts by container path: these three named
-    # volumes replace ./data, ./keys and ./skills. pgdata and everything else are
-    # inherited from the base file unchanged.
+    # Overrides the base artex bind mounts by container path: these named
+    # volumes replace ./data, ./data/tasks, ./keys and ./skills on real Linux
+    # ext4 inside the Docker VM so chown/setgid/SameFile isolation checks pass
+    # on macOS/Windows while sharing /app/data/tasks with artex-runner.
     volumes:
       - data:/app/data
+      - tasks:/app/data/tasks
       - keys:/app/keys
       - skills:/app/skills
 
+  artex-runner:
+    # Share the exact same ext4 named volume with artex; resolveHostWorkspaceRoot
+    # discovers its VM Mountpoint automatically via Docker inspect and binds
+    # <mountpoint>/<task_id> into each worker and stdio MCP container.
+    volumes:
+      - tasks:/app/data/tasks
+
 volumes:
   data:
+  tasks:
   keys:
   skills:

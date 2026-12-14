@@ -1,0 +1,14 @@
+<resources>
+  <item name="open_entitlement" type="id"/>
+  <item name="open_score" type="id"/>
+  <item name="open_diagnostics" type="id"/>
+  <item name="fixture_reset" type="id"/>
+  <item name="fixture_sign_in" type="id"/>
+  <item name="fixture_check" type="id"/>
+  <item name="fixture_add" type="id"/>
+  <item name="fixture_state" type="id"/>
+  <item name="fixture_event_seq" type="id"/>
+  <item name="fixture_generation" type="id"/>
+  <item name="fixture_score" type="id"/>
+  <item name="fixture_branch" type="id"/>
+</resources>

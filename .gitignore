@@ -23,6 +23,7 @@ web/next-env.d.ts
 .vscode/
 *.swp
 *.swo
+*.orig
 
 # os
 .DS_Store
@@ -72,3 +73,7 @@ posture-runs/
 
 # benchmark runner output (one dir per run)
 benchmark-results/
+
+# local hostd build artifacts in repo root
+/revlab-hostd
+/revlab-hostd.exe

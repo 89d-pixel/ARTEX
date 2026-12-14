@@ -52,6 +52,7 @@ import { setVisibleInterval } from "@/lib/polling";
 import type { LLMProfile, Task } from "@/lib/types";
 
 import { ScopeApprovalBanner } from "./_components/scope-approval-banner";
+import { notifyPause } from "../pause-notice";
 import { initialTaskDetailState, taskDetailReducer } from "./_state/task-detail.reducer";
 import { initTaskLLMControlState, type TaskLLMDraft, taskLLMControlReducer } from "./_state/task-llm-control.reducer";
 import { AssetsTab } from "./_tabs/assets-tab";
@@ -64,6 +65,7 @@ import { InterceptTab } from "./_tabs/intercept-tab";
 import { OverviewTab } from "./_tabs/overview-tab";
 import { ReportTab } from "./_tabs/report-tab";
 import { RetestsTab } from "./_tabs/retests-tab";
+import { RevlabTab } from "./_tabs/revlab-tab";
 import { SessionsTab } from "./_tabs/sessions-tab";
 
 const TABS = [
@@ -76,6 +78,7 @@ const TABS = [
   { value: "assets", label: t("Test assets") },
   { value: "credentials", label: t("Credentials") },
   { value: "coverage", label: t("Asset coverage") },
+  { value: "revlab", label: t("RevLab") },
   { value: "intercept", label: t("Interception approval") },
   { value: "report", label: t("Report") },
 ];
@@ -330,9 +333,10 @@ function TaskDetailInner() {
     if (task && ["done", "failed", "timeout"].includes(task.status)) return;
     const next = !paused;
     try {
-      await api.controlTask(id, next ? "pause" : "resume");
+      const result = await api.controlTask(id, next ? "pause" : "resume");
       dispatch({ type: "detailChanged", patch: { paused: next } });
-      toast.success(next ? t("Exploration paused") : t("Exploration resumed"));
+      if (next) notifyPause(t("Exploration paused"), [result]);
+      else toast.success(t("Exploration resumed"));
     } catch (e) {
       toast.error(t("Operation failed: {error}", { error: (e as Error).message }));
     }
@@ -577,6 +581,9 @@ function TaskDetailInner() {
         </TabsContent>
         <TabsContent value="coverage" className="mt-0">
           <CoverageGraphTab taskId={id} coverageEnabled={task?.coverage_enabled !== false} />
+        </TabsContent>
+        <TabsContent value="revlab" className="mt-0">
+          <RevlabTab taskId={id} />
         </TabsContent>
         <TabsContent value="intercept" className="mt-0">
           <InterceptTab taskId={id} />

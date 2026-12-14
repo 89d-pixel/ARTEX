@@ -1,0 +1,394 @@
+{
+  "source": "masvs",
+  "title": "OWASP Mobile Application Security Verification Standard v2.1",
+  "license": "CC-BY-SA-4.0",
+  "license_url": "https://raw.githubusercontent.com/OWASP/masvs/v2.1.0/License.md",
+  "source_url": "https://github.com/OWASP/masvs/tree/v2.1.0/controls",
+  "retrieved_at": "2026-12-12",
+  "entries": [
+    {
+      "id": "MASVS-STORAGE-1",
+      "name": "The app securely stores sensitive data.",
+      "category": ["MASVS-STORAGE", "Storage"],
+      "status": "control",
+      "description": "Sensitive data intentionally stored by the app must be protected in private, shared and public storage locations, independently of the target location.",
+      "url": "https://mas.owasp.net/MASVS/controls/MASVS-STORAGE-1/"
+    },
+    {
+      "id": "MASVS-STORAGE-1-VERIFY",
+      "name": "Verify protection of intentional local storage",
+      "category": ["MASVS-STORAGE", "Verification"],
+      "status": "verification",
+      "description": "Verification focus for MASVS-STORAGE-1: inspect files, preferences, databases, Keychain items and shared containers for sensitive data, encryption and platform access controls.",
+      "url": "https://mas.owasp.net/MASVS/controls/MASVS-STORAGE-1/"
+    },
+    {
+      "id": "MASVS-STORAGE-2",
+      "name": "The app prevents leakage of sensitive data.",
+      "category": ["MASVS-STORAGE", "Storage"],
+      "status": "control",
+      "description": "Sensitive data must not leak through side effects such as backups, logs, screenshots, keyboard caches, notifications or other system capabilities.",
+      "url": "https://mas.owasp.net/MASVS/controls/MASVS-STORAGE-2/"
+    },
+    {
+      "id": "MASVS-STORAGE-2-VERIFY",
+      "name": "Verify prevention of unintended data leakage",
+      "category": ["MASVS-STORAGE", "Verification"],
+      "status": "verification",
+      "description": "Verification focus for MASVS-STORAGE-2: exercise app flows and inspect logs, backups, caches, clipboard, notifications, task snapshots and temporary files for secrets.",
+      "url": "https://mas.owasp.net/MASVS/controls/MASVS-STORAGE-2/"
+    },
+    {
+      "id": "MASVS-CRYPTO-1",
+      "name": "The app employs current strong cryptography and uses it according to industry best practices.",
+      "category": ["MASVS-CRYPTO", "Cryptography"],
+      "status": "control",
+      "description": "Cryptographic algorithms, modes, parameters and random values must follow current industry standards rather than custom or obsolete constructions.",
+      "url": "https://mas.owasp.net/MASVS/controls/MASVS-CRYPTO-1/"
+    },
+    {
+      "id": "MASVS-CRYPTO-1-VERIFY",
+      "name": "Verify cryptographic algorithm and parameter strength",
+      "category": ["MASVS-CRYPTO", "Verification"],
+      "status": "verification",
+      "description": "Verification focus for MASVS-CRYPTO-1: trace crypto APIs for weak ciphers, ECB mode, static IVs, insecure random generators, short keys and custom cryptographic protocols.",
+      "url": "https://mas.owasp.net/MASVS/controls/MASVS-CRYPTO-1/"
+    },
+    {
+      "id": "MASVS-CRYPTO-2",
+      "name": "The app performs key management according to industry best practices.",
+      "category": ["MASVS-CRYPTO", "Cryptography"],
+      "status": "control",
+      "description": "Cryptographic keys must be securely generated, stored, used, rotated and destroyed throughout their lifecycle, with each key restricted to its intended purpose.",
+      "url": "https://mas.owasp.net/MASVS/controls/MASVS-CRYPTO-2/"
+    },
+    {
+      "id": "MASVS-CRYPTO-2-VERIFY",
+      "name": "Verify key lifecycle and platform key storage",
+      "category": ["MASVS-CRYPTO", "Verification"],
+      "status": "verification",
+      "description": "Verification focus for MASVS-CRYPTO-2: inspect key generation, Android Keystore or iOS Keychain use, key purpose separation, hardcoded keys, exportability and access-control flags.",
+      "url": "https://mas.owasp.net/MASVS/controls/MASVS-CRYPTO-2/"
+    },
+    {
+      "id": "MASVS-AUTH-1",
+      "name": "The app uses secure authentication and authorization protocols and follows the relevant best practices.",
+      "category": ["MASVS-AUTH", "Authentication"],
+      "status": "control",
+      "description": "The app must use authentication and authorization protocols securely while the remote endpoint remains responsible for enforcing access control.",
+      "url": "https://mas.owasp.net/MASVS/controls/MASVS-AUTH-1/"
+    },
+    {
+      "id": "MASVS-AUTH-1-VERIFY",
+      "name": "Verify remote authentication and authorization protocol use",
+      "category": ["MASVS-AUTH", "Verification"],
+      "status": "verification",
+      "description": "Verification focus for MASVS-AUTH-1: inspect OAuth and session flows, token validation and storage, redirect handling, server-side authorization and protection against replay or confused-deputy behavior.",
+      "url": "https://mas.owasp.net/MASVS/controls/MASVS-AUTH-1/"
+    },
+    {
+      "id": "MASVS-AUTH-2",
+      "name": "The app performs local authentication securely according to the platform best practices.",
+      "category": ["MASVS-AUTH", "Authentication"],
+      "status": "control",
+      "description": "Biometric, PIN and fully local authentication must use platform-approved APIs and must not be reducible to a client-side boolean or bypassable UI check.",
+      "url": "https://mas.owasp.net/MASVS/controls/MASVS-AUTH-2/"
+    },
+    {
+      "id": "MASVS-AUTH-2-VERIFY",
+      "name": "Verify local and biometric authentication bindings",
+      "category": ["MASVS-AUTH", "Verification"],
+      "status": "verification",
+      "description": "Verification focus for MASVS-AUTH-2: test biometric fallback, invalidation after enrollment changes, Keystore or Keychain binding, and whether runtime patching can bypass authentication decisions.",
+      "url": "https://mas.owasp.net/MASVS/controls/MASVS-AUTH-2/"
+    },
+    {
+      "id": "MASVS-AUTH-3",
+      "name": "The app secures sensitive operations with additional authentication.",
+      "category": ["MASVS-AUTH", "Authentication"],
+      "status": "control",
+      "description": "Sensitive actions must require an appropriate additional authentication factor, implemented without insecure deep-link, PIN, MFA or biometric shortcuts.",
+      "url": "https://mas.owasp.net/MASVS/controls/MASVS-AUTH-3/"
+    },
+    {
+      "id": "MASVS-AUTH-3-VERIFY",
+      "name": "Verify step-up authentication for sensitive operations",
+      "category": ["MASVS-AUTH", "Verification"],
+      "status": "verification",
+      "description": "Verification focus for MASVS-AUTH-3: attempt to replay, skip or tamper with step-up authentication for payments, credential changes and other high-value operations, including server confirmation.",
+      "url": "https://mas.owasp.net/MASVS/controls/MASVS-AUTH-3/"
+    },
+    {
+      "id": "MASVS-NETWORK-1",
+      "name": "The app secures all network traffic according to the current best practices.",
+      "category": ["MASVS-NETWORK", "Network"],
+      "status": "control",
+      "description": "All network connections must preserve confidentiality, integrity and endpoint authentication, including connections made through low-level or third-party networking stacks.",
+      "url": "https://mas.owasp.net/MASVS/controls/MASVS-NETWORK-1/"
+    },
+    {
+      "id": "MASVS-NETWORK-1-VERIFY",
+      "name": "Verify TLS and cleartext traffic protections",
+      "category": ["MASVS-NETWORK", "Verification"],
+      "status": "verification",
+      "description": "Verification focus for MASVS-NETWORK-1: inspect ATS and Android network security configuration, trust managers, TLS versions and embedded stacks, then capture traffic to detect cleartext or invalid trust.",
+      "url": "https://mas.owasp.net/MASVS/controls/MASVS-NETWORK-1/"
+    },
+    {
+      "id": "MASVS-NETWORK-2",
+      "name": "The app performs identity pinning for all remote endpoints under the developer's control.",
+      "category": ["MASVS-NETWORK", "Network"],
+      "status": "control",
+      "description": "Remote endpoints controlled by the developer must use certificate or public-key pinning to restrict trust beyond the device's default CA set.",
+      "url": "https://mas.owasp.net/MASVS/controls/MASVS-NETWORK-2/"
+    },
+    {
+      "id": "MASVS-NETWORK-2-VERIFY",
+      "name": "Verify certificate and public-key pinning",
+      "category": ["MASVS-NETWORK", "Verification"],
+      "status": "verification",
+      "description": "Verification focus for MASVS-NETWORK-2: identify pin sets and custom trust stores, check expiration and backup pins, test hostile proxies, and cover native or third-party TLS implementations.",
+      "url": "https://mas.owasp.net/MASVS/controls/MASVS-NETWORK-2/"
+    },
+    {
+      "id": "MASVS-PLATFORM-1",
+      "name": "The app uses IPC mechanisms securely.",
+      "category": ["MASVS-PLATFORM", "Platform"],
+      "status": "control",
+      "description": "IPC endpoints and interactions must protect exposed data and functionality against unauthorized apps, users and malicious inputs.",
+      "url": "https://mas.owasp.net/MASVS/controls/MASVS-PLATFORM-1/"
+    },
+    {
+      "id": "MASVS-PLATFORM-1-VERIFY",
+      "name": "Verify IPC exposure and caller validation",
+      "category": ["MASVS-PLATFORM", "Verification"],
+      "status": "verification",
+      "description": "Verification focus for MASVS-PLATFORM-1: enumerate exported components, intents, deep links, app extensions and content providers, then test permissions, caller checks and untrusted extras.",
+      "url": "https://mas.owasp.net/MASVS/controls/MASVS-PLATFORM-1/"
+    },
+    {
+      "id": "MASVS-PLATFORM-2",
+      "name": "The app uses WebViews securely.",
+      "category": ["MASVS-PLATFORM", "Platform"],
+      "status": "control",
+      "description": "WebView configuration must prevent sensitive data leakage and unsafe exposure of native functionality through JavaScript bridges, URL handlers or file access.",
+      "url": "https://mas.owasp.net/MASVS/controls/MASVS-PLATFORM-2/"
+    },
+    {
+      "id": "MASVS-PLATFORM-2-VERIFY",
+      "name": "Verify WebView and JavaScript bridge security",
+      "category": ["MASVS-PLATFORM", "Verification"],
+      "status": "verification",
+      "description": "Verification focus for MASVS-PLATFORM-2: inspect JavaScript and file-access settings, native bridges, URL allowlists, authentication challenges, Safe Browsing and cleanup of WebView data.",
+      "url": "https://mas.owasp.net/MASVS/controls/MASVS-PLATFORM-2/"
+    },
+    {
+      "id": "MASVS-PLATFORM-3",
+      "name": "The app uses the user interface securely.",
+      "category": ["MASVS-PLATFORM", "Platform"],
+      "status": "control",
+      "description": "Sensitive UI data must not leak through screenshots, overlays, notifications, shoulder surfing or unintended sharing and platform UI mechanisms.",
+      "url": "https://mas.owasp.net/MASVS/controls/MASVS-PLATFORM-3/"
+    },
+    {
+      "id": "MASVS-PLATFORM-3-VERIFY",
+      "name": "Verify sensitive user-interface protections",
+      "category": ["MASVS-PLATFORM", "Verification"],
+      "status": "verification",
+      "description": "Verification focus for MASVS-PLATFORM-3: test masking, screen capture flags, app-switcher snapshots, overlay defenses, pasteboard behavior and sensitive notifications on lock screens.",
+      "url": "https://mas.owasp.net/MASVS/controls/MASVS-PLATFORM-3/"
+    },
+    {
+      "id": "MASVS-CODE-1",
+      "name": "The app requires an up-to-date platform version.",
+      "category": ["MASVS-CODE", "Code Quality"],
+      "status": "control",
+      "description": "The app must require a mobile platform version that receives security patches and provides the security features on which the app relies.",
+      "url": "https://mas.owasp.net/MASVS/controls/MASVS-CODE-1/"
+    },
+    {
+      "id": "MASVS-CODE-1-VERIFY",
+      "name": "Verify minimum secure platform version",
+      "category": ["MASVS-CODE", "Verification"],
+      "status": "verification",
+      "description": "Verification focus for MASVS-CODE-1: review minimum SDK or OS requirements and test behavior on unsupported, unpatched or security-downgraded platform versions.",
+      "url": "https://mas.owasp.net/MASVS/controls/MASVS-CODE-1/"
+    },
+    {
+      "id": "MASVS-CODE-2",
+      "name": "The app has a mechanism for enforcing app updates.",
+      "category": ["MASVS-CODE", "Code Quality"],
+      "status": "control",
+      "description": "A mechanism must require users to update versions with critical vulnerabilities before continuing to use the app.",
+      "url": "https://mas.owasp.net/MASVS/controls/MASVS-CODE-2/"
+    },
+    {
+      "id": "MASVS-CODE-2-VERIFY",
+      "name": "Verify enforced update behavior",
+      "category": ["MASVS-CODE", "Verification"],
+      "status": "verification",
+      "description": "Verification focus for MASVS-CODE-2: simulate minimum-version responses and attempt to skip, replay or tamper with update checks before protected functionality becomes available.",
+      "url": "https://mas.owasp.net/MASVS/controls/MASVS-CODE-2/"
+    },
+    {
+      "id": "MASVS-CODE-3",
+      "name": "The app only uses software components without known vulnerabilities.",
+      "category": ["MASVS-CODE", "Code Quality"],
+      "status": "control",
+      "description": "Bundled and third-party software components must not contain known vulnerabilities detectable through dependency, library and version analysis.",
+      "url": "https://mas.owasp.net/MASVS/controls/MASVS-CODE-3/"
+    },
+    {
+      "id": "MASVS-CODE-3-VERIFY",
+      "name": "Verify third-party component vulnerability status",
+      "category": ["MASVS-CODE", "Verification"],
+      "status": "verification",
+      "description": "Verification focus for MASVS-CODE-3: inventory packaged libraries and SDKs, derive accurate versions, compare them with vulnerability advisories and validate reachable affected functionality.",
+      "url": "https://mas.owasp.net/MASVS/controls/MASVS-CODE-3/"
+    },
+    {
+      "id": "MASVS-CODE-4",
+      "name": "The app validates and sanitizes all untrusted inputs.",
+      "category": ["MASVS-CODE", "Code Quality"],
+      "status": "control",
+      "description": "Data from the UI, IPC, network, files and other entry points must be treated as untrusted and validated before use to prevent injection and unsafe state changes.",
+      "url": "https://mas.owasp.net/MASVS/controls/MASVS-CODE-4/"
+    },
+    {
+      "id": "MASVS-CODE-4-VERIFY",
+      "name": "Verify untrusted input validation and sanitization",
+      "category": ["MASVS-CODE", "Verification"],
+      "status": "verification",
+      "description": "Verification focus for MASVS-CODE-4: trace external input into SQL, WebView, deserialization, file and native sinks and test type, class, path, encoding and parameterization defenses.",
+      "url": "https://mas.owasp.net/MASVS/controls/MASVS-CODE-4/"
+    },
+    {
+      "id": "MASVS-RESILIENCE-1",
+      "name": "The app validates the integrity of the platform.",
+      "category": ["MASVS-RESILIENCE", "Resilience"],
+      "status": "control",
+      "description": "The app must assess whether the mobile OS and its security features have been compromised before relying on platform storage, biometrics and sandboxing.",
+      "url": "https://mas.owasp.net/MASVS/controls/MASVS-RESILIENCE-1/"
+    },
+    {
+      "id": "MASVS-RESILIENCE-1-VERIFY",
+      "name": "Verify platform integrity and environment detection",
+      "category": ["MASVS-RESILIENCE", "Verification"],
+      "status": "verification",
+      "description": "Verification focus for MASVS-RESILIENCE-1: evaluate root, jailbreak, emulator and attestation checks across Java and native layers and determine whether simple hooking bypasses them.",
+      "url": "https://mas.owasp.net/MASVS/controls/MASVS-RESILIENCE-1/"
+    },
+    {
+      "id": "MASVS-RESILIENCE-2",
+      "name": "The app implements anti-tampering mechanisms.",
+      "category": ["MASVS-RESILIENCE", "Resilience"],
+      "status": "control",
+      "description": "The app must detect or impede modification of its intended code, resources, stored data and runtime behavior.",
+      "url": "https://mas.owasp.net/MASVS/controls/MASVS-RESILIENCE-2/"
+    },
+    {
+      "id": "MASVS-RESILIENCE-2-VERIFY",
+      "name": "Verify anti-tampering and integrity checks",
+      "category": ["MASVS-RESILIENCE", "Verification"],
+      "status": "verification",
+      "description": "Verification focus for MASVS-RESILIENCE-2: modify code, signatures, resources and protected state, then assess integrity verification, repackaging resistance and runtime responses.",
+      "url": "https://mas.owasp.net/MASVS/controls/MASVS-RESILIENCE-2/"
+    },
+    {
+      "id": "MASVS-RESILIENCE-3",
+      "name": "The app implements anti-static analysis mechanisms.",
+      "category": ["MASVS-RESILIENCE", "Resilience"],
+      "status": "control",
+      "description": "The app must impede static comprehension and reverse engineering of security-relevant implementation details.",
+      "url": "https://mas.owasp.net/MASVS/controls/MASVS-RESILIENCE-3/"
+    },
+    {
+      "id": "MASVS-RESILIENCE-3-VERIFY",
+      "name": "Verify resistance to static analysis and deobfuscation",
+      "category": ["MASVS-RESILIENCE", "Verification"],
+      "status": "verification",
+      "description": "Verification focus for MASVS-RESILIENCE-3: assess symbol stripping, obfuscation, packing, encrypted strings, native protections and whether decompilation reveals security logic.",
+      "url": "https://mas.owasp.net/MASVS/controls/MASVS-RESILIENCE-3/"
+    },
+    {
+      "id": "MASVS-RESILIENCE-4",
+      "name": "The app implements anti-dynamic analysis techniques.",
+      "category": ["MASVS-RESILIENCE", "Resilience"],
+      "status": "control",
+      "description": "The app must impede debugging, tracing and dynamic instrumentation that could reveal or modify runtime behavior.",
+      "url": "https://mas.owasp.net/MASVS/controls/MASVS-RESILIENCE-4/"
+    },
+    {
+      "id": "MASVS-RESILIENCE-4-VERIFY",
+      "name": "Verify anti-debugging and anti-instrumentation defenses",
+      "category": ["MASVS-RESILIENCE", "Verification"],
+      "status": "verification",
+      "description": "Verification focus for MASVS-RESILIENCE-4: attach debuggers and instrumentation, hook sensitive APIs, inspect anti-debug syscalls and determine whether defenses execute on relevant paths.",
+      "url": "https://mas.owasp.net/MASVS/controls/MASVS-RESILIENCE-4/"
+    },
+    {
+      "id": "MASVS-PRIVACY-1",
+      "name": "The app minimizes access to sensitive data and resources.",
+      "category": ["MASVS-PRIVACY", "Privacy"],
+      "status": "control",
+      "description": "The app and its SDK dependency chain must request and share only necessary data and resources, with informed user consent and data minimization.",
+      "url": "https://mas.owasp.net/MASVS/controls/MASVS-PRIVACY-1/"
+    },
+    {
+      "id": "MASVS-PRIVACY-1-VERIFY",
+      "name": "Verify data minimization and SDK consent",
+      "category": ["MASVS-PRIVACY", "Verification"],
+      "status": "verification",
+      "description": "Verification focus for MASVS-PRIVACY-1: compare permissions and observed collection with functionality, and test whether third-party SDKs collect or share data before consent.",
+      "url": "https://mas.owasp.net/MASVS/controls/MASVS-PRIVACY-1/"
+    },
+    {
+      "id": "MASVS-PRIVACY-2",
+      "name": "The app prevents identification of the user.",
+      "category": ["MASVS-PRIVACY", "Privacy"],
+      "status": "control",
+      "description": "The app must use unlinkability, anonymization and pseudonymization to prevent identification, tracking and repurposing of fingerprint-like signals.",
+      "url": "https://mas.owasp.net/MASVS/controls/MASVS-PRIVACY-2/"
+    },
+    {
+      "id": "MASVS-PRIVACY-2-VERIFY",
+      "name": "Verify user unlinkability and identifier isolation",
+      "category": ["MASVS-PRIVACY", "Verification"],
+      "status": "verification",
+      "description": "Verification focus for MASVS-PRIVACY-2: trace device identifiers, IP addresses and behavioral signals across data flows and check isolation between fraud, analytics and other purposes.",
+      "url": "https://mas.owasp.net/MASVS/controls/MASVS-PRIVACY-2/"
+    },
+    {
+      "id": "MASVS-PRIVACY-3",
+      "name": "The app is transparent about data collection and usage.",
+      "category": ["MASVS-PRIVACY", "Privacy"],
+      "status": "control",
+      "description": "The app must clearly disclose collection, storage, sharing and unexpected background processing while following platform data-declaration rules.",
+      "url": "https://mas.owasp.net/MASVS/controls/MASVS-PRIVACY-3/"
+    },
+    {
+      "id": "MASVS-PRIVACY-3-VERIFY",
+      "name": "Verify privacy disclosures against observed behavior",
+      "category": ["MASVS-PRIVACY", "Verification"],
+      "status": "verification",
+      "description": "Verification focus for MASVS-PRIVACY-3: compare privacy notices and platform declarations with static findings and observed network, background and SDK data collection.",
+      "url": "https://mas.owasp.net/MASVS/controls/MASVS-PRIVACY-3/"
+    },
+    {
+      "id": "MASVS-PRIVACY-4",
+      "name": "The app offers user control over their data.",
+      "category": ["MASVS-PRIVACY", "Privacy"],
+      "status": "control",
+      "description": "Users must be able to manage, modify and delete their data, revoke consent and receive updated disclosures when data requirements expand.",
+      "url": "https://mas.owasp.net/MASVS/controls/MASVS-PRIVACY-4/"
+    },
+    {
+      "id": "MASVS-PRIVACY-4-VERIFY",
+      "name": "Verify user data controls and consent revocation",
+      "category": ["MASVS-PRIVACY", "Verification"],
+      "status": "verification",
+      "description": "Verification focus for MASVS-PRIVACY-4: exercise deletion, correction, export and consent revocation, confirm server and SDK propagation, and test renewed consent for expanded collection.",
+      "url": "https://mas.owasp.net/MASVS/controls/MASVS-PRIVACY-4/"
+    }
+  ]
+}

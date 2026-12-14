@@ -232,8 +232,11 @@ func selectTaskProcs(procs []procEntry, self, selfPGID int, taskDir string, priv
 // alone. Sends SIGTERM, polls up to 2s, then loops SIGKILL until none remain
 // (well within the 5s pause SLA).
 func KillLocalTaskProcesses(taskDir string, priv ExecPrivilege) error {
+	if runtime.GOOS == "darwin" {
+		return killDarwinTaskProcesses(taskDir, priv)
+	}
 	if runtime.GOOS != "linux" {
-		return nil
+		return errors.ErrUnsupported
 	}
 	// Sweep once immediately, and if nothing matched yet, wait briefly for
 	// cancelExec to trigger child reparenting before declaring clean.

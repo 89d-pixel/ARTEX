@@ -1,0 +1,13 @@
+{
+  "revlab-static": {
+    "image": "artex-mcp-revlab-static:local",
+    "command": "/usr/local/bin/python3",
+    "args": [
+      "/opt/revlab/mcp-static/server.py"
+    ],
+    "env": {
+      "XDG_CACHE_HOME": "/workspace/.revlab-cache"
+    },
+    "memory_mib": 2048
+  }
+}

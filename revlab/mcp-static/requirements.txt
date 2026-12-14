@@ -1,0 +1,20 @@
+# Plane A offline static analysis & deobfuscation Python 3.12 dependencies.
+# server.py itself uses Python 3 stdlib only and dynamically imports these
+# packages on demand, returning structured diagnostics if any are omitted.
+
+# --- Core static binary & mobile analysis (installed by default in image) ---
+androguard==4.1.2
+z3-solver==4.13.3.0
+capstone==5.0.3
+unicorn==2.1.1
+lief==0.15.1
+pyelftools==0.31
+apkid==2.1.5
+
+# --- Heavyweight symbolic execution & emulation (optional build profile) ---
+# Uncomment or install via `--build-arg INSTALL_HEAVY=1` when building an
+# extended symbolic/emulation image (adds ~1.5 GB and requires extra RAM):
+# angr==9.2.128
+# qiling==1.4.6
+# msynth==0.1.0
+# miasm==0.1.5

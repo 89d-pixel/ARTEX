@@ -1,0 +1,506 @@
+{
+  "source": "mastg",
+  "title": "OWASP Mobile Application Security Testing Guide",
+  "license": "CC-BY-SA-4.0",
+  "license_url": "https://raw.githubusercontent.com/OWASP/mastg/master/License.md",
+  "source_url": "https://github.com/OWASP/mastg",
+  "retrieved_at": "2026-12-12",
+  "entries": [
+    {
+      "id": "MASTG-TEST-0001",
+      "name": "Testing Local Storage for Sensitive Data",
+      "category": ["Android", "MASVS-STORAGE", "Local Storage"],
+      "status": "deprecated",
+      "description": "Inspect SharedPreferences, files, SQLite databases and other app storage after exercising sensitive flows; identify plaintext secrets and inappropriate storage locations.",
+      "url": "https://mas.owasp.net/MASTG/tests/android/MASVS-STORAGE/MASTG-TEST-0001/"
+    },
+    {
+      "id": "MASTG-TEST-0003",
+      "name": "Testing Logs for Sensitive Data",
+      "category": ["Android", "MASVS-STORAGE", "Logging"],
+      "status": "deprecated",
+      "description": "Review logging calls and capture device logs while using the app to detect credentials, tokens, personal data and sensitive implementation details.",
+      "url": "https://mas.owasp.net/MASTG/tests/android/MASVS-STORAGE/MASTG-TEST-0003/"
+    },
+    {
+      "id": "MASTG-TEST-0009",
+      "name": "Testing Backups for Sensitive Data",
+      "category": ["Android", "MASVS-STORAGE", "Backups"],
+      "status": "deprecated",
+      "description": "Review backup flags and extraction rules, produce an authorized backup where supported, and inspect whether sensitive application data can be recovered.",
+      "url": "https://mas.owasp.net/MASTG/tests/android/MASVS-STORAGE/MASTG-TEST-0009/"
+    },
+    {
+      "id": "MASTG-TEST-0011",
+      "name": "Testing Memory for Sensitive Data",
+      "category": ["Android", "MASVS-STORAGE", "Memory"],
+      "status": "deprecated",
+      "description": "Inspect authorized process memory snapshots after authentication and other sensitive operations to determine whether secrets remain exposed longer than necessary.",
+      "url": "https://mas.owasp.net/MASTG/tests/android/MASVS-STORAGE/MASTG-TEST-0011/"
+    },
+    {
+      "id": "MASTG-TEST-0300",
+      "name": "References to APIs for Storing Unencrypted Data in Private Storage",
+      "category": ["iOS", "MASVS-STORAGE", "Local Storage"],
+      "status": "active",
+      "description": "Statically locate FileManager, POSIX file I/O, UserDefaults, Core Data, SQLite and Keychain APIs that persist sensitive data or manage keys for private storage.",
+      "url": "https://mas.owasp.net/MASTG/tests-beta/ios/MASVS-STORAGE/MASTG-TEST-0300/"
+    },
+    {
+      "id": "MASTG-TEST-0301",
+      "name": "Runtime Use of APIs for Storing Unencrypted Data in Private Storage",
+      "category": ["iOS", "MASVS-STORAGE", "Runtime Storage"],
+      "status": "active",
+      "description": "Hook relevant Objective-C and Swift file and Keychain APIs during sensitive workflows to observe actual writes and correlate them with stored plaintext data.",
+      "url": "https://mas.owasp.net/MASTG/tests-beta/ios/MASVS-STORAGE/MASTG-TEST-0301/"
+    },
+    {
+      "id": "MASTG-TEST-0302",
+      "name": "Sensitive Data Unencrypted in Private Storage Files",
+      "category": ["iOS", "MASVS-STORAGE", "Differential Storage"],
+      "status": "active",
+      "description": "Compare private-storage and Keychain snapshots before and after app use, then inspect new or modified items for plaintext or trivially encoded sensitive data.",
+      "url": "https://mas.owasp.net/MASTG/tests-beta/ios/MASVS-STORAGE/MASTG-TEST-0302/"
+    },
+    {
+      "id": "MASTG-TEST-0303",
+      "name": "References to APIs for Storing Unencrypted Data in Shared Storage",
+      "category": ["iOS", "MASVS-STORAGE", "Shared Storage"],
+      "status": "active",
+      "description": "Check file-sharing entitlements and writes to user-accessible sandbox locations for unencrypted sensitive data exposed through iOS file sharing.",
+      "url": "https://mas.owasp.net/MASTG/tests-beta/ios/MASVS-STORAGE/MASTG-TEST-0303/"
+    },
+    {
+      "id": "MASTG-TEST-0313",
+      "name": "References to APIs for Preventing Keyboard Caching of Text Fields",
+      "category": ["iOS", "MASVS-STORAGE", "Keyboard Cache"],
+      "status": "active",
+      "description": "Inspect UITextField, UITextView and UISearchBar configuration for secure entry and autocorrection settings that prevent sensitive input from entering keyboard caches.",
+      "url": "https://mas.owasp.net/MASTG/tests-beta/ios/MASVS-STORAGE/MASTG-TEST-0313/"
+    },
+    {
+      "id": "MASTG-TEST-0314",
+      "name": "Runtime Monitoring of Text Fields Eligible for Keyboard Caching",
+      "category": ["iOS", "MASVS-STORAGE", "Keyboard Cache"],
+      "status": "active",
+      "description": "Monitor text-input objects at runtime and determine which fields accepting sensitive information remain eligible for keyboard caching.",
+      "url": "https://mas.owasp.net/MASTG/tests-beta/ios/MASVS-STORAGE/MASTG-TEST-0314/"
+    },
+    {
+      "id": "MASTG-TEST-0388",
+      "name": "References to Sensitive Data Stored Unprotected in Shared App Group Containers",
+      "category": ["iOS", "MASVS-STORAGE", "App Groups"],
+      "status": "active",
+      "description": "Review App Group container writes because every app and extension in the group shares access; identify credentials or tokens stored without appropriate protection.",
+      "url": "https://mas.owasp.net/MASTG/tests-beta/ios/MASVS-STORAGE/MASTG-TEST-0388/"
+    },
+    {
+      "id": "MASTG-TEST-0307",
+      "name": "References to Asymmetric Key Pairs Used For Multiple Purposes",
+      "category": ["Android", "MASVS-CRYPTO", "Key Management"],
+      "status": "active",
+      "description": "Inspect asymmetric key generation and usage constraints to find keys shared across incompatible purposes such as encryption and signing.",
+      "url": "https://mas.owasp.net/MASTG/tests-beta/android/MASVS-CRYPTO/MASTG-TEST-0307/"
+    },
+    {
+      "id": "MASTG-TEST-0308",
+      "name": "Runtime Use of Asymmetric Key Pairs Used For Multiple Purposes",
+      "category": ["Android", "MASVS-CRYPTO", "Key Management"],
+      "status": "active",
+      "description": "Intercept Cipher, Signature and related cryptographic operations to confirm whether the same asymmetric key is reused for multiple security purposes at runtime.",
+      "url": "https://mas.owasp.net/MASTG/tests-beta/android/MASVS-CRYPTO/MASTG-TEST-0308/"
+    },
+    {
+      "id": "MASTG-TEST-0312",
+      "name": "References to Explicit Security Provider in Cryptographic APIs",
+      "category": ["Android", "MASVS-CRYPTO", "JCA"],
+      "status": "active",
+      "description": "Locate JCA getInstance calls that explicitly select a security provider and assess deprecated providers, compatibility failures and weakened platform defaults.",
+      "url": "https://mas.owasp.net/MASTG/tests-beta/android/MASVS-CRYPTO/MASTG-TEST-0312/"
+    },
+    {
+      "id": "MASTG-TEST-0350",
+      "name": "Runtime Use of Broken Symmetric Encryption Modes",
+      "category": ["Android", "MASVS-CRYPTO", "Symmetric Encryption"],
+      "status": "active",
+      "description": "Hook cryptographic initialization during sensitive flows to detect ECB and other broken block modes that leak patterns or undermine data protection.",
+      "url": "https://mas.owasp.net/MASTG/tests-beta/android/MASVS-CRYPTO/MASTG-TEST-0350/"
+    },
+    {
+      "id": "MASTG-TEST-0013",
+      "name": "Testing Symmetric Cryptography",
+      "category": ["Android", "MASVS-CRYPTO", "Symmetric Encryption"],
+      "status": "deprecated",
+      "description": "Review symmetric algorithms, modes, padding, IV generation and key handling in code and runtime calls for obsolete or unsafe cryptographic constructions.",
+      "url": "https://mas.owasp.net/MASTG/tests/android/MASVS-CRYPTO/MASTG-TEST-0013/"
+    },
+    {
+      "id": "MASTG-TEST-0016",
+      "name": "Testing Random Number Generation",
+      "category": ["Android", "MASVS-CRYPTO", "Randomness"],
+      "status": "deprecated",
+      "description": "Identify predictable PRNG APIs and verify that keys, tokens, nonces and IVs come from a cryptographically secure random generator with correct seeding.",
+      "url": "https://mas.owasp.net/MASTG/tests/android/MASVS-CRYPTO/MASTG-TEST-0016/"
+    },
+    {
+      "id": "MASTG-TEST-0311",
+      "name": "Insecure Random API Usage",
+      "category": ["iOS", "MASVS-CRYPTO", "Randomness"],
+      "status": "active",
+      "description": "Search extracted Mach-O binaries for rand, random and rand48-family APIs used instead of cryptographically secure randomness in security-relevant contexts.",
+      "url": "https://mas.owasp.net/MASTG/tests-beta/ios/MASVS-CRYPTO/MASTG-TEST-0311/"
+    },
+    {
+      "id": "MASTG-TEST-0317",
+      "name": "Broken Symmetric Encryption Modes",
+      "category": ["iOS", "MASVS-CRYPTO", "Symmetric Encryption"],
+      "status": "active",
+      "description": "Inspect CommonCrypto and other crypto interfaces for ECB and similarly broken modes; distinguish secure CryptoKit constructions from legacy unsafe calls.",
+      "url": "https://mas.owasp.net/MASTG/tests-beta/ios/MASVS-CRYPTO/MASTG-TEST-0317/"
+    },
+    {
+      "id": "MASTG-TEST-0349",
+      "name": "Runtime Use of Insecure Random APIs",
+      "category": ["iOS", "MASVS-CRYPTO", "Randomness"],
+      "status": "active",
+      "description": "Hook insecure random APIs while exercising security-sensitive workflows to determine whether predictable values feed tokens, nonces, keys or identifiers.",
+      "url": "https://mas.owasp.net/MASTG/tests-beta/ios/MASVS-CRYPTO/MASTG-TEST-0349/"
+    },
+    {
+      "id": "MASTG-TEST-0062",
+      "name": "Testing Key Management",
+      "category": ["iOS", "MASVS-CRYPTO", "Keychain"],
+      "status": "deprecated",
+      "description": "Review key generation, Keychain accessibility and access-control settings, key storage and lifecycle handling, including keys used to encrypt files or network data.",
+      "url": "https://mas.owasp.net/MASTG/tests/ios/MASVS-CRYPTO/MASTG-TEST-0062/"
+    },
+    {
+      "id": "MASTG-TEST-0019",
+      "name": "Testing Data Encryption on the Network",
+      "category": ["Android", "MASVS-NETWORK", "Cleartext Traffic"],
+      "status": "deprecated",
+      "description": "Enumerate HTTP and socket endpoints, inspect cleartext-traffic settings and capture network flows to verify that sensitive data uses authenticated encryption.",
+      "url": "https://mas.owasp.net/MASTG/tests/android/MASVS-NETWORK/MASTG-TEST-0019/"
+    },
+    {
+      "id": "MASTG-TEST-0020",
+      "name": "Testing the TLS Settings",
+      "category": ["Android", "MASVS-NETWORK", "TLS"],
+      "status": "deprecated",
+      "description": "Evaluate negotiated protocol versions, cipher suites and TLS configuration in platform and embedded networking stacks against current security recommendations.",
+      "url": "https://mas.owasp.net/MASTG/tests/android/MASVS-NETWORK/MASTG-TEST-0020/"
+    },
+    {
+      "id": "MASTG-TEST-0021",
+      "name": "Testing Endpoint Identify Verification",
+      "category": ["Android", "MASVS-NETWORK", "Certificate Validation"],
+      "status": "deprecated",
+      "description": "Inspect TrustManager and HostnameVerifier implementations and test invalid chains or hostnames to detect disabled certificate and endpoint identity verification.",
+      "url": "https://mas.owasp.net/MASTG/tests/android/MASVS-NETWORK/MASTG-TEST-0021/"
+    },
+    {
+      "id": "MASTG-TEST-0022",
+      "name": "Testing Custom Certificate Stores and Certificate Pinning",
+      "category": ["Android", "MASVS-NETWORK", "Certificate Pinning"],
+      "status": "deprecated",
+      "description": "Inspect network security configuration pin sets, custom trust stores and OkHttp or native pinning, then test expiration, backup pins and hostile proxy behavior.",
+      "url": "https://mas.owasp.net/MASTG/tests/android/MASVS-NETWORK/MASTG-TEST-0022/"
+    },
+    {
+      "id": "MASTG-TEST-0321",
+      "name": "Hardcoded HTTP URLs",
+      "category": ["iOS", "MASVS-NETWORK", "Cleartext Traffic"],
+      "status": "active",
+      "description": "Search the main binary, bundled libraries and resources for hardcoded HTTP URLs and trace whether they produce unencrypted server communication.",
+      "url": "https://mas.owasp.net/MASTG/tests-beta/ios/MASVS-NETWORK/MASTG-TEST-0321/"
+    },
+    {
+      "id": "MASTG-TEST-0322",
+      "name": "App Transport Security Configurations Allowing Cleartext Traffic",
+      "category": ["iOS", "MASVS-NETWORK", "ATS"],
+      "status": "active",
+      "description": "Review NSAppTransportSecurity exceptions such as arbitrary loads and domain allowances that permit cleartext HTTP through the URL Loading System.",
+      "url": "https://mas.owasp.net/MASTG/tests-beta/ios/MASVS-NETWORK/MASTG-TEST-0322/"
+    },
+    {
+      "id": "MASTG-TEST-0323",
+      "name": "Uses of Low-Level Networking APIs for Cleartext Traffic",
+      "category": ["iOS", "MASVS-NETWORK", "Low-Level Networking"],
+      "status": "active",
+      "description": "Identify Network framework, BSD socket and other low-level connections that bypass ATS and may establish cleartext channels regardless of Info.plist policy.",
+      "url": "https://mas.owasp.net/MASTG/tests-beta/ios/MASVS-NETWORK/MASTG-TEST-0323/"
+    },
+    {
+      "id": "MASTG-TEST-0342",
+      "name": "References to Weak ATS TLS Policy Exceptions in Info.plist",
+      "category": ["iOS", "MASVS-NETWORK", "ATS"],
+      "status": "active",
+      "description": "Check ATS domain exceptions for minimum TLS versions below 1.2, disabled forward secrecy and other settings that weaken transport security.",
+      "url": "https://mas.owasp.net/MASTG/tests-beta/ios/MASVS-NETWORK/MASTG-TEST-0342/"
+    },
+    {
+      "id": "MASTG-TEST-0343",
+      "name": "URLSession TLS Protocol Configuration",
+      "category": ["iOS", "MASVS-NETWORK", "URLSession"],
+      "status": "active",
+      "description": "Inspect URLSessionConfiguration minimum and maximum TLS protocol settings for sessions that permit deprecated transport protocol versions.",
+      "url": "https://mas.owasp.net/MASTG/tests-beta/ios/MASVS-NETWORK/MASTG-TEST-0343/"
+    },
+    {
+      "id": "MASTG-TEST-0344",
+      "name": "Network.framework TLS Protocol Configuration",
+      "category": ["iOS", "MASVS-NETWORK", "Network Framework"],
+      "status": "active",
+      "description": "Review NWProtocolTLS.Options and Security framework calls that directly configure TLS outside ATS, including weak protocol and cipher settings.",
+      "url": "https://mas.owasp.net/MASTG/tests-beta/ios/MASVS-NETWORK/MASTG-TEST-0344/"
+    },
+    {
+      "id": "MASTG-TEST-0345",
+      "name": "Embedded or Third-party TLS Stack Configuration",
+      "category": ["iOS", "MASVS-NETWORK", "Embedded TLS"],
+      "status": "active",
+      "description": "Analyze OpenSSL, BoringSSL, mbedTLS, curl, gRPC and similar embedded stacks whose TLS versions, verification modes and trust stores bypass ATS.",
+      "url": "https://mas.owasp.net/MASTG/tests-beta/ios/MASVS-NETWORK/MASTG-TEST-0345/"
+    },
+    {
+      "id": "MASTG-TEST-0348",
+      "name": "Insecure TLS Protocols in Network Traffic",
+      "category": ["iOS", "MASVS-NETWORK", "Traffic Analysis"],
+      "status": "active",
+      "description": "Capture real connections and inspect negotiated TLS versions to confirm whether static weak settings result in insecure protocols on the wire.",
+      "url": "https://mas.owasp.net/MASTG/tests-beta/ios/MASVS-NETWORK/MASTG-TEST-0348/"
+    },
+    {
+      "id": "MASTG-TEST-0385",
+      "name": "Missing Certificate Pinning in ATS",
+      "category": ["iOS", "MASVS-NETWORK", "Certificate Pinning"],
+      "status": "active",
+      "description": "Inspect NSPinnedDomains and expected public-key hashes for developer-controlled endpoints, including coverage, expiration and backup-pin requirements.",
+      "url": "https://mas.owasp.net/MASTG/tests-beta/ios/MASVS-NETWORK/MASTG-TEST-0385/"
+    },
+    {
+      "id": "MASTG-TEST-0396",
+      "name": "References to URLSessionDelegate Bypassing Certificate Validation",
+      "category": ["iOS", "MASVS-NETWORK", "Server Trust"],
+      "status": "active",
+      "description": "Review URLSession authentication-challenge delegates that accept server trust without proper chain and hostname evaluation, bypassing ATS defaults.",
+      "url": "https://mas.owasp.net/MASTG/tests-beta/ios/MASVS-NETWORK/MASTG-TEST-0396/"
+    },
+    {
+      "id": "MASTG-TEST-0397",
+      "name": "References to WKNavigationDelegate Bypassing Certificate Validation",
+      "category": ["iOS", "MASVS-NETWORK", "WKWebView"],
+      "status": "active",
+      "description": "Inspect WKWebView authentication-challenge handling for unconditional credential or server-trust acceptance instead of secure default handling and validation.",
+      "url": "https://mas.owasp.net/MASTG/tests-beta/ios/MASVS-NETWORK/MASTG-TEST-0397/"
+    },
+    {
+      "id": "MASTG-TEST-0324",
+      "name": "References to Root Detection Mechanisms",
+      "category": ["Android", "MASVS-RESILIENCE", "Root Detection"],
+      "status": "active",
+      "description": "Statically identify root artifacts, APIs and libraries used to detect compromised devices and map checks across Java and native layers.",
+      "url": "https://mas.owasp.net/MASTG/tests-beta/android/MASVS-RESILIENCE/MASTG-TEST-0324/"
+    },
+    {
+      "id": "MASTG-TEST-0325",
+      "name": "Runtime Use of Root Detection Techniques",
+      "category": ["Android", "MASVS-RESILIENCE", "Root Detection"],
+      "status": "active",
+      "description": "Hook common root-detection mechanisms during execution to confirm which checks run, their inputs and the app's defensive response.",
+      "url": "https://mas.owasp.net/MASTG/tests-beta/android/MASVS-RESILIENCE/MASTG-TEST-0325/"
+    },
+    {
+      "id": "MASTG-TEST-0338",
+      "name": "References to Storage Integrity Check APIs",
+      "category": ["Android", "MASVS-RESILIENCE", "Anti-Tampering"],
+      "status": "active",
+      "description": "Check whether preferences, files and databases are authenticated with HMAC or signatures before security-relevant use, including private-sandbox data.",
+      "url": "https://mas.owasp.net/MASTG/tests-beta/android/MASVS-RESILIENCE/MASTG-TEST-0338/"
+    },
+    {
+      "id": "MASTG-TEST-0341",
+      "name": "Runtime Use of Hook Detection Techniques",
+      "category": ["Android", "MASVS-RESILIENCE", "Anti-Instrumentation"],
+      "status": "active",
+      "description": "Instrument sensitive APIs and observe whether the app detects hooking, tracing or runtime modification and responds on security-relevant paths.",
+      "url": "https://mas.owasp.net/MASTG/tests-beta/android/MASVS-RESILIENCE/MASTG-TEST-0341/"
+    },
+    {
+      "id": "MASTG-TEST-0351",
+      "name": "Runtime Use of Emulator Detection Techniques",
+      "category": ["Android", "MASVS-RESILIENCE", "Emulator Detection"],
+      "status": "active",
+      "description": "Hook build-property, artifact and emulator APIs while running in an emulator to verify actual environment checks and resulting behavior.",
+      "url": "https://mas.owasp.net/MASTG/tests-beta/android/MASVS-RESILIENCE/MASTG-TEST-0351/"
+    },
+    {
+      "id": "MASTG-TEST-0352",
+      "name": "References to Debugging Detection APIs",
+      "category": ["Android", "MASVS-RESILIENCE", "Anti-Debugging"],
+      "status": "active",
+      "description": "Locate isDebuggerConnected, ptrace, TracerPid and inline syscall checks and determine whether they protect relevant code rather than dead paths.",
+      "url": "https://mas.owasp.net/MASTG/tests-beta/android/MASVS-RESILIENCE/MASTG-TEST-0352/"
+    },
+    {
+      "id": "MASTG-TEST-0353",
+      "name": "Runtime Use of Debugging Detection APIs",
+      "category": ["Android", "MASVS-RESILIENCE", "Anti-Debugging"],
+      "status": "active",
+      "description": "Attach debugging tools and hook anti-debug checks to verify when they execute and whether the app prevents inspection or modification of runtime state.",
+      "url": "https://mas.owasp.net/MASTG/tests-beta/android/MASVS-RESILIENCE/MASTG-TEST-0353/"
+    },
+    {
+      "id": "MASTG-TEST-0368",
+      "name": "Insufficient Obfuscation of Security-Relevant Java/Kotlin Code",
+      "category": ["Android", "MASVS-RESILIENCE", "Deobfuscation"],
+      "status": "active",
+      "description": "Decompile DEX code and assess whether names, control flow and encrypted strings still expose attestation, integrity and business logic after obfuscation.",
+      "url": "https://mas.owasp.net/MASTG/tests-beta/android/MASVS-RESILIENCE/MASTG-TEST-0368/"
+    },
+    {
+      "id": "MASTG-TEST-0369",
+      "name": "Insufficient Obfuscation of Security-Relevant Native Code",
+      "category": ["Android", "MASVS-RESILIENCE", "Native Reversing"],
+      "status": "active",
+      "description": "Disassemble packaged native libraries and evaluate symbols, control-flow obfuscation and data obfuscation around security-relevant native logic.",
+      "url": "https://mas.owasp.net/MASTG/tests-beta/android/MASVS-RESILIENCE/MASTG-TEST-0369/"
+    },
+    {
+      "id": "MASTG-TEST-0354",
+      "name": "Runtime Use of Hook Detection Techniques",
+      "category": ["iOS", "MASVS-RESILIENCE", "Anti-Instrumentation"],
+      "status": "active",
+      "description": "Hook Keychain, authentication and other sensitive APIs to determine whether iOS anti-instrumentation checks detect and respond to runtime manipulation.",
+      "url": "https://mas.owasp.net/MASTG/tests-beta/ios/MASVS-RESILIENCE/MASTG-TEST-0354/"
+    },
+    {
+      "id": "MASTG-TEST-0358",
+      "name": "Implementation Details Exposure Through Logging APIs",
+      "category": ["iOS", "MASVS-RESILIENCE", "Information Exposure"],
+      "status": "active",
+      "description": "Review NSLog, print, dump, debugPrint and os_log calls in production code for function names, internal state and verbose errors useful to reverse engineering.",
+      "url": "https://mas.owasp.net/MASTG/tests-beta/ios/MASVS-RESILIENCE/MASTG-TEST-0358/"
+    },
+    {
+      "id": "MASTG-TEST-0359",
+      "name": "Implementation Details Exposure in Logs",
+      "category": ["iOS", "MASVS-RESILIENCE", "Information Exposure"],
+      "status": "active",
+      "description": "Capture device logs and logging API backtraces during extensive app interaction to identify runtime disclosure of implementation details.",
+      "url": "https://mas.owasp.net/MASTG/tests-beta/ios/MASVS-RESILIENCE/MASTG-TEST-0359/"
+    },
+    {
+      "id": "MASTG-TEST-0367",
+      "name": "Runtime Use of Virtual Device Detection Techniques",
+      "category": ["iOS", "MASVS-RESILIENCE", "Virtual Device Detection"],
+      "status": "active",
+      "description": "Hook common virtual-device checks to establish whether the app detects an iOS virtual device and changes security-relevant behavior.",
+      "url": "https://mas.owasp.net/MASTG/tests-beta/ios/MASVS-RESILIENCE/MASTG-TEST-0367/"
+    },
+    {
+      "id": "MASTG-TEST-0387",
+      "name": "References to Storage Integrity Check APIs",
+      "category": ["iOS", "MASVS-RESILIENCE", "Anti-Tampering"],
+      "status": "active",
+      "description": "Inspect HMAC and signature verification for files, UserDefaults and databases before modified local state can influence security decisions.",
+      "url": "https://mas.owasp.net/MASTG/tests-beta/ios/MASVS-RESILIENCE/MASTG-TEST-0387/"
+    },
+    {
+      "id": "MASTG-TEST-0391",
+      "name": "Insufficient Obfuscation of Security-Relevant Native Code",
+      "category": ["iOS", "MASVS-RESILIENCE", "Native Reversing"],
+      "status": "active",
+      "description": "Reverse engineer the main executable and bundled Mach-O libraries to assess whether obfuscation hides attestation, integrity and business logic.",
+      "url": "https://mas.owasp.net/MASTG/tests-beta/ios/MASVS-RESILIENCE/MASTG-TEST-0391/"
+    },
+    {
+      "id": "MASTG-TECH-0013",
+      "name": "Reverse Engineering Android Apps",
+      "category": ["Android", "Technique", "Static Reversing"],
+      "status": "active",
+      "description": "Use APK extraction, DEX disassembly and decompilation to recover application structure, identify packer stubs and select follow-up deobfuscation or unpacking work.",
+      "url": "https://mas.owasp.net/MASTG/techniques/android/MASTG-TECH-0013/"
+    },
+    {
+      "id": "MASTG-TECH-0018",
+      "name": "Disassembling Native Code",
+      "category": ["Android", "Technique", "Native Reversing"],
+      "status": "active",
+      "description": "Disassemble Android native libraries, inspect architecture-specific code and map native functions and imports before deeper JNI or anti-analysis investigation.",
+      "url": "https://mas.owasp.net/MASTG/techniques/android/MASTG-TECH-0018/"
+    },
+    {
+      "id": "MASTG-TECH-0032",
+      "name": "Execution Tracing",
+      "category": ["Android", "Technique", "Tracing"],
+      "status": "active",
+      "description": "Trace method and instruction execution to recover runtime behavior, locate packer decryption boundaries and identify useful points for authorized DEX or memory capture.",
+      "url": "https://mas.owasp.net/MASTG/techniques/android/MASTG-TECH-0032/"
+    },
+    {
+      "id": "MASTG-TECH-0035",
+      "name": "JNI Tracing",
+      "category": ["Android", "Technique", "JNI"],
+      "status": "active",
+      "description": "Use JNI-focused runtime tracing to observe native calls through the JNI function table, including arguments, return values, Java callbacks and native call sites.",
+      "url": "https://mas.owasp.net/MASTG/techniques/android/MASTG-TECH-0035/"
+    },
+    {
+      "id": "MASTG-TECH-0038",
+      "name": "Patching",
+      "category": ["Android", "Technique", "Anti-Tampering"],
+      "status": "active",
+      "description": "Modify authorized app code or resources and repackage the sample to validate integrity checks, test hypotheses and assess anti-tampering responses.",
+      "url": "https://mas.owasp.net/MASTG/techniques/android/MASTG-TECH-0038/"
+    },
+    {
+      "id": "MASTG-TECH-0058",
+      "name": "Exploring the App Package",
+      "category": ["iOS", "Technique", "IPA Triage"],
+      "status": "active",
+      "description": "Extract and inventory an IPA, inspect Info.plist, frameworks and Mach-O binaries, and check encryption metadata before static analysis or decrypted-sample work.",
+      "url": "https://mas.owasp.net/MASTG/techniques/ios/MASTG-TECH-0058/"
+    },
+    {
+      "id": "MASTG-TECH-0061",
+      "name": "Dumping KeyChain Data",
+      "category": ["iOS", "Technique", "Keychain"],
+      "status": "active",
+      "description": "On an authorized test device, enumerate and extract accessible Keychain items, then correlate accessibility classes and access groups with sensitive app data.",
+      "url": "https://mas.owasp.net/MASTG/techniques/ios/MASTG-TECH-0061/"
+    },
+    {
+      "id": "MASTG-TECH-0065",
+      "name": "Reverse Engineering iOS Apps",
+      "category": ["iOS", "Technique", "Static Reversing"],
+      "status": "active",
+      "description": "Analyze Objective-C selectors, Swift metadata and native control flow to reconstruct app behavior while accounting for dynamic dispatch and limited cross-references.",
+      "url": "https://mas.owasp.net/MASTG/techniques/ios/MASTG-TECH-0065/"
+    },
+    {
+      "id": "MASTG-TECH-0068",
+      "name": "Disassembling Native Code",
+      "category": ["iOS", "Technique", "Native Reversing"],
+      "status": "active",
+      "description": "Disassemble iOS Mach-O executables and libraries to inspect functions, imports, Objective-C or Swift bridges and native security-relevant logic.",
+      "url": "https://mas.owasp.net/MASTG/techniques/ios/MASTG-TECH-0068/"
+    },
+    {
+      "id": "MASTG-KNOW-0112",
+      "name": "Emulation-based Dynamic Analysis",
+      "category": ["Generic", "MASVS-RESILIENCE", "Emulation"],
+      "status": "active",
+      "description": "Use controlled emulation to observe packed or anti-analysis code, recover runtime-decrypted behavior and compare emulator results with real execution.",
+      "url": "https://mas.owasp.net/MASTG/knowledge/generic/MASVS-RESILIENCE/MASTG-KNOW-0112/"
+    },
+    {
+      "id": "MASTG-KNOW-0116",
+      "name": "Symbolic Execution",
+      "category": ["Generic", "MASVS-RESILIENCE", "Deobfuscation"],
+      "status": "active",
+      "description": "Apply symbolic execution to opaque predicates, virtualized or flattened control flow and complex input transformations when static or concrete analysis is insufficient.",
+      "url": "https://mas.owasp.net/MASTG/knowledge/generic/MASVS-RESILIENCE/MASTG-KNOW-0116/"
+    }
+  ]
+}

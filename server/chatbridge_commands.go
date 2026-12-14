@@ -174,6 +174,8 @@ func (s *Server) bridgeControl(ctx context.Context, req chatbridge.Request, acti
 	}
 	log.Printf("%s user %s in chat %s: %s task %s", chatBridgeLogTag(req.Kind), req.UserID, req.ChatID, action, t.ID)
 	switch {
+	case action == "pause" && result.CleanupWarning != "":
+		return "Task #" + t.ID + " paused. " + result.CleanupWarning
 	case action == "pause":
 		return "Task #" + t.ID + " paused. Its main agent still answers messages."
 	case result.Queued:

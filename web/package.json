@@ -1,6 +1,6 @@
 {
   "name": "artex-web",
-  "version": "2.2.0",
+  "version": "3.3.0",
   "private": true,
   "scripts": {
     "dev": "next dev",
@@ -23,6 +23,9 @@
     "test:sse": "node --test scripts/sse.test.mjs",
     "test:auth": "node --test scripts/auth.test.mjs",
     "test:navigation": "node --test src/lib/navigation.test.mjs",
+    "test:baseline": "node --test scripts/art-ex-baseline.test.mjs",
+    "test:studio": "node --import ./scripts/register-alias.mjs --test scripts/art-ex-baseline.test.mjs src/components/studio/*.test.mjs",
+    "preview:studio": "NEXT_PUBLIC_MOCK=1 next dev --hostname 127.0.0.1 --port 3717",
     "test:chat-filter": "node --test src/lib/chat-agent-filter.test.mjs",
     "test:openai-compatible": "node --test src/lib/openai-compatible.test.mjs",
     "test:reducers": "node --import ./scripts/register-alias.mjs --test \"src/lib/reducers/*.test.mjs\" \"src/**/_state/*.test.mjs\" src/lib/utils.test.mjs",
@@ -37,7 +40,9 @@
     "test:scroll-to-bottom": "node --import ./scripts/register-alias.mjs --test src/components/scroll-to-bottom-button.test.mjs"
   },
   "lint-staged": {
-    "*.{js,ts,jsx,tsx}": ["biome check --write --no-errors-on-unmatched"]
+    "*.{js,ts,jsx,tsx}": [
+      "biome check --write --no-errors-on-unmatched"
+    ]
   },
   "dependencies": {
     "@antv/g6": "^5.1.1",
@@ -47,6 +52,7 @@
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "cmdk": "^1.1.1",
+    "diff": "8.0.4",
     "geist": "^1.7.2",
     "lucide-react": "^1.22.0",
     "next": "^16.4.6",

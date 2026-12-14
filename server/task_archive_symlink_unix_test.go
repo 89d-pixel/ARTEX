@@ -10,7 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"unicode/utf8"
 
 	pgdb "github.com/Autumn-27/artex/db"
 	"github.com/klauspost/compress/zstd"
@@ -237,12 +239,24 @@ func TestTaskArchivePackageSkipsOutsideSymlinks(t *testing.T) {
 // may hold them (tool output, extracted target data), and refusing them would make
 // the task impossible to archive.
 func TestTaskArchivePackageKeepsNonUTF8Names(t *testing.T) {
+	checkArchiveNames(t, "\xfe-dir", "\xff\xfe.txt")
+}
+
+func TestTaskArchivePackageKeepsUnicodeNames(t *testing.T) {
+	checkArchiveNames(t, "\u6587\u4ef6-dir", "\u7b14\u8bb0.txt")
+}
+
+func checkArchiveNames(t *testing.T, dirname, filename string) {
+	t.Helper()
 	payload, _ := archiveSymlinkFixture(t)
-	dir := filepath.Join(payload, "main", "\xfe-dir")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	dir := filepath.Join(payload, "main", dirname)
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		if errors.Is(err, syscall.EILSEQ) && !utf8.ValidString(dirname) {
+			t.Skipf("filesystem does not support non-UTF-8 filenames: %v", err)
+		}
 		t.Fatal(err)
 	}
-	for _, path := range []string{filepath.Join(payload, "main", "\xff\xfe.txt"), filepath.Join(dir, "inner.txt")} {
+	for _, path := range []string{filepath.Join(payload, "main", filename), filepath.Join(dir, "inner.txt")} {
 		if err := os.WriteFile(path, []byte("body"), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -250,10 +264,10 @@ func TestTaskArchivePackageKeepsNonUTF8Names(t *testing.T) {
 	archivePath := filepath.Join(filepath.Dir(payload), "archive.tar.zst")
 	snapshot := &pgdb.TaskArchiveSnapshot{FormatVersion: pgdb.TaskArchiveFormatVersion, TaskID: 42}
 	if _, _, _, err := writeTaskArchivePackage(archivePath, payload, snapshot); err != nil {
-		t.Fatalf("archive with non-UTF-8 names failed: %v", err)
+		t.Fatalf("archive with names %q and %q failed: %v", dirname, filename, err)
 	}
 	entries := readArchiveEntries(t, archivePath)
-	for _, name := range []string{"main/\xff\xfe.txt", "main/\xfe-dir/inner.txt"} {
+	for _, name := range []string{"main/" + filename, "main/" + dirname + "/inner.txt"} {
 		if entries[name] != "body" {
 			t.Fatalf("entry %q = %q, want body", name, entries[name])
 		}

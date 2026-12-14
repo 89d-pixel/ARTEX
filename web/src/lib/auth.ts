@@ -2,6 +2,8 @@ const TOKEN_KEY = "artex_token";
 const COOKIE_MAX_AGE = 7 * 24 * 60 * 60; // 7 days (seconds)
 
 export interface CurrentUser {
+  /** Present only when this is an actual account name, not a display fallback. */
+  explicitSubject?: boolean;
   id: string;
   name: string;
   username: string;
@@ -58,7 +60,8 @@ export const auth = {
       // base64url → base64
       const payload = JSON.parse(atob(parts[1].replace(/-/g, "+").replace(/_/g, "/")));
       const username: string = payload.sub ?? "ARTEX";
-      return { id: "1", name: username, username, email: "", avatar: "", role: "operator" };
+      const explicitSubject = typeof payload.sub === "string" && Boolean(payload.sub.trim());
+      return { id: "1", name: username, username, email: "", avatar: "", role: "operator", explicitSubject };
     } catch {
       return null;
     }

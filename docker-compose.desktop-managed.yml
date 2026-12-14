@@ -1,0 +1,11 @@
+# Local desktop ownership: start/stop are controlled by the original RevLab app.
+# Volumes persist; closing the app must not be undone by Docker restart policies.
+services:
+  artex:
+    restart: "no"
+    environment:
+      ARTEX_DESKTOP_MANAGED: "1"
+  artex-runner:
+    restart: "no"
+  postgres:
+    restart: "no"

@@ -30,6 +30,7 @@ import { t } from "@/i18n";
 import { api } from "@/lib/api";
 import { formatBytes, formatShortDateTime } from "@/lib/format";
 import type { WorkspaceEntry, WorkspaceFile } from "@/lib/types";
+import { ReviewWorkbench } from "@/components/text-review/review-workbench";
 import { cn } from "@/lib/utils";
 
 import {
@@ -209,7 +210,9 @@ export default function WorkspacePage() {
             </React.Fragment>
           ))}
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <ReviewWorkbench scope="workspace" startCatalog />
+          <ReviewWorkbench scope="workspace" />
           <Button variant="outline" size="sm" onClick={() => dispatch({ type: "mkdirOpenChanged", open: true })}>
             <FolderPlusIcon /> {t("New folder")}
           </Button>
@@ -340,7 +343,7 @@ export default function WorkspacePage() {
                     onValueChange={(mode) => dispatch({ type: "editorModeChanged", mode: mode as WorkspaceEditorMode })}
                     className="min-h-0 flex-1 gap-0"
                   >
-                    <div className="border-b px-3 py-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2">
                       <TabsList>
                         <TabsTrigger value="preview">
                           <EyeIcon /> {t("Preview")}
@@ -349,6 +352,7 @@ export default function WorkspacePage() {
                           <PencilIcon /> {t("Edit")}
                         </TabsTrigger>
                       </TabsList>
+                      <ReviewWorkbench scope="workspace" initial={{ title: edit.file.path, before: edit.file.content ?? "", after: edit.content }} />
                     </div>
                     <TabsContent value="preview" className="flex min-h-0 flex-col">
                       <WorkspaceTextPreview content={edit.content} kind={workspacePreviewKind(edit.file.path)} />

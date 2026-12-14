@@ -869,6 +869,7 @@ export interface SessionTokenUsage {
 export interface BatchControlItem {
   id: string;
   ok: boolean;
+  cleanup_warning?: string;
   status?: string;
   queued?: boolean;
   error?: string;

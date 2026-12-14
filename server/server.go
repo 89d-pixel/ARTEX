@@ -71,6 +71,7 @@ type Server struct {
 	browser                  *sharedBrowser
 	sharedBrowserOn          bool
 	sharedBrowserLockTimeout time.Duration
+	revlab                   *revlabService
 
 	setupMu    sync.Mutex
 	setupToken string // one-time token POST /api/auth/init requires; empty when none is active
@@ -316,7 +317,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 				OperatorLockTimeout: s.sharedBrowserLockTimeout,
 			})
 		}
-		wireAgentAugment(m.pg, s.skillDir, s.hostTools, s.execPriv, s.browser) // wire visible skills/MCP + traffic/orchestration host tools into the agent toolset
+		wireAgentAugment(m.pg, s.skillDir, s.hostTools, s.execPriv, s.browser, s.revlabHostdSyncer(m.dir)) // wire visible skills/MCP + traffic/orchestration host tools into the agent toolset
 		domainReg := s.buildDomainReg()
 		wireTools(m.pg, domainReg)   // built-in tools table: filter per agent + override description/schema + inject defaults
 		seedPrompts(m.pg)            // seed built-in agent default prompt bodies into agent_prompts (only when empty)
@@ -376,6 +377,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	go s.reconcileConcurrency()
 	s.startTaskArchiveWorker()
 	s.wireInterceptReviewer() // LLM fallback approval: commands that hit no interception rule go to the model for judgment
+	s.initRevlab(dataDir)
 	return s
 }
 
@@ -383,10 +385,20 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 // including the side-question checkpoint publisher installed during startup.
 func (s *Server) restoreTaskRuntimes() {
 	m := s.m
+	// A desktop application restart must not silently resume prior analysis jobs.
+	desktopManaged := os.Getenv("ARTEX_DESKTOP_MANAGED") == "1"
 	// reload tasks persisted on disk so the task list survives a restart, and
 	// restore persisted paused state (so a task paused before restart stays paused).
 	for _, t := range m.LoadExisting() {
 		lifecycle := t.lifecycleSnapshot()
+		if desktopManaged && !lifecycle.Paused && !isTerminalStatus(lifecycle.Status) {
+			if err := m.ApplyTaskPause(t.ID); err != nil {
+				log.Printf("[desktop] task %s could not persist startup pause: %v", t.ID, err)
+				s.engine.Pause(t.ID, agent.AbortPausedOnReload)
+				continue
+			}
+			lifecycle = t.lifecycleSnapshot()
+		}
 		// clear stale 'running' intents from a prior crash/restart (no live worker
 		// owns them) so they re-claim instead of spinning forever in the UI.
 		if n, err := t.Store.ResetRunningIntents(); err != nil {
@@ -404,7 +416,7 @@ func (s *Server) restoreTaskRuntimes() {
 		}
 		// Task-level timeout: start a deadline coordinator for every non-terminal task with a timeout, independent of the planner/worker
 		// loop — inactive tasks also get wrapped up on time after a restart (an already-passed deadline runs the wrap-up sequence immediately).
-		if !isTerminalStatus(lifecycle.Status) {
+		if !isTerminalStatus(lifecycle.Status) && !(desktopManaged && lifecycle.Paused) {
 			s.engine.startDeadlineCoordinator(s.ctx, t)
 		}
 	}
@@ -414,7 +426,7 @@ func (s *Server) restoreTaskRuntimes() {
 	// FIFO. Paused loops remain idle; queued tasks are admitted below as slots allow.
 	for _, t := range m.List() {
 		lifecycle := t.lifecycleSnapshot()
-		if !lifecycle.Queued && !isTerminalStatus(lifecycle.Status) {
+		if !desktopManaged && !lifecycle.Queued && !isTerminalStatus(lifecycle.Status) {
 			s.engine.Run(s.ctx, t)
 		}
 	}
@@ -826,6 +838,7 @@ func (s *Server) apiRoutes() *apiMux {
 	mux := newAPIMux()
 	s.registerSideRoutes(mux)
 	s.registerSharedBrowserRoutes(mux)
+	s.registerRevlabRoutes(mux)
 
 	// Auth routes — exempt from JWT check (handled in requireAuth)
 	s.handle(mux, "GET /api/auth/status", perm.Public, s.authStatus)
@@ -2126,9 +2139,10 @@ func (s *Server) updateTaskLLMProfiles(w http.ResponseWriter, r *http.Request) {
 }
 
 var (
-	reURL    = regexp.MustCompile(`https?://[^\s'"]+`)
-	reIPPort = regexp.MustCompile(`\b((?:\d{1,3}\.){3}\d{1,3})(?::(\d{1,5}))?`)
-	reDomain = regexp.MustCompile(`\b((?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,})(?::(\d{1,5}))?`)
+	reURL          = regexp.MustCompile(`https?://[^\s'"]+`)
+	reIPPort       = regexp.MustCompile(`\b((?:\d{1,3}\.){3}\d{1,3})(?::(\d{1,5}))?`)
+	reDomain       = regexp.MustCompile(`\b((?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,})(?::(\d{1,5}))?`)
+	reADBSerialRef = regexp.MustCompile(`(?i)(?:绑定设备\s*[:：]\s*|device[_\s-]?id\s*[:=]\s*|adb(?:\s+connect|\s+-s)\s+)(?:emulator-\d+|(?:\d{1,3}\.){3}\d{1,3}:\d{1,5}|[A-Za-z0-9._:-]+)|\bemulator-\d+\b`)
 )
 
 // trimURLTail drops sentence punctuation that free text puts after a URL
@@ -2165,12 +2179,19 @@ func parseTarget(text string) (scheme, host string, port int, ok bool) {
 			return scheme, host, port, true
 		}
 	}
-	if m := reIPPort.FindStringSubmatch(text); m != nil {
+	// Targetless or RevLab sample-analysis descriptions carry ADB device serials
+	// (e.g. 127.0.0.1:26624), package names, and filenames; unless an explicit
+	// http(s):// URL was supplied above, never guess a web site target from them.
+	if goalTargetlessRE.MatchString(text) || strings.Contains(text, "[RevLab 项目]") {
+		return "", "", 0, false
+	}
+	fallbackText := reADBSerialRef.ReplaceAllString(text, " ")
+	if m := reIPPort.FindStringSubmatch(fallbackText); m != nil {
 		host = m[1]
 		port = portOr(m[2], 80)
 		return schemeForPort(port), host, port, true
 	}
-	if m := reDomain.FindStringSubmatch(text); m != nil {
+	if m := reDomain.FindStringSubmatch(fallbackText); m != nil {
 		host = strings.ToLower(m[1])
 		if m[2] == "" {
 			return "https", host, 443, true

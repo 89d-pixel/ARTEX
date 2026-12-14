@@ -1,0 +1,7 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <instrumentation android:name="io.artex.revlab.fixture.FixtureSuiteRunner"
+        android:targetPackage="io.artex.revlab.fixture" />
+    <!-- Target the test APK itself. Starting the default runner would kill the observed app. -->
+    <instrumentation android:name="io.artex.revlab.fixture.LiveScoreRunner"
+        android:targetPackage="io.artex.revlab.fixture.test" />
+</manifest>

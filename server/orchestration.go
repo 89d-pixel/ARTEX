@@ -607,6 +607,19 @@ func (s *Server) seedOrchestrationTools() {
 			// operator input requests are an executor concern (captcha/OTP walls)
 			bindings = json.RawMessage(`["worker","pentest"]`)
 		}
+		if t.Name() == "revlab_callgraph_analyze_static" ||
+			t.Name() == "revlab_callgraph_summary" ||
+			t.Name() == "revlab_callgraph_search" ||
+			t.Name() == "revlab_node_get" ||
+			t.Name() == "revlab_callgraph_upsert" ||
+			t.Name() == "revlab_callgraph_paths" ||
+			t.Name() == "revlab_research_append" ||
+			t.Name() == "revlab_symbols_query" ||
+			t.Name() == "revlab_struct_upsert" ||
+			t.Name() == "revlab_structs_query" {
+			// revlab callgraph, struct, research & symbol tools are used across chat, planner, and task executors
+			bindings = json.RawMessage(`["auto","planner","worker","pentest"]`)
+		}
 		_ = s.m.PG().SeedTool(t.Name(), t.Description(), schema, bindings)
 	}
 	s.refreshBuiltinToolSchemas()
@@ -617,7 +630,8 @@ func (s *Server) seedOrchestrationTools() {
 	s.seedCompanyScopeRebind()
 	s.seedWorkerReadToolsUnbind()  // list_facts/list_companies/list_worker_traces unbound from worker's defaults (one-time)
 	s.seedWorkerReadbackRebind()   // repairs an old migration's wrong removal: re-binds search_all_worker_traces/get_worker_trace/node_detail back onto worker (one-time)
-	s.seedTaskCredentialBindings() // save/list_task_credential onto worker + pentest (one-time, #3)
+	s.seedTaskCredentialBindings()       // save/list_task_credential onto worker + pentest (one-time, #3)
+	s.seedRevlabWorkbenchToolBindings()  // revlab_callgraph_summary + revlab_struct_upsert/query onto auto/planner/worker/pentest (one-time)
 	s.healListTaskCredentialsSchema()
 	s.seedAutoReportFindingBinding()
 	s.unbindGoalMetDefault()
@@ -1132,6 +1146,31 @@ func (s *Server) seedTaskCredentialBindings() {
 	for _, agentKey := range []string{"worker", "pentest"} {
 		if err := s.m.pg.AddAgentToToolBinding(agentKey, []string{"save_task_credential", "list_task_credentials"}); err != nil {
 			log.Printf("[%s] task-credential default binding failed: %v", agentKey, err)
+			return // flag not set; retried on next startup
+		}
+	}
+	_ = s.m.pg.SetSetting(flag, "true")
+}
+
+// seedRevlabWorkbenchToolBindings binds the RevLab summary & struct tools onto
+// auto, planner, worker, and pentest ONCE (guarded by a settings flag) so
+// existing PostgreSQL databases receive the bindings automatically on restart
+// without overriding explicit user unbinds later.
+func (s *Server) seedRevlabWorkbenchToolBindings() {
+	const flag = "revlab_workbench_tool_bindings_v2"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	keys := []string{
+		"revlab_callgraph_summary",
+		"revlab_callgraph_search",
+		"revlab_node_get",
+		"revlab_struct_upsert",
+		"revlab_structs_query",
+	}
+	for _, agentKey := range []string{"auto", "planner", "worker", "pentest"} {
+		if err := s.m.pg.AddAgentToToolBinding(agentKey, keys); err != nil {
+			log.Printf("[%s] revlab workbench tool binding failed: %v", agentKey, err)
 			return // flag not set; retried on next startup
 		}
 	}

@@ -298,8 +298,14 @@ func TestPermissionMigrationDirectoryChangesDuringWalkAsRoot(t *testing.T) {
 				}
 				return os.WriteFile(late, nil, 0o600)
 			})
-			if (change == "replacement") != (err != nil) {
+			if err != nil {
 				t.Fatalf("migration after %s: %v", change, err)
+			}
+			if change == "replacement" {
+				entries, readErr := os.ReadDir(filepath.Join(f.data, execPermissionCacheDir))
+				if readErr != nil || len(entries) != 0 {
+					t.Fatalf("replacement directory received a completion record: %v %v", entries, readErr)
+				}
 			}
 			if err := cache.share(f.work, DefaultExecGID, func() error {
 				return shareRunDir(f.work, DefaultExecGID)
@@ -349,6 +355,30 @@ func duringPermissionDirectoryWrites(t *testing.T, nested string, migrate func()
 	}
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestPermissionMigrationExpectedOwnershipChangeDoesNotFailAsRoot(t *testing.T) {
+	f, _ := permissionFixture(t)
+	cache, err := openExecPermissionCache(f.data)
+	if err != nil || cache == nil {
+		t.Fatalf("cache: %v %v", cache, err)
+	}
+	defer cache.root.Close()
+	if err := cache.share(f.work, DefaultExecGID, func() error {
+		if err := os.Rename(f.work, f.work+"-old"); err != nil {
+			return err
+		}
+		if err := os.Mkdir(f.work, 0o700); err != nil {
+			return err
+		}
+		return os.Chown(f.work, -1, DefaultExecGID)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(filepath.Join(f.data, execPermissionCacheDir))
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("changed directory identity received a completion record: %v %v", entries, err)
 	}
 }
 
