@@ -385,10 +385,20 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 // including the side-question checkpoint publisher installed during startup.
 func (s *Server) restoreTaskRuntimes() {
 	m := s.m
+	// A desktop application restart must not silently resume prior analysis jobs.
+	desktopManaged := os.Getenv("ARTEX_DESKTOP_MANAGED") == "1"
 	// reload tasks persisted on disk so the task list survives a restart, and
 	// restore persisted paused state (so a task paused before restart stays paused).
 	for _, t := range m.LoadExisting() {
 		lifecycle := t.lifecycleSnapshot()
+		if desktopManaged && !lifecycle.Paused && !isTerminalStatus(lifecycle.Status) {
+			if err := m.ApplyTaskPause(t.ID); err != nil {
+				log.Printf("[desktop] task %s could not persist startup pause: %v", t.ID, err)
+				s.engine.Pause(t.ID, agent.AbortPausedOnReload)
+				continue
+			}
+			lifecycle = t.lifecycleSnapshot()
+		}
 		// clear stale 'running' intents from a prior crash/restart (no live worker
 		// owns them) so they re-claim instead of spinning forever in the UI.
 		if n, err := t.Store.ResetRunningIntents(); err != nil {
@@ -406,7 +416,7 @@ func (s *Server) restoreTaskRuntimes() {
 		}
 		// Task-level timeout: start a deadline coordinator for every non-terminal task with a timeout, independent of the planner/worker
 		// loop — inactive tasks also get wrapped up on time after a restart (an already-passed deadline runs the wrap-up sequence immediately).
-		if !isTerminalStatus(lifecycle.Status) {
+		if !isTerminalStatus(lifecycle.Status) && !(desktopManaged && lifecycle.Paused) {
 			s.engine.startDeadlineCoordinator(s.ctx, t)
 		}
 	}
@@ -416,7 +426,7 @@ func (s *Server) restoreTaskRuntimes() {
 	// FIFO. Paused loops remain idle; queued tasks are admitted below as slots allow.
 	for _, t := range m.List() {
 		lifecycle := t.lifecycleSnapshot()
-		if !lifecycle.Queued && !isTerminalStatus(lifecycle.Status) {
+		if !desktopManaged && !lifecycle.Queued && !isTerminalStatus(lifecycle.Status) {
 			s.engine.Run(s.ctx, t)
 		}
 	}

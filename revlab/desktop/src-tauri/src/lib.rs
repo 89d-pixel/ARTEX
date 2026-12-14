@@ -1,4 +1,6 @@
 mod desktop_ipc;
+mod managed_services;
+pub use managed_services::watchdog as managed_services_watchdog;
 mod review_export;
 #[cfg(target_os = "macos")]
 mod review_window;
@@ -179,6 +181,8 @@ pub struct AppState {
     launcher_url: Mutex<Option<Url>>,
     hostd: Mutex<HostdRuntime>,
     shutting_down: AtomicBool,
+    shutdown_finished: AtomicBool,
+    services: Mutex<Option<std::process::Child>>,
     lifecycle_mu: tauri::async_runtime::Mutex<()>,
     http: reqwest::Client,
 }
@@ -638,7 +642,13 @@ fn terminate_child_sync(pid: u32, child: CommandChild, state: &AppState) {
         let _ = std::process::Command::new("kill")
             .args(["-TERM", &pid.to_string()])
             .status();
-        std::thread::sleep(Duration::from_millis(250));
+        // hostd has a five-second HTTP drain plus debugger cleanup. Do not kill it after 250ms.
+        for _ in 0..80 {
+            if !std::process::Command::new("/bin/kill").args(["-0", &pid.to_string()])
+                .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+                .status().is_ok_and(|s| s.success()) { break; }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
     // CommandChild::kill terminates and reaps the sidecar after the graceful window.
@@ -678,6 +688,44 @@ fn shutdown_hostd_sync(app: &AppHandle) {
         state.push_log("[desktop] shutting down revlab-hostd".to_string());
     }
     stop_hostd_sync(app);
+}
+
+fn request_full_exit(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    if !state.mark_shutting_down() { return; }
+    state.push_log("[desktop] 正在关闭本机服务和容器，请稍候…".into());
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.set_title("ARTEX RevLab — 正在停止服务…");
+    }
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let state = handle.state::<AppState>();
+        let _guard = state.lifecycle_mu.lock().await;
+        let work = handle.clone();
+        let result = tauri::async_runtime::spawn_blocking(move || {
+            stop_hostd_sync(&work);
+            let state = work.state::<AppState>();
+            let mut services = state.services.lock().map_err(|_| "服务状态锁损坏".to_string())?;
+            if let Some(child) = services.as_mut() { managed_services::stop(child)?; }
+            services.take();
+            Ok::<(), String>(())
+        }).await;
+        match result {
+            Ok(Ok(())) => {
+                state.shutdown_finished.store(true, Ordering::SeqCst);
+                handle.exit(0);
+            }
+            failure => {
+                state.push_log(format!("[desktop] 服务未完全退出，应用保留以便重试: {failure:?}"));
+                state.shutting_down.store(false, Ordering::SeqCst);
+                let ui = handle.clone();
+                let _ = handle.run_on_main_thread(move || {
+                    navigate_to_launcher(&ui);
+                    if let Some(w) = ui.get_webview_window("main") { let _ = w.set_title("ARTEX RevLab — 退出未完成，请查看服务日志"); }
+                });
+            }
+        }
+    });
 }
 
 fn update_tray_tooltip(app: &AppHandle, status: &HostdStatus) {
@@ -1176,7 +1224,53 @@ fn toggle_main_window(app: &AppHandle) {
     }
 }
 
-fn navigate_to_workbench(app: &AppHandle, path: Option<&str>) -> Result<String, String> {
+#[derive(Serialize)]
+struct WorkbenchReadiness {
+    server_url: String,
+    api_ready: bool,
+    page_ready: bool,
+}
+
+#[tauri::command]
+async fn workbench_readiness(app: AppHandle) -> Result<WorkbenchReadiness, String> {
+    let state = app.state::<AppState>();
+    if state.is_shutting_down() {
+        return Err("应用正在退出".into());
+    }
+    let base = normalize_server_url(&get_server_url(app.state())?)?;
+    let mut result = WorkbenchReadiness {
+        server_url: base.clone(), api_ready: false, page_ready: false,
+    };
+    // A success status alone could be the login page or an unrelated HTML fallback.
+    let Ok(response) = state.http.get(format!("{base}/api/health")).send().await else {
+        return Ok(result);
+    };
+    if !response.status().is_success() || !response.json::<Value>().await
+        .is_ok_and(|v| v.get("ok").and_then(Value::as_bool) == Some(true)) {
+        return Ok(result);
+    }
+    result.api_ready = true;
+    let Ok(response) = state.http.get(format!("{base}{DEFAULT_WORKBENCH_PATH}"))
+        .header("Accept", "text/html").send().await else {
+        return Ok(result);
+    };
+    result.page_ready = response.status().is_success()
+        && response.url().origin() == Url::parse(&base).map_err(|e| e.to_string())?.origin()
+        && response.headers().get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| s.split(';').next().is_some_and(|ty| ty.trim().eq_ignore_ascii_case("text/html")));
+    Ok(result)
+}
+
+async fn navigate_to_workbench(app: &AppHandle, path: Option<&str>) -> Result<String, String> {
+    let readiness = workbench_readiness(app.clone()).await?;
+    if !readiness.api_ready || !readiness.page_ready {
+        return Err("工作台服务或页面尚未就绪，请稍后重试。".into());
+    }
+    let host = query_hostd_status(app).await;
+    if !host.process_running || !host.healthy {
+        return Err("本机代理尚未就绪，请检查连接状态。".into());
+    }
     let state = app.state::<AppState>();
     let base_url = state
         .config
@@ -1186,6 +1280,9 @@ fn navigate_to_workbench(app: &AppHandle, path: Option<&str>) -> Result<String, 
         .clone();
 
     let normalized = normalize_server_url(&base_url)?;
+    if state.is_shutting_down() || normalized != readiness.server_url {
+        return Err("连接配置已变化或正在退出，请重新检查。".into());
+    }
     let suffix = path.unwrap_or(DEFAULT_WORKBENCH_PATH).trim();
     let full_url = if suffix.is_empty() || suffix == "/" {
         normalized
@@ -1379,8 +1476,19 @@ fn set_server_url(state: State<'_, AppState>, url: String) -> Result<String, Str
 }
 
 #[tauri::command]
-fn open_artex_ui(app: AppHandle, path: Option<String>) -> Result<String, String> {
-    navigate_to_workbench(&app, path.as_deref())
+async fn open_artex_ui(app: AppHandle, path: Option<String>) -> Result<String, String> {
+    navigate_to_workbench(&app, path.as_deref()).await
+}
+
+fn open_workbench_from_menu(app: &AppHandle) {
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(error) = navigate_to_workbench(&handle, None).await {
+            if handle.state::<AppState>().is_shutting_down() { return; }
+            let _ = handle.emit("revlab:navigation-error", error);
+            navigate_to_launcher(&handle);
+        }
+    });
 }
 
 fn install_workbench_menu(app: &tauri::App) -> tauri::Result<()> {
@@ -1409,12 +1517,7 @@ fn install_workbench_menu(app: &tauri::App) -> tauri::Result<()> {
     }
     app.set_menu(menu)?;
     app.on_menu_event(|handle, event| match event.id().as_ref() {
-        "workbench_menu" => {
-            if let Err(error) = navigate_to_workbench(handle, None) {
-                let _ = handle.emit("revlab:navigation-error", error);
-                navigate_to_launcher(handle);
-            }
-        }
+        "workbench_menu" => open_workbench_from_menu(handle),
         "connection_menu" => navigate_to_launcher(handle),
         _ => {}
     });
@@ -1466,12 +1569,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "toggle_window" => toggle_main_window(app),
-            "open_workbench" => {
-                if let Err(err) = navigate_to_workbench(app, None) {
-                    let _ = app.emit("revlab:navigation-error", err);
-                    show_main_window(app);
-                }
-            }
+            "open_workbench" => open_workbench_from_menu(app),
             "restart_hostd" => {
                 let handle = app.clone();
                 tauri::async_runtime::spawn(async move {
@@ -1482,8 +1580,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             }
             "view_probe_status" => navigate_to_launcher(app),
             "quit" => {
-                shutdown_hostd_sync(app);
-                app.exit(0);
+                request_full_exit(app);
             }
             _ => {}
         })
@@ -1526,6 +1623,11 @@ pub fn run() {
                 .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
 
             let initial_url = app.get_webview_window("main").and_then(|w| w.url().ok());
+            let local_server = Url::parse(&config.server_url).ok().is_some_and(|u|
+                matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")));
+            let services = if local_server {
+                managed_services::spawn(&config_dir.join("managed-services.json"))?
+            } else { None };
 
             app.manage(AppState {
                 config: Mutex::new(config),
@@ -1534,6 +1636,8 @@ pub fn run() {
                 launcher_url: Mutex::new(initial_url),
                 hostd: Mutex::new(HostdRuntime::default()),
                 shutting_down: AtomicBool::new(false),
+                shutdown_finished: AtomicBool::new(false),
+                services: Mutex::new(services),
                 lifecycle_mu: tauri::async_runtime::Mutex::new(()),
                 http,
             });
@@ -1542,39 +1646,6 @@ pub fn run() {
             review_window::install(app)?;
             setup_tray(app)?;
             install_workbench_menu(app)?;
-            // Only leave the launcher after the configured backend has responded.
-            // A failed probe leaves connection controls and a retry path visible.
-            let probe_handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                let state = probe_handle.state::<AppState>();
-                let url = state.config.lock().ok().map(|cfg| cfg.server_url.clone());
-                if let Some(base) = url.and_then(|u| normalize_server_url(&u).ok()) {
-                    let ok = state
-                        .http
-                        .get(format!("{base}/api/health"))
-                        .send()
-                        .await
-                        .is_ok_and(|r| r.status().is_success());
-                    if ok {
-                        let handle = probe_handle.clone();
-                        let _ = probe_handle.run_on_main_thread(move || {
-                            let state = handle.state::<AppState>();
-                            let launcher = state.launcher_url.lock().ok().and_then(|u| u.clone());
-                            let current =
-                                handle.get_webview_window("main").and_then(|w| w.url().ok());
-                            if current.is_some() && current == launcher {
-                                let _ = navigate_to_workbench(&handle, None);
-                            }
-                        });
-                    } else {
-                        let _ = probe_handle.emit(
-                            "revlab:navigation-error",
-                            "ARTEX 服务未就绪，请检查连接地址后重试",
-                        );
-                    }
-                }
-            });
-
             // Auto-spawn embedded revlab-hostd sidecar on desktop startup (serialized).
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -1604,12 +1675,7 @@ pub fn run() {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == "main" {
                     api.prevent_close();
-                    let _ = window.hide();
-                    let state = window.app_handle().state::<AppState>();
-                    state.push_log(
-                        "[desktop] 主窗口已最小化至系统托盘，revlab-hostd 继续在后台运行"
-                            .to_string(),
-                    );
+                    request_full_exit(window.app_handle());
                 }
             }
         })
@@ -1621,6 +1687,7 @@ pub fn run() {
             set_hostd_config,
             get_server_url,
             set_server_url,
+            workbench_readiness,
             open_artex_ui,
             review_export::save_review_text,
             #[cfg(target_os = "macos")]
@@ -1634,6 +1701,12 @@ pub fn run() {
         .expect("error while building ARTEX RevLab desktop application");
 
     app.run(|app_handle, event| match event {
+        RunEvent::ExitRequested { api, .. } => {
+            if !app_handle.state::<AppState>().shutdown_finished.load(Ordering::SeqCst) {
+                api.prevent_exit();
+                request_full_exit(app_handle);
+            }
+        }
         RunEvent::Exit => {
             shutdown_hostd_sync(app_handle);
         }

@@ -4,9 +4,11 @@ import * as React from "react";
 
 import {
   ArrowRightIcon,
+  ExternalLinkIcon,
   FolderOpenIcon,
   Loader2Icon,
   PackageSearchIcon,
+  RefreshCwIcon,
   SearchIcon,
   SmartphoneIcon,
   SparklesIcon,
@@ -30,6 +32,8 @@ import { Input } from "@/components/ui/input";
 import { t } from "@/i18n";
 import { cn } from "@/lib/utils";
 
+import { getTargetDeleteCheck } from "./api";
+import { blocksDelete, confirmedDetachIds, type DeleteCheck, runWorkspace } from "./delete-utils";
 import { deviceKey, present, targetLabel } from "./device-meta";
 import type { RevlabDevice, RevlabTarget } from "./types";
 
@@ -60,9 +64,7 @@ const PLATFORM_DISPLAY: Record<string, string> = {
 function platformFilterLabel(group: string): string {
   if (group === "all") return t("All");
   if (PLATFORM_DISPLAY[group]) return PLATFORM_DISPLAY[group];
-  return group
-    .replace(/[_-]+/g, " ")
-    .replace(/\b\w/g, (ch) => ch.toUpperCase());
+  return group.replace(/[_-]+/g, " ").replace(/\b\w/g, (ch) => ch.toUpperCase());
 }
 
 /** Bucket for the platform filter; keeps Linux, macOS, Firmware, Windows, Android, iOS distinct. */
@@ -94,9 +96,20 @@ export function shortSha(sha256: string | undefined): string {
   return sha256 ? sha256.slice(0, 12) : "—";
 }
 
-export type ProjectAiState = "running" | "done" | "idle";
+export type ProjectAiState =
+  | "running"
+  | "done"
+  | "idle"
+  | "paused"
+  | "queued"
+  | "created"
+  | "blocked"
+  | "failed"
+  | "timeout"
+  | "cancelled"
+  | "unknown";
 
-const RUNNING_STATUSES = new Set(["running", "queued"]);
+const RUNNING_STATUSES = new Set(["running"]);
 
 export function isRunningTaskStatus(status: string | undefined): boolean {
   return !!status && RUNNING_STATUSES.has(status);
@@ -108,8 +121,33 @@ export function projectTaskCount(p: Pick<RevlabTarget, "task_ids" | "task_id">):
 }
 
 export function projectAiState(p: RevlabTarget): ProjectAiState {
-  if (isRunningTaskStatus(p.active_task_status)) return "running";
-  return projectTaskCount(p) > 0 || present(p.active_task_status) ? "done" : "idle";
+  const status = p.active_task_status?.trim().toLowerCase();
+  switch (status) {
+    case "running":
+    case "queued":
+    case "paused":
+    case "created":
+    case "blocked":
+      return status;
+    case "done":
+    case "completed":
+    case "finished":
+    case "succeeded":
+      return "done";
+    case "error":
+    case "failed":
+      return "failed";
+    case "timeout":
+    case "timed_out":
+      return "timeout";
+    case "cancelled":
+    case "canceled":
+    case "stopped":
+    case "aborted":
+      return "cancelled";
+    default:
+      return projectTaskCount(p) || status ? "unknown" : "idle";
+  }
 }
 
 export function ProjectAiBadge({ state, className }: { state: ProjectAiState; className?: string }) {
@@ -121,6 +159,23 @@ export function ProjectAiBadge({ state, className }: { state: ProjectAiState; cl
       >
         <PulseDot />
         {t("AI analysing")}
+      </Badge>
+    );
+  }
+  if (state !== "done" && state !== "idle") {
+    const labels = {
+      paused: t("Paused"),
+      queued: t("Queued"),
+      created: t("Created"),
+      blocked: t("Blocked"),
+      failed: t("Failed"),
+      timeout: t("Timeout"),
+      cancelled: t("Cancelled"),
+      unknown: t("Unknown"),
+    };
+    return (
+      <Badge variant="outline" className={className}>
+        {labels[state]}
       </Badge>
     );
   }
@@ -163,51 +218,157 @@ function matchesQuery(p: RevlabTarget, q: string): boolean {
   return hay.includes(q);
 }
 
-/** Confirmation before deleting a project; stays open with a spinner until the server answers. */
-export function DeleteProjectDialog({
-  project,
-  onOpenChange,
-  onConfirm,
-}: {
-  project: RevlabTarget | null;
+type DeleteProps = {
   onOpenChange: (open: boolean) => void;
-  onConfirm: (project: RevlabTarget) => Promise<void>;
-}) {
+  onConfirm: (project: RevlabTarget, detachIds: readonly string[]) => Promise<void>;
+};
+
+export function DeleteProjectDialog({ project, ...props }: DeleteProps & { project: RevlabTarget | null }) {
+  return project ? <DeleteConfirmation key={project.id} project={project} {...props} /> : null;
+}
+
+function DeleteConfirmation({ project, onOpenChange, onConfirm }: DeleteProps & { project: RevlabTarget }) {
   const [busy, setBusy] = React.useState(false);
+  const [check, setCheck] = React.useState<DeleteCheck | null>(null);
+  const [checked, setChecked] = React.useState(false);
+  const [failed, setFailed] = React.useState(false);
+  const [revision, setRevision] = React.useState(0);
+  const refresh = () => {
+    setCheck(null);
+    setChecked(false);
+    setFailed(false);
+    setRevision((n) => n + 1);
+  };
+  // biome-ignore lint/correctness/useExhaustiveDependencies: revision explicitly revalidates the delete impact.
+  React.useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    getTargetDeleteCheck(project.id, signal).then(
+      (impact) => {
+        if (!signal.aborted) setCheck(impact);
+      },
+      () => {
+        if (!signal.aborted) setFailed(true);
+      },
+    );
+    return () => controller.abort();
+  }, [project.id, revision]);
+  const detachIds = confirmedDetachIds(check, checked);
+  const loading = !check && !failed;
   return (
-    <AlertDialog open={!!project} onOpenChange={(open) => !busy && onOpenChange(open)}>
-      <AlertDialogContent>
+    <AlertDialog open onOpenChange={(open) => !busy && onOpenChange(open)}>
+      <AlertDialogContent className="max-h-[90dvh] overflow-y-auto">
         <AlertDialogHeader>
           <AlertDialogTitle>{t("Delete project?")}</AlertDialogTitle>
-          <AlertDialogDescription>
-            {project
-              ? t(
-                  "“{name}” (sha256 {sha}) will be removed together with its stored sample and call-graph data (nodes, edges, feature flows). Linked AI tasks are kept. This cannot be undone.",
-                  { name: targetLabel(project), sha: shortSha(project.sha256) },
-                )
-              : ""}
+          <AlertDialogDescription className="break-words">
+            {t(
+              "Deleting “{name}” ({sha}) permanently removes its analysis data and any unshared upload. Tasks and business projects are kept.",
+              {
+                name: targetLabel(project),
+                sha: shortSha(project.sha256),
+              },
+            )}
           </AlertDialogDescription>
         </AlertDialogHeader>
+        <div className="min-w-0 space-y-3 text-sm [overflow-wrap:anywhere]" aria-live="polite">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-medium">{t("Deletion impact")}</span>
+            <Button variant="ghost" size="sm" disabled={busy || loading} onClick={refresh}>
+              {loading ? <Loader2Icon className="animate-spin" /> : <RefreshCwIcon />}
+              {t("Refresh")}
+            </Button>
+          </div>
+          {failed && (
+            <p role="alert" className="text-destructive">
+              {t("Could not verify references. Refresh before deleting.")}
+            </p>
+          )}
+          {check && (
+            <>
+              <p className="text-muted-foreground">
+                {t("Business projects: {projects} · Tasks: {tasks} · Active runs: {runs}", {
+                  projects: check.projects.length,
+                  tasks: check.tasks.length,
+                  runs: check.active_runs.length,
+                })}
+              </p>
+              {check.projects.length > 0 && (
+                <ul className="list-inside list-disc">
+                  {check.projects.map((p) => (
+                    <li key={p.id}>
+                      {p.name} <span className="text-muted-foreground">({p.id})</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {(!check.can_delete || check.active_runs.length > 0 || check.tasks.some(blocksDelete)) && (
+                <p className="text-destructive">{t("Finish or stop active tasks and runs, then refresh.")}</p>
+              )}
+              {check.tasks.map((task) => (
+                <div key={task.id} className="flex items-center justify-between gap-2">
+                  <span>
+                    #{task.id} · {task.status}
+                  </span>
+                  {blocksDelete(task) && (
+                    <a
+                      className="inline-flex items-center gap-1 underline"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      href={`/function/tasks/detail?id=${encodeURIComponent(task.id)}`}
+                    >
+                      {t("Open task")} <ExternalLinkIcon className="size-3 shrink-0" />
+                    </a>
+                  )}
+                </div>
+              ))}
+              {check.active_runs.map((run) => (
+                <div key={run.id} className="flex items-center justify-between gap-2">
+                  <span>
+                    {[run.id, run.state, run.analysis_mode, run.research_line_id].filter(Boolean).join(" · ")}
+                  </span>
+                  <a
+                    className="inline-flex items-center gap-1 underline"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    href={runWorkspace(project.id, run)}
+                  >
+                    {t("Manage runs")} <ExternalLinkIcon className="size-3 shrink-0" />
+                  </a>
+                </div>
+              ))}
+              {check.requires_detach_confirmation && (
+                <label className="flex items-start gap-2 font-medium">
+                  <input
+                    className="mt-1"
+                    type="checkbox"
+                    disabled={busy || !check.can_delete}
+                    checked={checked}
+                    onChange={(event) => setChecked(event.target.checked)}
+                  />
+                  {t("Detach from the listed business projects and delete this target.")}
+                </label>
+              )}
+            </>
+          )}
+        </div>
         <AlertDialogFooter>
           <AlertDialogCancel disabled={busy}>{t("Cancel")}</AlertDialogCancel>
           <AlertDialogAction
             variant="destructive"
-            disabled={busy}
+            disabled={busy || !detachIds}
             onClick={(e) => {
               // Keep the dialog up until the delete settles so a failure is visible in context.
               e.preventDefault();
-              if (!project) return;
+              if (busy || !detachIds) return;
               setBusy(true);
-              onConfirm(project)
+              onConfirm(project, detachIds)
                 .then(() => onOpenChange(false))
-                .catch(() => {
-                  /* the caller toasts the error; leave the dialog open for a retry */
-                })
+                .catch(refresh)
                 .finally(() => setBusy(false));
             }}
           >
             {busy ? <Loader2Icon className="animate-spin" /> : <Trash2Icon />}
-            {t("Delete project")}
+            {check?.requires_detach_confirmation ? t("Detach and delete") : t("Delete project")}
           </AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>
@@ -225,7 +386,7 @@ interface ProjectListProps {
   onOpen: (project: RevlabTarget) => void;
   onLaunchTask: (project: RevlabTarget) => void;
   /** Resolves once the server deleted it; rejects (after toasting) on failure. */
-  onDelete: (project: RevlabTarget) => Promise<void>;
+  onDelete: DeleteProps["onConfirm"];
   onNewFromDevice: () => void;
   onUpload: () => void;
 }

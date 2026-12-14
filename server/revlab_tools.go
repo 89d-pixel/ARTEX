@@ -688,6 +688,52 @@ func revlabResearchAppendProject(ctx context.Context, st *revlabstore.Store, tar
 	return projectID, nil
 }
 
+// Only server-attached task context can select a stored scope. An explicitly
+// unscoped task must stay unscoped even when a single business project exists.
+func revlabResearchWriteScope(ctx context.Context, st *revlabstore.Store, targetID string, raw json.RawMessage) (string, string, error) {
+	taskID, _ := revlabResolveTaskContext(ctx, 0, nil)
+	if taskID > 0 {
+		links, err := st.ListEntities(ctx, targetID, revlabstore.ProjectTaskEntityKind)
+		if err != nil {
+			return "", "", err
+		}
+		for _, link := range links {
+			if link.TargetID != targetID || link.Kind != revlabstore.ProjectTaskEntityKind || link.Name != fmt.Sprint(taskID) {
+				continue
+			}
+			project, projectOK := link.Attrs["project_id"].(string)
+			mode, modeOK := link.Attrs["analysis_mode"].(string)
+			line, lineOK := link.Attrs["research_line_id"].(string)
+			if !projectOK || !modeOK || !lineOK || (mode != "feature" && mode != "full") || (mode == "feature") != (line != "") {
+				return "", "", errors.New("missing or inconsistent stored research scope")
+			}
+			if raw != nil {
+				requested, err := revlabResearchAppendProject(ctx, st, targetID, raw)
+				if err != nil || requested != project {
+					return "", "", errors.New("project_id conflicts with task scope")
+				}
+			}
+			if line != "" {
+				record, ok, err := st.GetResearchLineByScope(ctx, targetID, project, line)
+				if err != nil {
+					return "", "", err
+				}
+				if !ok || record.ID != line || record.ProjectID != project || record.TargetID != targetID || record.Status != "active" {
+					return "", "", errors.New("bound research line is unavailable")
+				}
+			}
+			return project, line, nil
+		}
+		// Unlinked legacy task context is not authority to write into a project.
+		if raw != nil {
+			return "", "", errors.New("project_id requires a stored task association")
+		}
+		return "", "", nil
+	}
+	project, err := revlabResearchAppendProject(ctx, st, targetID, raw)
+	return project, "", err
+}
+
 func (s *Server) toolRevlabResearchAppend() actool.CoreTool {
 	return wrTool("revlab_research_append",
 		"Append a verified fact, hypothesis, conflict, todo or checkpoint with evidence sources into a RevLab target's server-persisted research line.\n"+
@@ -765,7 +811,7 @@ func (s *Server) toolRevlabResearchAppend() actool.CoreTool {
 			if lineTitle == "" {
 				lineTitle = "主线"
 			}
-			projectID, err := revlabResearchAppendProject(ctx, st, targetID, a.ProjectID)
+			projectID, lineID, err := revlabResearchWriteScope(ctx, st, targetID, a.ProjectID)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
@@ -774,15 +820,18 @@ func (s *Server) toolRevlabResearchAppend() actool.CoreTool {
 					return actool.Errorf(err.Error()), nil
 				}
 			}
-			lines, err := st.ListResearchLinesByScope(ctx, targetID, projectID)
-			if err != nil {
-				return actool.Errorf(err.Error()), nil
-			}
-			lineID := ""
-			for _, l := range lines {
-				if l.ProjectID == projectID && l.Title == lineTitle {
-					lineID = l.ID
-					break
+			if lineID == "" {
+				lines, err := st.ListResearchLinesByScope(ctx, targetID, projectID)
+				if err != nil {
+					return actool.Errorf(err.Error()), nil
+				}
+				for _, l := range lines {
+					if l.ProjectID == projectID && l.TargetID == targetID && l.Title == lineTitle && l.Status == "active" {
+						if lineID != "" {
+							return actool.Errorf("ambiguous research line title"), nil
+						}
+						lineID = l.ID
+					}
 				}
 			}
 			if lineID == "" {

@@ -1,6 +1,6 @@
 [package]
 name = "artex-revlab-desktop"
-version = "3.0.0"
+version = "3.3.0"
 description = "ARTEX RevLab cross-platform desktop shell with embedded revlab-hostd sidecar"
 authors = ["ARTEX Contributors"]
 edition = "2021"

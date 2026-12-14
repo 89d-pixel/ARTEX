@@ -618,12 +618,14 @@ func (e probeEnv) probeUnidbg(extraDirs ...string) string {
 
 // limitedBuffer caps buffered subprocess output so runaway tools cannot OOM hostd.
 type limitedBuffer struct {
+	total     int64
 	buf       bytes.Buffer
 	limit     int
 	truncated bool
 }
 
 func (l *limitedBuffer) Write(p []byte) (int, error) {
+	l.total += int64(len(p))
 	if l.limit <= 0 {
 		return len(p), nil
 	}
@@ -699,6 +701,12 @@ func runCommand(ctx context.Context, req ToolExecRequest) (ToolExecResult, error
 	var stdout, stderr limitedBuffer
 	stdout.limit = maxCommandOutputBytes
 	stderr.limit = maxCommandOutputBytes
+	if req.StdoutLimit > 0 {
+		stdout.limit = req.StdoutLimit
+	}
+	if req.StderrLimit > 0 {
+		stderr.limit = req.StderrLimit
+	}
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
@@ -707,8 +715,9 @@ func runCommand(ctx context.Context, req ToolExecRequest) (ToolExecResult, error
 	dur := time.Since(start).Milliseconds()
 
 	res := ToolExecResult{
-		Stdout:     stdout.buf.String(),
-		Stderr:     stderr.buf.String(),
+		Stdout:      boundedUTF8(stdout.buf.String(), stdout.limit),
+		Stderr:      boundedUTF8(stderr.buf.String(), stderr.limit),
+		StdoutBytes: stdout.total, StderrBytes: stderr.total, StdoutTruncated: stdout.truncated, StderrTruncated: stderr.truncated,
 		DurationMs: dur,
 		Truncated:  stdout.truncated || stderr.truncated,
 	}

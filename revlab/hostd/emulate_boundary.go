@@ -52,6 +52,7 @@ type EmulateBoundaryCase struct {
 
 // EmulateBoundaryResponse is returned by POST /v1/emulate/boundary.
 type EmulateBoundaryResponse struct {
+	ExecutionPlane      string                `json:"execution_plane"`
 	OK                  bool                  `json:"ok"`
 	Arch                string                `json:"arch"`
 	CodeSize            int                   `json:"code_size"`
@@ -222,10 +223,11 @@ func (s *Server) handleEmulateBoundary(w http.ResponseWriter, r *http.Request) {
 	pyPath := s.resolveUnicornPython()
 	if pyPath == "" {
 		writeJSON(w, http.StatusServiceUnavailable, EmulateBoundaryResponse{
-			OK:    false,
-			Arch:  arch,
-			Cases: []EmulateBoundaryCase{},
-			Error: "host Python with unicorn module not detected; install unicorn in host Python or set REVLAB_PYTHON",
+			ExecutionPlane: "emulated",
+			OK:             false,
+			Arch:           arch,
+			Cases:          []EmulateBoundaryCase{},
+			Error:          "host Python with unicorn module not detected; install unicorn in host Python or set REVLAB_PYTHON",
 		})
 		return
 	}
@@ -289,12 +291,13 @@ func (s *Server) handleEmulateBoundary(w http.ResponseWriter, r *http.Request) {
 			status = http.StatusGatewayTimeout
 		}
 		writeJSON(w, status, EmulateBoundaryResponse{
-			OK:         false,
-			Arch:       arch,
-			CodeSize:   len(codeHex) / 2,
-			Cases:      []EmulateBoundaryCase{},
-			DurationMs: durMs,
-			Error:      fmt.Sprintf("unicorn boundary execution failed: %v (%s)", runErr, firstLine(res.Stderr, res.Stdout)),
+			ExecutionPlane: "emulated",
+			OK:             false,
+			Arch:           arch,
+			CodeSize:       len(codeHex) / 2,
+			Cases:          []EmulateBoundaryCase{},
+			DurationMs:     durMs,
+			Error:          fmt.Sprintf("unicorn boundary execution failed: %v (%s)", runErr, firstLine(res.Stderr, res.Stdout)),
 		})
 		return
 	}
@@ -312,24 +315,26 @@ func (s *Server) handleEmulateBoundary(w http.ResponseWriter, r *http.Request) {
 				status = http.StatusBadRequest
 			}
 			writeJSON(w, status, EmulateBoundaryResponse{
-				OK:         false,
-				Arch:       arch,
-				CodeSize:   len(codeHex) / 2,
-				Cases:      []EmulateBoundaryCase{},
-				DurationMs: durMs,
-				ErrorCode:  structured.ErrorCode,
-				Error:      structured.Error,
-				Details:    structured.Details,
+				ExecutionPlane: "emulated",
+				OK:             false,
+				Arch:           arch,
+				CodeSize:       len(codeHex) / 2,
+				Cases:          []EmulateBoundaryCase{},
+				DurationMs:     durMs,
+				ErrorCode:      structured.ErrorCode,
+				Error:          structured.Error,
+				Details:        structured.Details,
 			})
 			return
 		}
 		writeJSON(w, http.StatusBadGateway, EmulateBoundaryResponse{
-			OK:         false,
-			Arch:       arch,
-			CodeSize:   len(codeHex) / 2,
-			Cases:      []EmulateBoundaryCase{},
-			DurationMs: durMs,
-			Error:      fmt.Sprintf("unicorn runner exited %d: %s", res.ExitCode, firstLine(res.Stderr, res.Stdout)),
+			ExecutionPlane: "emulated",
+			OK:             false,
+			Arch:           arch,
+			CodeSize:       len(codeHex) / 2,
+			Cases:          []EmulateBoundaryCase{},
+			DurationMs:     durMs,
+			Error:          fmt.Sprintf("unicorn runner exited %d: %s", res.ExitCode, firstLine(res.Stderr, res.Stdout)),
 		})
 		return
 	}
@@ -337,18 +342,20 @@ func (s *Server) handleEmulateBoundary(w http.ResponseWriter, r *http.Request) {
 	var parsed EmulateBoundaryResponse
 	if err := json.Unmarshal([]byte(strings.TrimSpace(res.Stdout)), &parsed); err != nil {
 		writeJSON(w, http.StatusBadGateway, EmulateBoundaryResponse{
-			OK:         false,
-			Arch:       arch,
-			CodeSize:   len(codeHex) / 2,
-			Cases:      []EmulateBoundaryCase{},
-			DurationMs: durMs,
-			Error:      "parse unicorn output JSON: " + err.Error(),
+			ExecutionPlane: "emulated",
+			OK:             false,
+			Arch:           arch,
+			CodeSize:       len(codeHex) / 2,
+			Cases:          []EmulateBoundaryCase{},
+			DurationMs:     durMs,
+			Error:          "parse unicorn output JSON: " + err.Error(),
 		})
 		return
 	}
 	if parsed.Cases == nil {
 		parsed.Cases = []EmulateBoundaryCase{}
 	}
+	parsed.ExecutionPlane = "emulated"
 	parsed.DurationMs = durMs
 	writeJSON(w, http.StatusOK, parsed)
 }

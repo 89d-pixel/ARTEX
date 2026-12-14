@@ -1,8 +1,6 @@
 "use client";
 "use no memo";
 
-import { summarizeDetails } from "./detail-availability";
-import {presentTrace,traceHasBody,rawNodeIdentity,type TracePresentation} from "./trace-presentation";
 import * as React from "react";
 
 import {
@@ -27,6 +25,10 @@ import {
   useNodesState,
   useReactFlow,
 } from "@xyflow/react";
+
+import { summarizeDetails } from "./detail-availability";
+import { useRuntimeSession } from "./runtime-session-context";
+import { presentTrace, rawNodeIdentity, type TracePresentation, traceHasBody } from "./trace-presentation";
 import "@xyflow/react/dist/style.css";
 
 import type { Graph as G6Graph, GraphOptions as G6GraphOptions } from "@antv/g6";
@@ -117,11 +119,7 @@ import {
   openTargetEventsStream,
   runDynamicTrace,
 } from "./api";
-import {
-  isNodeDynamicallyVerified,
-  normalizeDetectedTechniques,
-  graphPanelCoverage,
-} from "./contract-utils";
+import { graphPanelCoverage, isNodeDynamicallyVerified, normalizeDetectedTechniques } from "./contract-utils";
 import { isAndroidTarget, isMobileTarget, targetLabel } from "./device-meta";
 import { FlowOutlineRail, FlowPicker } from "./flow-picker";
 import { LaunchTaskDialog, type LaunchTaskRequest, requestLaunchTask } from "./launch-task-dialog";
@@ -376,7 +374,11 @@ function langMeta(lang: CallGraphLang | string | undefined): LangMeta {
   if (known) return known;
   const pal = DYNAMIC_PALETTE[stableHash(key) % DYNAMIC_PALETTE.length];
   const label = humanizeToken(raw);
-  const short = raw.replace(/[^a-zA-Z0-9#+]/g, "").slice(0, 2).toUpperCase() || label.slice(0, 2).toUpperCase();
+  const short =
+    raw
+      .replace(/[^a-zA-Z0-9#+]/g, "")
+      .slice(0, 2)
+      .toUpperCase() || label.slice(0, 2).toUpperCase();
   return { label, short, hex: pal.hex, chip: pal.chip };
 }
 
@@ -549,39 +551,37 @@ const DEFAULT_SWIMLANES_FOR_LENS: Record<RevlabTopicLens, string[]> = {
   "security-audit": ["attack_surface", "auth_boundary", "server_rpc", "privilege_native", "high_risk_sink"],
 };
 
-const LENS_ACCENT: Record<
-  RevlabTopicLens,
-  { hex: string; ring: string; dot: string; chip: string; g6State: string }
-> = {
-  "feature-trace": {
-    hex: "#6366f1",
-    ring: "",
-    dot: "bg-indigo-500",
-    chip: "border-indigo-500/35 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300",
-    g6State: "",
-  },
-  "decision-flow": {
-    hex: "#7c3aed",
-    ring: "border-violet-500 shadow-md shadow-violet-500/15",
-    dot: "bg-violet-500",
-    chip: "border-violet-500/40 bg-violet-500/12 text-violet-700 dark:text-violet-300",
-    g6State: "lens_decision",
-  },
-  "protection-map": {
-    hex: "#f59e0b",
-    ring: "border-amber-500 shadow-md shadow-amber-500/15",
-    dot: "bg-amber-500",
-    chip: "border-amber-500/40 bg-amber-500/12 text-amber-700 dark:text-amber-300",
-    g6State: "lens_protection",
-  },
-  "security-audit": {
-    hex: "#0284c7",
-    ring: "border-sky-500 shadow-md shadow-sky-500/15",
-    dot: "bg-sky-500",
-    chip: "border-sky-500/40 bg-sky-500/12 text-sky-700 dark:text-sky-300",
-    g6State: "lens_security",
-  },
-};
+const LENS_ACCENT: Record<RevlabTopicLens, { hex: string; ring: string; dot: string; chip: string; g6State: string }> =
+  {
+    "feature-trace": {
+      hex: "#6366f1",
+      ring: "",
+      dot: "bg-indigo-500",
+      chip: "border-indigo-500/35 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300",
+      g6State: "",
+    },
+    "decision-flow": {
+      hex: "#7c3aed",
+      ring: "border-violet-500 shadow-md shadow-violet-500/15",
+      dot: "bg-violet-500",
+      chip: "border-violet-500/40 bg-violet-500/12 text-violet-700 dark:text-violet-300",
+      g6State: "lens_decision",
+    },
+    "protection-map": {
+      hex: "#f59e0b",
+      ring: "border-amber-500 shadow-md shadow-amber-500/15",
+      dot: "bg-amber-500",
+      chip: "border-amber-500/40 bg-amber-500/12 text-amber-700 dark:text-amber-300",
+      g6State: "lens_protection",
+    },
+    "security-audit": {
+      hex: "#0284c7",
+      ring: "border-sky-500 shadow-md shadow-sky-500/15",
+      dot: "bg-sky-500",
+      chip: "border-sky-500/40 bg-sky-500/12 text-sky-700 dark:text-sky-300",
+      g6State: "lens_security",
+    },
+  };
 
 function topicLensLabel(lens: RevlabTopicLens): string {
   switch (lens) {
@@ -613,9 +613,7 @@ const PROTECTION_DIMENSIONS: ProtectionDimMeta[] = [
   { category: "risk_reporting", zh: "风控上报", en: "Risk Reporting", icon: RadioIcon },
 ];
 
-const PROTECTION_DIM_MAP = new Map<string, ProtectionDimMeta>(
-  PROTECTION_DIMENSIONS.map((d) => [d.category, d]),
-);
+const PROTECTION_DIM_MAP = new Map<string, ProtectionDimMeta>(PROTECTION_DIMENSIONS.map((d) => [d.category, d]));
 
 function protectionIconFor(groupOrId: string): Icon {
   const direct = PROTECTION_DIM_MAP.get(groupOrId);
@@ -1030,7 +1028,10 @@ function formatGapTexts(
       key = "permission_restricted";
     } else if (/^Subgraph expansion around .+ was truncated/i.test(raw) || gap.reason === "truncated") {
       key = "subgraph_truncated";
-    } else if (/^Bridge\/boundary node .+ has static edges but zero runtime/i.test(raw) || gap.reason === "unobserved") {
+    } else if (
+      /^Bridge\/boundary node .+ has static edges but zero runtime/i.test(raw) ||
+      gap.reason === "unobserved"
+    ) {
       key = "unobserved_bridge";
     } else if (gap.reason === "native_boundary") {
       key = "native_boundary";
@@ -1105,9 +1106,7 @@ function formatGapTexts(
         return {
           summary: `节点 ${source || gap.anchor_node_id} 存在分析断点（${gapReasonLabel(gap.reason)}），当前静态/动态证据尚不完整。`,
           action:
-            rawAction && hasCJK(rawAction)
-              ? rawAction
-              : "建议结合动态 Hook 追踪或反编译检查该节点上下文以补全调用链。",
+            rawAction && hasCJK(rawAction) ? rawAction : "建议结合动态 Hook 追踪或反编译检查该节点上下文以补全调用链。",
           rawTechnical: [rawSummary, rawAction].filter(Boolean).join("\n"),
         };
       }
@@ -1220,11 +1219,7 @@ function computeResearchMatchedNodeIds(
   const matched = new Set<string>();
   if (!activeLine || nodes.length === 0) return matched;
   const entries = activeLineEntries ?? activeLine.entries ?? [];
-  const corpus = [
-    activeLine.title,
-    activeLine.summary ?? "",
-    ...entries.flatMap((e) => [e.title, e.body, e.source]),
-  ]
+  const corpus = [activeLine.title, activeLine.summary ?? "", ...entries.flatMap((e) => [e.title, e.body, e.source])]
     .filter(Boolean)
     .join("\n")
     .toLowerCase();
@@ -1366,7 +1361,9 @@ function displayName(n: CallGraphNode): string {
 }
 
 /** One-line raw identity: libcore.so!sub_1A2B, com.x.Y.sign, or a bare address. */
-function rawSignature(n:CallGraphNode):string{return rawNodeIdentity(n)}
+function rawSignature(n: CallGraphNode): string {
+  return rawNodeIdentity(n);
+}
 
 // Package / module bucket used for clustering. Native methods cluster by .so /
 // dylib module; JVM methods by package; anything else by symbol prefix.
@@ -1933,7 +1930,7 @@ function isNoiseNode(n: CallGraphNode): boolean {
   const origin = n.origin?.trim().toLowerCase();
   if (!origin || !NOISE_ORIGINS.has(origin)) return false;
   // Preserve boundary sinks, entries, bridges, and nodes carrying explicit behaviors.
-  if (n.layer === "sink" || n.is_entry || n.is_jni_bridge || Boolean(n.behavior?.trim())) return false;
+  if (n.layer === "sink" || n.is_entry || n.is_jni_bridge || n.behavior?.trim()) return false;
   return true;
 }
 
@@ -2025,12 +2022,8 @@ function buildViewModel(
       hits: members.reduce((a, m) => a + m.hit_count, 0),
       dynamicMembers: members.filter((m) => m.hit_count > 0).length,
       jniMembers: members.filter((m) => m.is_jni_bridge).length,
-      lensHitCount: opts.lensHighlightedIds
-        ? members.filter((m) => opts.lensHighlightedIds?.has(m.id)).length
-        : 0,
-      researchHitCount: opts.researchMatchedIds
-        ? members.filter((m) => opts.researchMatchedIds?.has(m.id)).length
-        : 0,
+      lensHitCount: opts.lensHighlightedIds ? members.filter((m) => opts.lensHighlightedIds?.has(m.id)).length : 0,
+      researchHitCount: opts.researchMatchedIds ? members.filter((m) => opts.researchMatchedIds?.has(m.id)).length : 0,
       diffHitCount: opts.diffHitIds ? members.filter((m) => opts.diffHitIds?.has(m.id)).length : 0,
       langs: [...new Set(members.map((m) => m.language))],
     });
@@ -2175,11 +2168,7 @@ function MethodNode({ data, selected }: NodeProps<MethodRFNode>) {
       className={cn(
         "group relative cursor-pointer rounded-xl border-2 transition-[opacity,border-color]",
         ring,
-        data.dimmed
-          ? "opacity-20"
-          : data.diffDimmed || data.lensDimmed
-            ? "opacity-35 hover:opacity-90"
-            : "opacity-100",
+        data.dimmed ? "opacity-20" : data.diffDimmed || data.lensDimmed ? "opacity-35 hover:opacity-90" : "opacity-100",
       )}
       style={{ width: NODE_W }}
     >
@@ -2212,6 +2201,7 @@ function MethodNode({ data, selected }: NodeProps<MethodRFNode>) {
         <span
           className="absolute -top-2 -right-2 z-10 inline-flex size-5 items-center justify-center rounded-full bg-indigo-600 text-white shadow ring-2 ring-white dark:bg-indigo-500 dark:ring-neutral-900"
           title={t("Linked to current research line: {title}", { title: data.researchLineTitle })}
+          role="img"
           aria-label={t("Linked to current research line: {title}", { title: data.researchLineTitle })}
         >
           <GitBranchIcon className="size-3" />
@@ -2356,7 +2346,9 @@ function ClusterNode({ data, selected }: NodeProps<ClusterRFNode>) {
           {hasResearchHits && (
             <span
               className="inline-flex items-center gap-0.5 rounded border border-indigo-500/35 bg-indigo-500/10 px-1 font-mono font-semibold text-[9.5px] text-indigo-700 dark:text-indigo-300"
-              title={isZh ? `研究线命中 ${c.researchHitCount} 个折叠节点` : `${c.researchHitCount} research-matched members`}
+              title={
+                isZh ? `研究线命中 ${c.researchHitCount} 个折叠节点` : `${c.researchHitCount} research-matched members`
+              }
             >
               <GitBranchIcon className="size-2.5" />×{c.researchHitCount}
             </span>
@@ -2589,37 +2581,35 @@ function FlowCanvas({
           style: { pointerEvents: "none" },
         }),
       ),
-      ...view.methods.map(
-        (m): MethodRFNode => {
-          const isLensCore = lensActive && lensHighlightedIds.has(m.id);
-          const diffStatus: "added" | "changed" | "migrated" | null = diffActive
-            ? diffAddedIds.has(m.id)
-              ? "added"
-              : diffMigratedIds.has(m.id)
-                ? "migrated"
-                : diffChangedIds.has(m.id)
-                  ? "changed"
-                  : null
-            : null;
-          return {
-            id: m.id,
-            type: "method",
-            position: pos.get(m.id) ?? { x: 0, y: 0 },
-            data: {
-              node: m,
-              dimmed: false,
-              lensDimmed: lensActive && !isLensCore,
-              lensAccent: isLensCore ? topicLens : null,
-              diffStatus,
-              diffDimmed: diffActive && !diffStatus,
-              researchLineTitle: activeLineTitle && researchMatchedIds.has(m.id) ? activeLineTitle : null,
-              matched: view.matched.has(m.id),
-              highlight: null,
-              anchor: null,
-            },
-          };
-        },
-      ),
+      ...view.methods.map((m): MethodRFNode => {
+        const isLensCore = lensActive && lensHighlightedIds.has(m.id);
+        const diffStatus: "added" | "changed" | "migrated" | null = diffActive
+          ? diffAddedIds.has(m.id)
+            ? "added"
+            : diffMigratedIds.has(m.id)
+              ? "migrated"
+              : diffChangedIds.has(m.id)
+                ? "changed"
+                : null
+          : null;
+        return {
+          id: m.id,
+          type: "method",
+          position: pos.get(m.id) ?? { x: 0, y: 0 },
+          data: {
+            node: m,
+            dimmed: false,
+            lensDimmed: lensActive && !isLensCore,
+            lensAccent: isLensCore ? topicLens : null,
+            diffStatus,
+            diffDimmed: diffActive && !diffStatus,
+            researchLineTitle: activeLineTitle && researchMatchedIds.has(m.id) ? activeLineTitle : null,
+            matched: view.matched.has(m.id),
+            highlight: null,
+            anchor: null,
+          },
+        };
+      }),
       ...view.clusters.map(
         (c): ClusterRFNode => ({
           id: c.id,
@@ -2783,7 +2773,11 @@ function FlowCanvas({
           data: { hits: e.hit_count, weight: e.weight, tone: v.tone, stroke, kindLabel, dimmed },
           style: {
             stroke,
-            strokeWidth: onHl ? Math.max(v.width, 2.4) + 0.8 : lensEdgeCore || (srcDiff && dstDiff) ? v.width + 0.4 : v.width,
+            strokeWidth: onHl
+              ? Math.max(v.width, 2.4) + 0.8
+              : lensEdgeCore || (srcDiff && dstDiff)
+                ? v.width + 0.4
+                : v.width,
             strokeOpacity: baseDimmed
               ? 0.07
               : lensEdgeDimmed || diffEdgeDimmed
@@ -2974,7 +2968,10 @@ function FlowCanvas({
                   type="button"
                   onClick={onToggleResearchMatchedOnly}
                   aria-pressed={researchMatchedOnly}
-                  title={t("{title}: {count} text matches. This count is not a measure of progress or verified conclusions.", { title: activeLineTitle, count: researchMatchedIds.size })}
+                  title={t(
+                    "{title}: {count} text matches. This count is not a measure of progress or verified conclusions.",
+                    { title: activeLineTitle, count: researchMatchedIds.size },
+                  )}
                   className={cn(
                     "inline-flex h-6 max-w-[min(300px,100%)] items-center gap-1.5 rounded-md border bg-card/95 px-2 font-medium shadow-sm backdrop-blur transition-colors hover:bg-accent",
                     researchMatchedOnly
@@ -3211,7 +3208,9 @@ function projectAndLayoutG6(
   for (const [pkg, list] of pkgMembers) {
     if (list.length > 1) collapsiblePkgs.push(pkg);
   }
-  collapsiblePkgs.sort((a, b) => (pkgMembers.get(b)?.length ?? 0) - (pkgMembers.get(a)?.length ?? 0) || a.localeCompare(b));
+  collapsiblePkgs.sort(
+    (a, b) => (pkgMembers.get(b)?.length ?? 0) - (pkgMembers.get(a)?.length ?? 0) || a.localeCompare(b),
+  );
 
   const collapsedPkgs = new Set<string>();
   const expandedPkgsList: string[] = [];
@@ -3436,9 +3435,7 @@ function projectAndLayoutG6(
     if (connected.length > 0) {
       const rank = new Map<string, number>();
       const maxDepth = Math.min(10, Math.max(3, connected.length));
-      const roots = connected
-        .filter((n) => (inAdj.get(n.id)?.length ?? 0) === 0)
-        .sort(priorityCompare);
+      const roots = connected.filter((n) => (inAdj.get(n.id)?.length ?? 0) === 0).sort(priorityCompare);
 
       const bfsFrom = (startId: string) => {
         const q: string[] = [startId];
@@ -3495,7 +3492,9 @@ function projectAndLayoutG6(
           }
           return priorityCompare(a, b);
         });
-        bucket.forEach((n, i) => orderIndex.set(n.id, i));
+        bucket.forEach((n, i) => {
+          orderIndex.set(n.id, i);
+        });
         // Wrap tall columns into sub-columns so aspect ratio stays readable.
         for (let i = 0; i < bucket.length; i += maxPerCol) {
           columns.push(bucket.slice(i, i + maxPerCol));
@@ -3506,9 +3505,7 @@ function projectAndLayoutG6(
       const rowGap = anyExpanded ? 24 : 32;
       let cursorX = 0;
       let maxColHeight = 0;
-      const colHeights = columns.map((col) =>
-        col.reduce((acc, n, i) => acc + n.height + (i > 0 ? rowGap : 0), 0),
-      );
+      const colHeights = columns.map((col) => col.reduce((acc, n, i) => acc + n.height + (i > 0 ? rowGap : 0), 0));
       for (const h of colHeights) if (h > maxColHeight) maxColHeight = h;
 
       columns.forEach((col, ci) => {
@@ -4003,12 +4000,7 @@ function G6Canvas({
                     ? "#94a3b8"
                     : "#64748b";
               const lineWidth = Math.min(3, 1.5 + Math.log2(Math.max(1, count)) * 0.45);
-              const badgeText =
-                hits > 0
-                  ? `⚡×${formatCount(hits)}`
-                  : count > 1
-                    ? `×${formatCount(count)}`
-                    : "";
+              const badgeText = hits > 0 ? `⚡×${formatCount(hits)}` : count > 1 ? `×${formatCount(count)}` : "";
               return {
                 stroke,
                 lineWidth,
@@ -4061,12 +4053,7 @@ function G6Canvas({
             dim: { strokeOpacity: 0.08, opacity: 0.15 },
           },
         },
-        behaviors: [
-          "drag-canvas",
-          "zoom-canvas",
-          "drag-element",
-          { type: "hover-activate", degree: 1 },
-        ],
+        behaviors: ["drag-canvas", "zoom-canvas", "drag-element", { type: "hover-activate", degree: 1 }],
         plugins: [
           {
             key: "revlab-minimap",
@@ -4222,9 +4209,9 @@ function G6Canvas({
             minimap.onRender?.cancel?.();
             minimap.onTransform?.cancel?.();
             minimap.onDraw?.cancel?.();
-            minimap.renderMinimap = () => {};
-            minimap.renderMask = () => {};
-            minimap.updateMask = () => {};
+            minimap.renderMinimap = () => undefined;
+            minimap.renderMask = () => undefined;
+            minimap.updateMask = () => undefined;
           }
         } catch {
           /* ignore */
@@ -4255,7 +4242,8 @@ function G6Canvas({
       const inLens = lensActive && members.some((id) => lensHighlightedIds.has(id));
       const isDiffAdded = diffActive && members.some((id) => diffAddedIds.has(id));
       const isDiffMigrated = diffActive && !isDiffAdded && members.some((id) => diffMigratedIds.has(id));
-      const isDiffChanged = diffActive && !isDiffAdded && !isDiffMigrated && members.some((id) => diffChangedIds.has(id));
+      const isDiffChanged =
+        diffActive && !isDiffAdded && !isDiffMigrated && members.some((id) => diffChangedIds.has(id));
       const isDiffMember = isDiffAdded || isDiffMigrated || isDiffChanged;
       const isSearchMatched = members.some((id) => view.matched.has(id));
       const isResearchMatched = members.some((id) => researchMatchedIds.has(id));
@@ -4289,7 +4277,14 @@ function G6Canvas({
       // Never hide labels on collapsed module super-nodes; only cull non-priority method cards when zoomed far out on dense graphs.
       if (!n.isSuper && cullDenseFarLabels) {
         const isPriority =
-          isSelected || isSearchMatched || inHl || inLens || isDiffMember || isResearchMatched || n.hasEntry || n.hits > 0;
+          isSelected ||
+          isSearchMatched ||
+          inHl ||
+          inLens ||
+          isDiffMember ||
+          isResearchMatched ||
+          n.hasEntry ||
+          n.hits > 0;
         if (!isPriority) s.push("label_hidden");
       }
 
@@ -4383,16 +4378,10 @@ function G6Canvas({
                     data-testid="g6-combo-toggle"
                     onClick={handleToggleAllCombos}
                     className="inline-flex h-6 items-center gap-1 rounded-md border bg-card/95 px-2 font-medium text-foreground shadow-sm backdrop-blur transition-colors hover:bg-accent"
-                    title={
-                      allCombosExpanded
-                        ? t("Collapse large module groups")
-                        : t("Expand all module groups")
-                    }
+                    title={allCombosExpanded ? t("Collapse large module groups") : t("Expand all module groups")}
                   >
                     {allCombosExpanded ? <Minimize2Icon className="size-3" /> : <Maximize2Icon className="size-3" />}
-                    <span>
-                      {allCombosExpanded ? t("Collapse modules") : t("Expand all")}
-                    </span>
+                    <span>{allCombosExpanded ? t("Collapse modules") : t("Expand all")}</span>
                   </button>
                   {expandedModuleCount > 0 && !allCombosExpanded && (
                     <button
@@ -4491,7 +4480,10 @@ function G6Canvas({
                   type="button"
                   onClick={onToggleResearchMatchedOnly}
                   aria-pressed={researchMatchedOnly}
-                  title={t("{title}: {count} text matches. This count is not a measure of progress or verified conclusions.", { title: activeLineTitle, count: researchMatchedIds.size })}
+                  title={t(
+                    "{title}: {count} text matches. This count is not a measure of progress or verified conclusions.",
+                    { title: activeLineTitle, count: researchMatchedIds.size },
+                  )}
                   className={cn(
                     "inline-flex h-6 max-w-[min(300px,100%)] items-center gap-1.5 rounded-md border bg-card/95 px-2 font-medium shadow-sm backdrop-blur transition-colors hover:bg-accent",
                     researchMatchedOnly
@@ -4647,28 +4639,31 @@ function TraceSampleView({
 }) {
   const summary = (
     <>
-        <span className="font-mono text-muted-foreground">#{index + 1}</span>
-        {sample.timestamp !== undefined && <span className="font-mono">{formatTime(sample.timestamp)}</span>}
-        {sample.thread && (
-          <Badge variant="outline" className="h-4 px-1 font-mono text-[10px]">
-            {sample.thread}
-          </Badge>
-        )}
-        {sample.hook_engine && (
-          <Badge variant="secondary" className="h-4 px-1 text-[10px]">
-            {sample.hook_engine}
-          </Badge>
-        )}
-        {sample.ret !== undefined && (
-          <span className="ml-auto max-w-[45%] truncate font-mono text-muted-foreground" title={sample.ret}>
-            → {sample.ret}
-          </span>
-        )}
+      <span className="font-mono text-muted-foreground">#{index + 1}</span>
+      {sample.timestamp !== undefined && <span className="font-mono">{formatTime(sample.timestamp)}</span>}
+      {sample.thread && (
+        <Badge variant="outline" className="h-4 px-1 font-mono text-[10px]">
+          {sample.thread}
+        </Badge>
+      )}
+      {sample.hook_engine && (
+        <Badge variant="secondary" className="h-4 px-1 text-[10px]">
+          {sample.hook_engine}
+        </Badge>
+      )}
+      {sample.ret !== undefined && (
+        <span className="ml-auto max-w-[45%] truncate font-mono text-muted-foreground" title={sample.ret}>
+          → {sample.ret}
+        </span>
+      )}
     </>
   );
   if (!readable) {
     return (
-      <div data-testid="detail-unavailable" className="space-y-1 border-b px-3 py-2 text-xs text-muted-foreground last:border-b-0">
+      <div
+        data-testid="detail-unavailable"
+        className="space-y-1 border-b px-3 py-2 text-xs text-muted-foreground last:border-b-0"
+      >
         <div className="flex flex-wrap items-center gap-2 text-[11px]">{summary}</div>
         <p>{t("No expandable details for this record.")}</p>
       </div>
@@ -4681,10 +4676,10 @@ function TraceSampleView({
         {summary}
       </summary>
       <div className="space-y-2 px-3 pb-2.5">
-        {((sample.args?.length??0)>0 || sample.ret!==undefined) && (
+        {((sample.args?.length ?? 0) > 0 || sample.ret !== undefined) && (
           <table className="w-full font-mono text-[11px]">
             <tbody>
-              {(sample.args??[]).map((arg, i) => (
+              {(sample.args ?? []).map((arg, i) => (
                 // biome-ignore lint/suspicious/noArrayIndexKey: argument slots are positional.
                 <tr key={i} className="align-top">
                   <td className="w-10 pr-2 text-muted-foreground">arg{i}</td>
@@ -4700,7 +4695,14 @@ function TraceSampleView({
             </tbody>
           </table>
         )}
-        {sample.raw&&<pre data-testid="trace-raw" className="max-h-64 overflow-auto whitespace-pre-wrap break-all rounded bg-muted/40 p-2 font-mono text-xs">{sample.raw}</pre>}
+        {sample.raw && (
+          <pre
+            data-testid="trace-raw"
+            className="max-h-64 overflow-auto whitespace-pre-wrap break-all rounded bg-muted/40 p-2 font-mono text-xs"
+          >
+            {sample.raw}
+          </pre>
+        )}
         {sample.stack && sample.stack.length > 0 && (
           <ol className="rounded-md bg-muted/40 py-1 font-mono text-[10.5px]">
             {sample.stack.map((frame, i) => {
@@ -4886,6 +4888,7 @@ function NodeInspectorPanel({
   onLaunch: () => void;
   onClose: () => void;
 }) {
+  const runtimeSession = useRuntimeSession();
   const isZh = locale === "zh-CN";
   const [tab, setTab] = React.useState<InspectorTab>("details");
   const nodeProtectionItems = React.useMemo(() => {
@@ -4933,7 +4936,10 @@ function NodeInspectorPanel({
   }, [data.nodes]);
   const resolveFrame = React.useCallback((f: string) => frameIndex.get(normalizeFrame(f)), [frameIndex]);
 
-  const samples = summarizeDetails(Array.isArray(node.trace_samples)?node.trace_samples.map(presentTrace):[], traceHasBody);
+  const samples = summarizeDetails(
+    Array.isArray(node.trace_samples) ? node.trace_samples.map(presentTrace) : [],
+    traceHasBody,
+  );
   const evidence = Array.isArray(node.evidence_links) ? node.evidence_links : [];
   const traffic = evidence.filter((l) => l.kind === "traffic");
   const otherEvidence = evidence.filter((l) => l.kind !== "traffic");
@@ -5086,9 +5092,7 @@ function NodeInspectorPanel({
                   </Badge>
                 )}
                 {node.is_obfuscated && (
-                  <Badge className="h-5 bg-amber-500/15 text-amber-700 dark:text-amber-300">
-                    {t("Obfuscated")}
-                  </Badge>
+                  <Badge className="h-5 bg-amber-500/15 text-amber-700 dark:text-amber-300">{t("Obfuscated")}</Badge>
                 )}
                 {asStringList(node.tags).map((tag) => (
                   <Badge key={tag} variant="secondary" className="h-5 font-normal">
@@ -5158,7 +5162,9 @@ function NodeInspectorPanel({
                 <p className="p-3 text-muted-foreground text-xs">
                   {isAndroidTarget(target) || node.language === "java" || node.language === "kotlin"
                     ? t("No decompiled source attached. Run JADX, IDA Pro, or Ghidra on this target to populate it.")
-                    : t("No decompiled source attached. Run IDA Pro, Ghidra, NeverD, or radare2 on this target to populate it.")}
+                    : t(
+                        "No decompiled source attached. Run IDA Pro, Ghidra, NeverD, or radare2 on this target to populate it.",
+                      )}
                 </p>
               )}
             </PanelSection>
@@ -5241,28 +5247,43 @@ function NodeInspectorPanel({
               )}
             </PanelSection>
 
+            {runtimeSession && (
+              <Button size="xs" variant="outline" onClick={() => runtimeSession.selectNode(node.id)}>
+                {t("Prepare runtime experiment for this node")}
+              </Button>
+            )}
             <PanelSection
               icon={ActivityIcon}
               title={t("Runtime trace")}
-              meta={samples.total ? t("Showing {shown} of {total} · {readable} with details", { shown: samples.shown.length, total: samples.total, readable: samples.readable }) : undefined}
+              meta={
+                samples.total
+                  ? t("Showing {shown} of {total} · {readable} with details", {
+                      shown: samples.shown.length,
+                      total: samples.total,
+                      readable: samples.readable,
+                    })
+                  : undefined
+              }
               bodyClassName="max-h-[300px]"
             >
               {samples.total ? (
                 samples.shown.map(({ item: s, index: i, readable }) => (
-                    <TraceSampleView
-                      key={s?.id ?? i}
-                      readable={readable}
-                      sample={s ?? {}}
-                      index={i}
-                      defaultOpen={i === 0}
-                      resolveFrame={resolveFrame}
-                      onJump={onSelect}
-                    />
-                  ))
+                  <TraceSampleView
+                    key={s?.id ?? i}
+                    readable={readable}
+                    sample={s ?? {}}
+                    index={i}
+                    defaultOpen={i === 0}
+                    resolveFrame={resolveFrame}
+                    onJump={onSelect}
+                  />
+                ))
               ) : (
                 <p className="p-3 text-muted-foreground text-xs">
                   {node.hit_count > 0
-                    ? t("Hit at runtime, but no argument snapshot was captured. Hook it with Frida to record arguments.")
+                    ? t(
+                        "Hit at runtime, but no argument snapshot was captured. Hook it with Frida to record arguments.",
+                      )
                     : t("Not observed at runtime yet.")}
                 </p>
               )}
@@ -5472,10 +5493,7 @@ function DiffInspectorPanel({
         .filter((m) => Boolean(m.newId || m.oldId)),
     [diff.migrated],
   );
-  const migratedNewSet = React.useMemo(
-    () => new Set(migratedList.map((m) => m.newId).filter(Boolean)),
-    [migratedList],
-  );
+  const migratedNewSet = React.useMemo(() => new Set(migratedList.map((m) => m.newId).filter(Boolean)), [migratedList]);
   const pureChanged = React.useMemo(
     () => diff.changed.filter((id) => !migratedNewSet.has(id)),
     [diff.changed, migratedNewSet],
@@ -5493,7 +5511,14 @@ function DiffInspectorPanel({
               {t("Clear")}
             </Button>
           )}
-          <Button size="icon" variant="ghost" className="size-6" title={t("Close")} aria-label={t("Close")} onClick={onClose}>
+          <Button
+            size="icon"
+            variant="ghost"
+            className="size-6"
+            title={t("Close")}
+            aria-label={t("Close")}
+            onClick={onClose}
+          >
             <XIcon className="size-3.5" />
           </Button>
         </div>
@@ -5536,9 +5561,7 @@ function DiffInspectorPanel({
                     .filter(Boolean)
                     .join("\n")}
                 >
-                  <div className="truncate font-mono">
-                    ⇄ {m.name || m.newId || m.oldId}
-                  </div>
+                  <div className="truncate font-mono">⇄ {m.name || m.newId || m.oldId}</div>
                   {m.oldId && m.newId && m.oldId !== m.newId && (
                     <div className="truncate font-mono text-[10px] opacity-80">
                       {m.oldId} → {m.newId}
@@ -5775,7 +5798,13 @@ function PathPopoverBody({
       <div className="space-y-1.5">
         <div className="flex items-center gap-1.5">
           <div className="min-w-0 flex-1">
-            <NodePicker nodes={nodes} layerOf={layerOf} value={anchors.a} anchor="A" onChange={(id) => onAnchor("A", id)} />
+            <NodePicker
+              nodes={nodes}
+              layerOf={layerOf}
+              value={anchors.a}
+              anchor="A"
+              onChange={(id) => onAnchor("A", id)}
+            />
           </div>
           <Button
             size="icon"
@@ -5793,8 +5822,17 @@ function PathPopoverBody({
       </div>
 
       <div className="flex flex-col gap-1.5">
-        <Button size="sm" className="h-7 w-full gap-1.5 text-xs" disabled={!anchors.a || !anchors.b || !!loading} onClick={onTrace}>
-          {loading === "pair" ? <Loader2Icon className="size-3.5 animate-spin" /> : <WaypointsIcon className="size-3.5" />}
+        <Button
+          size="sm"
+          className="h-7 w-full gap-1.5 text-xs"
+          disabled={!anchors.a || !anchors.b || !!loading}
+          onClick={onTrace}
+        >
+          {loading === "pair" ? (
+            <Loader2Icon className="size-3.5 animate-spin" />
+          ) : (
+            <WaypointsIcon className="size-3.5" />
+          )}
           {t("Trace path")}
         </Button>
         <Button
@@ -6148,9 +6186,7 @@ export function CallGraph({
   const [rendererChoice, setRendererChoice] = React.useState<Renderer | null>(null);
   const [clusterChoice, setClusterChoice] = React.useState<boolean | null>(null);
   const [expanded, setExpanded] = React.useState<Set<string>>(() => new Set());
-  const [selectedId, setSelectedId] = React.useState<string | null>(
-    focusNodeRequest?.nodeId ?? focusNodeId ?? null,
-  );
+  const [selectedId, setSelectedId] = React.useState<string | null>(focusNodeRequest?.nodeId ?? focusNodeId ?? null);
   const [reloadKey, setReloadKey] = React.useState(0);
   const [analyzing, setAnalyzing] = React.useState(false);
   const [tracing, setTracing] = React.useState(false);
@@ -6581,7 +6617,9 @@ export function CallGraph({
   }, [topicLens, topicNodeById]);
 
   const lensCoreCount = effectiveProjection
-    ? (effectiveProjection.stats.lens_core_nodes ?? effectiveProjection.stats.highlighted_nodes ?? lensHighlightedIds.size)
+    ? (effectiveProjection.stats.lens_core_nodes ??
+      effectiveProjection.stats.highlighted_nodes ??
+      lensHighlightedIds.size)
     : lensHighlightedIds.size;
 
   const researchMatchedIds = React.useMemo(
@@ -6748,7 +6786,7 @@ export function CallGraph({
       setSelectedId(nextId);
       return true;
     },
-    [byId, foldClusters, selectionLocked, selectedId, isZh],
+    [byId, foldClusters, selectionLocked, selectedId],
   );
 
   // Escape clears selection via the unified selection lock guard (ignoring editable inputs & open dialogs).
@@ -6840,7 +6878,7 @@ export function CallGraph({
       }
       lastHandledFocusKeyRef.current = reqKey;
       setPendingFocus(null);
-      toast.warning(t("Node \"{id}\" is not in the loaded call graph.", { id: nodeId }));
+      toast.warning(t('Node "{id}" is not in the loaded call graph.', { id: nodeId }));
       return;
     }
 
@@ -6905,7 +6943,6 @@ export function CallGraph({
     researchMatchedIds,
     focusNodeRequest,
     trySetSelectedId,
-    isZh,
   ]);
 
   const selectedNode = selectedId ? (byId.get(selectedId) ?? null) : null;
@@ -6988,10 +7025,7 @@ export function CallGraph({
     [data],
   );
 
-  const noiseNodeCount = React.useMemo(
-    () => (data?.nodes ?? []).filter((n) => isNoiseNode(n)).length,
-    [data],
-  );
+  const noiseNodeCount = React.useMemo(() => (data?.nodes ?? []).filter((n) => isNoiseNode(n)).length, [data]);
 
   const languageCounts = React.useMemo(() => {
     const m = new Map<string, number>();
@@ -7028,7 +7062,7 @@ export function CallGraph({
     try {
       const g = await analyzeStaticCallGraph(graphTargetId);
       if (seq !== graphReqSeqRef.current) return;
-      if (scopeTaskId || language !== "all" || dynamicOnly || !!activeProtectionCategory) {
+      if (scopeTaskId || language !== "all" || dynamicOnly || activeProtectionCategory) {
         setReloadKey((k) => k + 1);
       } else {
         setFetched(g);
@@ -7290,8 +7324,7 @@ export function CallGraph({
     !!scopeTaskId &&
     !loading &&
     !error &&
-    (activeScopeMeta?.unattributed_legacy === true ||
-      (!!data && data.nodes.length === 0 && !serverFiltered));
+    (activeScopeMeta?.unattributed_legacy === true || (!!data && data.nodes.length === 0 && !serverFiltered));
   const graphEmpty = !isTaskScopedEmpty && !!data && data.nodes.length === 0 && !serverFiltered;
   const filteredEmpty =
     !isTaskScopedEmpty &&
@@ -7304,11 +7337,10 @@ export function CallGraph({
     (hideNoise ? 1 : 0) +
     (activeProtectionCategory ? 1 : 0) +
     (lensHighlightOnly && topicLens !== "feature-trace" ? 1 : 0) +
-    (researchMatchedOnly && !!activeLine ? 1 : 0) +
-    (flowFocusOnly && !!activeFlow ? 1 : 0) +
+    (researchMatchedOnly && activeLine ? 1 : 0) +
+    (flowFocusOnly && activeFlow ? 1 : 0) +
     (pathFocusOnly && paths.length > 0 ? 1 : 0);
-  const hasAnyFocusState =
-    activeFilterCount > 0 || !!activeFlow || paths.length > 0 || !!diffOverlay || !!selectedId;
+  const hasAnyFocusState = activeFilterCount > 0 || !!activeFlow || paths.length > 0 || !!diffOverlay || !!selectedId;
   const gaps = effectiveProjection?.gaps ?? [];
   const showNodeInspector = !!(selectedNode && data);
   const showFlowInspector = !showNodeInspector && inspectorMode === "flow" && !!activeFlow;
@@ -7318,7 +7350,10 @@ export function CallGraph({
   const selectedEvidence = selectedTopicNode?.evidence;
   const selectedProtectionCategories = selectedTopicNode?.protection_categories;
   const { state: coverageState, coverage } = graphPanelCoverage(
-    loading || topicLoading, error ?? topicError, data?.stats, effectiveProjection?.stats,
+    loading || topicLoading,
+    error ?? topicError,
+    data?.stats,
+    effectiveProjection?.stats,
   );
   const unifiedDynamicVerifiedCount = coverage?.verified ?? "—";
   const unifiedTotalNodeCount = coverage?.total ?? "—";
@@ -7327,7 +7362,13 @@ export function CallGraph({
   const hasSuspectedEvidenceProtection = evidenceProtectionPills.some((p) => p.status === "suspected");
 
   return (
-    <div className={cn("@container flex min-h-0 min-w-0 flex-col overflow-hidden rounded-xl border bg-card", heightClass, className)}>
+    <div
+      className={cn(
+        "@container flex min-h-0 min-w-0 flex-col overflow-hidden rounded-xl border bg-card",
+        heightClass,
+        className,
+      )}
+    >
       {/* Single 40px Graph Toolbar */}
       <div
         data-testid="graph-toolbar"
@@ -7498,7 +7539,9 @@ export function CallGraph({
               <label
                 htmlFor={`${uid}-hide-noise`}
                 className="flex cursor-pointer items-center justify-between gap-2 text-xs"
-                title={t("Collapse system library, compiler stub, and third-party SDK nodes while keeping boundary sinks")}
+                title={t(
+                  "Collapse system library, compiler stub, and third-party SDK nodes while keeping boundary sinks",
+                )}
               >
                 <span className="inline-flex items-center gap-1.5">
                   <span>{t("Hide system libs / SDK")}</span>
@@ -7530,9 +7573,7 @@ export function CallGraph({
                   <span className="inline-flex items-center gap-1.5">
                     <span className={cn("size-2 shrink-0 rounded-full", LENS_ACCENT[topicLens].dot)} />
                     <span>{t("Lens core only")}</span>
-                    <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
-                      ({lensCoreCount})
-                    </span>
+                    <span className="font-mono text-[10px] text-muted-foreground tabular-nums">({lensCoreCount})</span>
                   </span>
                   <Switch
                     id={`${uid}-lens-core`}
@@ -7612,7 +7653,12 @@ export function CallGraph({
                     <LayersIcon className="size-3.5 text-muted-foreground" />
                     {t("Cluster")}
                   </span>
-                  <Switch id={`${uid}-cluster`} size="sm" checked={clustered} onCheckedChange={(v) => setClusterChoice(v)} />
+                  <Switch
+                    id={`${uid}-cluster`}
+                    size="sm"
+                    checked={clustered}
+                    onCheckedChange={(v) => setClusterChoice(v)}
+                  />
                 </label>
               )}
               {behaviorCounts.length > 0 && (
@@ -7720,16 +7766,10 @@ export function CallGraph({
               title={diffOverlay.label}
             >
               <span>Diff</span>
-              <span className="font-mono text-[10px] text-emerald-600 dark:text-emerald-400">
-                +{diffAddedIds.size}
-              </span>
-              <span className="font-mono text-[10px] text-amber-600 dark:text-amber-400">
-                ~{diffChangedIds.size}
-              </span>
+              <span className="font-mono text-[10px] text-emerald-600 dark:text-emerald-400">+{diffAddedIds.size}</span>
+              <span className="font-mono text-[10px] text-amber-600 dark:text-amber-400">~{diffChangedIds.size}</span>
               {diffMigratedIds.size > 0 && (
-                <span className="font-mono text-[10px] text-sky-600 dark:text-sky-400">
-                  ⇄{diffMigratedIds.size}
-                </span>
+                <span className="font-mono text-[10px] text-sky-600 dark:text-sky-400">⇄{diffMigratedIds.size}</span>
               )}
             </Button>
           )}
@@ -7761,10 +7801,7 @@ export function CallGraph({
                     <span data-testid="graph-evidence-static" className="text-muted-foreground">
                       S:{effectiveProjection.stats.static_fact_nodes}
                     </span>
-                    <span
-                      data-testid="graph-evidence-dynamic"
-                      className="text-emerald-600 dark:text-emerald-400"
-                    >
+                    <span data-testid="graph-evidence-dynamic" className="text-emerald-600 dark:text-emerald-400">
                       D:{unifiedDynamicVerifiedCount}
                     </span>
                     {effectiveProjection.stats.conflict_nodes > 0 && (
@@ -7776,10 +7813,7 @@ export function CallGraph({
                 ) : stats ? (
                   <span className="inline-flex items-center gap-1 font-mono text-[10.5px] text-muted-foreground tabular-nums">
                     <span>{unifiedTotalNodeCount}</span>
-                    <span
-                      data-testid="graph-evidence-dynamic"
-                      className="text-emerald-600 dark:text-emerald-400"
-                    >
+                    <span data-testid="graph-evidence-dynamic" className="text-emerald-600 dark:text-emerald-400">
                       D:{unifiedDynamicVerifiedCount}
                     </span>
                   </span>
@@ -7826,7 +7860,8 @@ export function CallGraph({
                   <div
                     className={cn(
                       "flex items-center justify-between rounded border px-2 py-1",
-                      effectiveProjection.stats.conflict_nodes > 0 && "border-destructive/50 bg-destructive/10 text-destructive",
+                      effectiveProjection.stats.conflict_nodes > 0 &&
+                        "border-destructive/50 bg-destructive/10 text-destructive",
                     )}
                   >
                     <span>! · {t("Counterevidence")}</span>
@@ -7867,7 +7902,8 @@ export function CallGraph({
                   <div className="flex flex-wrap gap-x-3 gap-y-0.5">
                     <span className="text-emerald-700 dark:text-emerald-400">
                       <ZapIcon className="mr-0.5 inline size-3" />
-                      {t("{n} hit methods", { n: unifiedDynamicVerifiedCount })} · {t("{n} hit edges", { n: stats.dynamic_edges })}
+                      {t("{n} hit methods", { n: unifiedDynamicVerifiedCount })} ·{" "}
+                      {t("{n} hit edges", { n: stats.dynamic_edges })}
                     </span>
                     <span className="text-fuchsia-700 dark:text-fuchsia-400">
                       {t("{n} JNI bridges", { n: stats.jni_bridges })}
@@ -7896,10 +7932,7 @@ export function CallGraph({
                   <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-muted-foreground">
                     <span className="inline-flex items-center gap-1">
                       <ShieldAlertIcon
-                        className={cn(
-                          "size-3.5",
-                          hasConfirmedEvidenceProtection ? "text-rose-500" : "text-amber-500",
-                        )}
+                        className={cn("size-3.5", hasConfirmedEvidenceProtection ? "text-rose-500" : "text-amber-500")}
                       />
                       {hasConfirmedEvidenceProtection && hasSuspectedEvidenceProtection
                         ? t("Protection signals (detected & suspected)")
@@ -7936,28 +7969,28 @@ export function CallGraph({
                     {activeSwimlanes
                       .filter((l) => showEmptyLanes || (laneCounts.get(l) ?? 0) > 0)
                       .map((l, i) => {
-                      const m = swimlaneMeta(l, topicLens, hasJvmNodes);
-                      return (
-                        <button
-                          key={l}
-                          type="button"
-                          onClick={() => setCenterRequest({ id: l, lane: true, seq: Date.now() })}
-                          title={t("Zoom to the {lane} lane", { lane: m.label })}
-                          className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10.5px] hover:bg-muted"
-                        >
-                          <span
-                            className="inline-flex size-3.5 items-center justify-center rounded font-bold font-mono text-[8.5px] text-white"
-                            style={{ backgroundColor: m.hex }}
+                        const m = swimlaneMeta(l, topicLens, hasJvmNodes);
+                        return (
+                          <button
+                            key={l}
+                            type="button"
+                            onClick={() => setCenterRequest({ id: l, lane: true, seq: Date.now() })}
+                            title={t("Zoom to the {lane} lane", { lane: m.label })}
+                            className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10.5px] hover:bg-muted"
                           >
-                            {i + 1}
-                          </span>
-                          <span>{m.label}</span>
-                          <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
-                            {laneCounts.get(l) ?? 0}
-                          </span>
-                        </button>
-                      );
-                    })}
+                            <span
+                              className="inline-flex size-3.5 items-center justify-center rounded font-bold font-mono text-[8.5px] text-white"
+                              style={{ backgroundColor: m.hex }}
+                            >
+                              {i + 1}
+                            </span>
+                            <span>{m.label}</span>
+                            <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
+                              {laneCounts.get(l) ?? 0}
+                            </span>
+                          </button>
+                        );
+                      })}
                   </div>
                 </div>
               )}
@@ -8024,7 +8057,10 @@ export function CallGraph({
                               )}
                             </div>
                             {anchorLabel && (
-                              <span className="truncate font-mono text-[10px] text-muted-foreground" title={g.anchor_node_id}>
+                              <span
+                                className="truncate font-mono text-[10px] text-muted-foreground"
+                                title={g.anchor_node_id}
+                              >
                                 {anchorLabel}
                               </span>
                             )}
@@ -8064,10 +8100,7 @@ export function CallGraph({
                   size="sm"
                   type="button"
                   variant="outline"
-                  className={cn(
-                    "h-7 shrink-0 gap-1.5 px-2 text-xs",
-                    growth && "border-amber-500/50 bg-amber-500/10",
-                  )}
+                  className={cn("h-7 shrink-0 gap-1.5 px-2 text-xs", growth && "border-amber-500/50 bg-amber-500/10")}
                   aria-label={t("Live")}
                   title={
                     hasActiveTask && !live
@@ -8115,7 +8148,10 @@ export function CallGraph({
                     <span>{growthText(growth)}</span>
                   </div>
                 )}
-                <label htmlFor={`${uid}-live`} className="flex cursor-pointer items-center justify-between gap-2 border-t pt-2 text-xs">
+                <label
+                  htmlFor={`${uid}-live`}
+                  className="flex cursor-pointer items-center justify-between gap-2 border-t pt-2 text-xs"
+                >
                   <span className="hidden @[660px]:inline">{t("Live")}</span>
                   <Switch id={`${uid}-live`} size="sm" checked={live} onCheckedChange={setLive} />
                 </label>
@@ -8161,7 +8197,11 @@ export function CallGraph({
                 onSelect={() => void runStatic()}
                 className="text-xs"
               >
-                {analyzing ? <Loader2Icon className="size-3.5 animate-spin" /> : <ZapIcon className="size-3.5 text-emerald-500" />}
+                {analyzing ? (
+                  <Loader2Icon className="size-3.5 animate-spin" />
+                ) : (
+                  <ZapIcon className="size-3.5 text-emerald-500" />
+                )}
                 {analyzing ? t("Mapping…") : t("Quick static mapping")}
               </DropdownMenuItem>
               <DropdownMenuItem
@@ -8169,7 +8209,11 @@ export function CallGraph({
                 onSelect={() => void runTrace()}
                 className="text-xs"
               >
-                {tracing ? <Loader2Icon className="size-3.5 animate-spin" /> : <SyringeIcon className="size-3.5 text-rose-500" />}
+                {tracing ? (
+                  <Loader2Icon className="size-3.5 animate-spin" />
+                ) : (
+                  <SyringeIcon className="size-3.5 text-rose-500" />
+                )}
                 {tracing ? t("Tracing…") : t("One-click dynamic trace")}
               </DropdownMenuItem>
               <DropdownMenuItem onSelect={() => launch()} className="text-xs">
@@ -8193,19 +8237,11 @@ export function CallGraph({
                 <Maximize2Icon className="size-3.5" />
                 {isZh ? "适应视野" : "Fit view"}
               </DropdownMenuItem>
-              <DropdownMenuItem
-                disabled={activeFilterCount === 0}
-                onSelect={resetFilters}
-                className="text-xs"
-              >
+              <DropdownMenuItem disabled={activeFilterCount === 0} onSelect={resetFilters} className="text-xs">
                 <SlidersHorizontalIcon className="size-3.5" />
                 {t("Reset filters")}
               </DropdownMenuItem>
-              <DropdownMenuItem
-                disabled={!hasAnyFocusState}
-                onSelect={clearAllFocus}
-                className="text-xs"
-              >
+              <DropdownMenuItem disabled={!hasAnyFocusState} onSelect={clearAllFocus} className="text-xs">
                 <XIcon className="size-3.5" />
                 {isZh ? "清除全部聚焦" : "Clear all focus"}
               </DropdownMenuItem>
@@ -8265,11 +8301,7 @@ export function CallGraph({
             </div>
           )}
           {isTaskScopedEmpty && scopeTaskId && (
-            <EmptyTaskScopeCard
-              taskId={scopeTaskId}
-              scopeMeta={activeScopeMeta}
-              onClearScope={onClearScopeTask}
-            />
+            <EmptyTaskScopeCard taskId={scopeTaskId} scopeMeta={activeScopeMeta} onClearScope={onClearScopeTask} />
           )}
           {(graphEmpty || (!isTaskScopedEmpty && !data && !loading && !!error)) && (
             <EmptyGraphCard
@@ -8297,20 +8329,12 @@ export function CallGraph({
               )}
               <div className="flex flex-wrap items-center justify-center gap-2">
                 {dynamicOnly && (
-                  <Button
-                    size="sm"
-                    disabled={!graphTargetId || tracing}
-                    onClick={() => void runTrace()}
-                  >
+                  <Button size="sm" disabled={!graphTargetId || tracing} onClick={() => void runTrace()}>
                     {tracing ? <Loader2Icon className="animate-spin" /> : <SyringeIcon />}
                     {tracing ? t("Tracing…") : t("Start Frida & collect dynamic hits")}
                   </Button>
                 )}
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={resetFilters}
-                >
+                <Button size="sm" variant="outline" onClick={resetFilters}>
                   {t("Clear filters")}
                 </Button>
               </div>

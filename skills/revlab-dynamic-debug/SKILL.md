@@ -59,7 +59,9 @@ mcps: revlab-hostd
 }
 ```
 
-将它作为 `revlab_frida_run` 的参数。`timeout_sec` 有效自定义范围为 1–60；实现使用 `frida -D <device_id> -n <target> -l <script> -q`，因此是**按进程名 attach**，不是 spawn，也不会自动调用脚本的 RPC 配置函数。
+将它作为 `revlab_frida_run` 的参数。`timeout_sec` 有效自定义范围为 1–60；包名目标使用 `frida -D <device_id> -N <package> -l <script> -q`，数字 PID 目标使用 `-p <pid>`，因此是 **attach 已运行进程**，不是 spawn，也不会自动调用脚本的 RPC 配置函数。
+
+本机 Mach-O/ELF 的只读 Native Frida 跟踪走 ARTEX Server `POST /api/revlab/targets/{id}/runtime-observations/native-frida`，由 hostd `POST /v1/native/frida/trace` 执行；请求必须选择当前目标图中的节点并明确 `setup_consent`。Server 要求运行中可执行文件 SHA-256 与当前 Target 完全一致。`POST .../{observation_id}/native-restore` 是显式确认后的“重启并再次跟踪”恢复操作，保存旧/新进程实例和恢复跟踪结果；它不是通用进程修改或 spawn 接口。iOS 真机、Windows CDB 实机和未配置的 Unidbg 仍按实际能力显示 `not_run` 或 `unsupported`，不得用这些 Native 结果代替。
 
 - **方法与 Native 导出追踪**：复制仓库模板 `revlab/scripts/frida/method_trace_callgraph.js` 到上述任务路径，在运行前编辑 `config.targetClasses`（精确 Java 类名数组）和 `config.targetExports`（`{"module":"...","name":"..."}` 项）。模板不支持方法正则、`module+offset` 或自动捕获 `RegisterNatives`，需要这些能力时必须自行扩展任务脚本。
 - 模板事件字段是 `src_id`、`dst_id`、`kind`、`sample_args`、`timestamp_ms`。按 `POST /api/revlab/targets/{id}/callgraph/hits` 的真实请求契约回写，不要把事件字段改名。
@@ -87,7 +89,7 @@ mcps: revlab-hostd
   - 若存在**内联 `svc #0` 系统调用**（绕过了 libc `openat`/`kill`）或 `.init_array` 早期检测，向 Planner 回报精确 `.so` 名与检测点偏移，由 `revlab-native-re` 定位指令偏移后转 `revlab-unpack-traffic` 做受审批的最小字节 Patch 重签。
 
 ### Level 4：脱离设备对抗（换轨离线模拟）
-- 若内核级检测或强自校验导致真机/模拟器修复成本超过 2 轮，且任务核心逻辑位于特定 `.so` 函数，立即记录已获取的入参/上下文信息，建议 Planner 切换 **`revlab-emulate`**（`Unidbg`/`Unicorn`）无设备跑通。
+- 若内核级检测或强自校验导致真机/模拟器修复成本超过 2 轮，且任务核心逻辑位于特定 `.so` 函数，立即记录已获取的入参/上下文信息，建议 Planner 切换 `revlab_emulate_unicorn` 做有界离线模拟。Unicorn 结果标记为 `execution_plane=emulated`，不是设备证据；Unidbg 当前只有配置后的固定自检，没有通用目标执行路由，不能宣称可以跑通目标。
 
 ---
 
@@ -109,4 +111,4 @@ mcps: revlab-hostd
 ## 5. 原生调试器真实边界
 
 - **LLDB**：调用 `revlab_dbg_exec`，参数为 `task_id`、`rel_path`、`commands`（1–20 条字符串）。实现固定使用 `lldb --batch --no-lldbinit`，禁止 script/shell 类命令；整个工具按变更操作审批，没有单独的内存写入工具。
-- **Windows PE**：当前实现仍调用 LLDB，未注册 x64dbg、WinDbg 或 CDB 专用工具。不要向 Windows 节点派发所谓 x64dbg MCP 调用；需要这些调试器时由操作员在受控环境执行并回存日志，或改用现有静态/离线分析路线。
+- **Windows PE**：`revlab_dbg_exec` 的既有批量入口仍调用 LLDB；hostd 另有受控 LLDB/CDB 会话协议，但只有实际检测到对应后端时才声明能力。当前没有 x64dbg 专用工具，Windows CDB 实机验收仍为 `not_run`；不要虚构调试器调用或用模拟会话代替实机结果。

@@ -27,6 +27,12 @@ import (
 )
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == hostd.NativeCheckArg {
+		if err := hostd.NativeFixtureMain(); err != nil {
+			os.Exit(1)
+		}
+		return
+	}
 	var (
 		listen        = flag.String("listen", envOr("REVLAB_HOSTD_LISTEN", "127.0.0.1:9100"), "HTTP listen address")
 		token         = flag.String("token", os.Getenv("REVLAB_HOSTD_TOKEN"), "Bearer token required on every API and /mcp request")
@@ -45,16 +51,17 @@ func main() {
 	flag.Parse()
 
 	cfg := hostd.Config{
-		HostID:          *hostID,
-		HostName:        *hostName,
-		ListenAddr:      *listen,
-		Endpoint:        strings.TrimSpace(*endpoint),
-		Token:           *token,
-		WorkspaceRoot:   *workspaceRoot,
-		ToolsConfigPath: *toolsConfig,
-		RegisterURL:     *registerURL,
-		AllowedOrigins:  splitList(*allowOrigins),
-		AllowedHosts:    splitList(*allowHosts),
+		OwnedNativeCheck: true,
+		HostID:           *hostID,
+		HostName:         *hostName,
+		ListenAddr:       *listen,
+		Endpoint:         strings.TrimSpace(*endpoint),
+		Token:            *token,
+		WorkspaceRoot:    *workspaceRoot,
+		ToolsConfigPath:  *toolsConfig,
+		RegisterURL:      *registerURL,
+		AllowedOrigins:   splitList(*allowOrigins),
+		AllowedHosts:     splitList(*allowHosts),
 	}
 
 	if *probeOnly {
@@ -100,6 +107,7 @@ func main() {
 	}
 
 	httpSrv := &http.Server{
+		BaseContext:       func(net.Listener) context.Context { return ctx },
 		Addr:              cfg.ListenAddr,
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,

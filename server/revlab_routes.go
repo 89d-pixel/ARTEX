@@ -115,7 +115,10 @@ type revlabService struct {
 	streamClient *http.Client
 
 	// ctx is the parent of every bridge; cancelled when the server stops.
-	ctx context.Context
+	ctx          context.Context
+	analysisRuns revlabRunWorkers
+	observations runtimeObservationWorkers
+	experiments  runtimeExperimentWorkers
 
 	// Bridge timing; tests shorten them. A bridge is reclaimed after two
 	// consecutive idle checks with no subscriber, reconnects when upstream
@@ -276,6 +279,9 @@ func (svc *revlabService) close() {
 	if svc == nil {
 		return
 	}
+	svc.experiments.close()
+	svc.observations.close()
+	svc.analysisRuns.close()
 	svc.bridgeMu.Lock()
 	svc.closed = true
 	for k, b := range svc.bridges {
@@ -310,12 +316,24 @@ func (s *Server) registerRevlabRoutes(mux *apiMux) {
 	// Project workbench: inspect/edit/delete a project, launch tasks from it, list its tasks.
 	handle("GET /api/revlab/targets/{id}", s.revlabGetTarget)
 	handle("PATCH /api/revlab/targets/{id}", s.revlabPatchTarget)
+	handle("GET /api/revlab/targets/{id}/delete-check", s.revlabDeleteCheck)
 	handle("DELETE /api/revlab/targets/{id}", s.revlabDeleteTarget)
 	handle("POST /api/revlab/targets/{id}/launch-task", s.revlabLaunchTask)
 	handle("GET /api/revlab/targets/{id}/tasks", s.revlabTargetTasks)
 	// Unified project research workspace: goal, research lines, structured evidence entries & snapshot import.
 	handle("GET /api/revlab/targets/{id}/research", s.revlabGetResearch)
 	handle("GET /api/revlab/targets/{id}/analysis-summary", s.revlabAnalysisSummary)
+	// Archived evidence is available independently of device collection.
+	s.registerRevlabRuntimeSnapshots(handle)
+	s.registerRevlabRuntimeObservations(handle)
+	s.registerRevlabRuntimeExperiments(handle)
+	s.registerRevlabCodeRecovery(handle)
+	s.registerRevlabPackageVersions(handle)
+	handle("GET /api/revlab/targets/{id}/analysis-runs", s.revlabAnalysisRuns)
+	handle("POST /api/revlab/targets/{id}/analysis-runs", s.revlabAnalysisRuns)
+	for _, action := range []string{"pause", "resume", "cancel"} {
+		handle("POST /api/revlab/targets/{id}/analysis-runs/{runID}/"+action, s.revlabAnalysisRuns)
+	}
 	handle("PUT /api/revlab/targets/{id}/research/goal", s.revlabUpdateResearchGoal)
 	handle("POST /api/revlab/targets/{id}/research/lines", s.revlabCreateResearchLine)
 	handle("PATCH /api/revlab/targets/{id}/research/lines/{lineId}", s.revlabUpdateResearchLine)
@@ -2383,7 +2401,24 @@ func (s *Server) revlabLinkTask(ctx context.Context, targetID string, taskID int
 }
 
 func (s *Server) revlabLinkAnalysisTask(ctx context.Context, targetID string, taskID int64, via string, scope revlabAnalysisScope) error {
+	svc := s.revlabSvc()
+	svc.analysisRuns.bindingMu.Lock()
+	defer svc.analysisRuns.bindingMu.Unlock()
 	id := strconv.FormatInt(taskID, 10)
+	links, err := svc.store.ListEntities(ctx, targetID, revlabstore.ProjectTaskEntityKind)
+	if err != nil {
+		return err
+	}
+	for _, link := range links {
+		if link.ID != revlabProjectTaskEntityID(targetID, id) {
+			continue
+		}
+		// Import is an attachment, never a change of ownership.
+		if scope.Mode == "" || (link.Name == id && link.Attrs["via"] == via && link.Attrs["project_id"] == scope.ProjectID && link.Attrs["analysis_mode"] == scope.Mode && link.Attrs["research_line_id"] == scope.LineID) {
+			return nil
+		}
+		return revlabErrf(http.StatusConflict, "task already bound to a different analysis")
+	}
 	attrs := map[string]any{"task_id": id, "via": via, "linked_at": time.Now().UTC().Format(time.RFC3339)}
 	if scope.Mode != "" {
 		attrs["project_id"], attrs["analysis_mode"], attrs["research_line_id"] = scope.ProjectID, scope.Mode, scope.LineID
@@ -2533,6 +2568,7 @@ func (s *Server) revlabUpdateProjectMeta(ctx context.Context, targetID string, s
 	if !changed {
 		return attrs, nil
 	}
+	attrs["runtime_binding_generation"] = randomHex(16)
 	attrs["updated_at"] = time.Now().UTC().Format(time.RFC3339)
 	err = s.revlabSvc().store.UpsertEntities(ctx, []revlabstore.EntityRecord{{
 		ID:       revlabProjectMetaEntityID(targetID),
@@ -2877,30 +2913,50 @@ func (idx revlabTaskIndex) linked(t revlabstore.TargetRecord, links []revlabstor
 	return out
 }
 
+// Paused and queued are manager overlays: the persisted status may still
+// describe the preceding execution. Never mutate the manager's DTO.
+func revlabTaskDisplayStatus(d *TaskDTO) string {
+	if d == nil {
+		return ""
+	}
+	if d.Paused {
+		return "paused"
+	}
+	if d.Queued {
+		return "queued"
+	}
+	return strings.ToLower(strings.TrimSpace(d.Status))
+}
+
+func revlabTaskDisplayRank(status string) int {
+	switch status {
+	case "running":
+		return 0
+	case "queued":
+		return 1
+	case "paused":
+		return 2
+	case "created":
+		return 3
+	default:
+		return 4
+	}
+}
+
 // revlabActiveTask picks the task a project card should highlight: a live
 // one (running > queued > paused > created) before the newest finished one.
 func revlabActiveTask(tasks []revlabLinkedTask) (string, string) {
 	if len(tasks) == 0 {
 		return "", ""
 	}
-	rank := map[string]int{"running": 0, "queued": 1, "paused": 2}
-	best, bestRank := -1, len(rank)
-	for i, lt := range tasks {
-		if lt.DTO == nil {
-			continue
-		}
-		if r, ok := rank[lt.DTO.Status]; ok && r < bestRank {
-			best, bestRank = i, r
+	best, status := tasks[0].ID, revlabTaskDisplayStatus(tasks[0].DTO)
+	for _, lt := range tasks[1:] {
+		candidate := revlabTaskDisplayStatus(lt.DTO)
+		if revlabTaskDisplayRank(candidate) < revlabTaskDisplayRank(status) {
+			best, status = lt.ID, candidate
 		}
 	}
-	if best < 0 {
-		best = 0 // tasks is newest-first
-	}
-	status := ""
-	if tasks[best].DTO != nil {
-		status = tasks[best].DTO.Status
-	}
-	return tasks[best].ID, status
+	return best, status
 }
 
 // --- Project summaries ---
@@ -3029,54 +3085,21 @@ func (s *Server) revlabDeleteTarget(w http.ResponseWriter, r *http.Request) {
 	unlockGraph := revlabLockGraph(t.ID)
 	defer unlockGraph()
 
-	current, ok, err := svc.store.GetTargetByID(r.Context(), t.ID)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
+	snapshot, impact, ok := s.revlabDeletionImpact(w, r, t)
 	if !ok {
-		writeErr(w, http.StatusNotFound, fmt.Sprintf("project %q not found (deleted concurrently)", t.ID))
 		return
 	}
-	t = current
-	links, err := svc.store.ListEntities(r.Context(), t.ID, revlabstore.ProjectTaskEntityKind)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+	if reason := impact.conflict(r); reason != "" {
+		writeErr(w, http.StatusConflict, reason)
 		return
 	}
-	for _, linked := range s.revlabBuildTaskIndex().linked(t, links) {
-		if linked.DTO == nil {
-			continue
-		}
-		status := linked.DTO.Status
-		if linked.DTO.Queued {
-			status = "queued"
-		}
-		if linked.DTO.Paused {
-			status = "paused"
-		}
-		switch status {
-		case "created", "running", "active", "queued", "paused", "preparing":
-			writeErr(w, http.StatusConflict, fmt.Sprintf("project %q is linked to task #%s in %s state; stop or finish the task before deleting it", t.ID, linked.ID, status))
-			return
-		}
-	}
-
-	if !queryTruthy(r.URL.Query().Get("force")) {
-		excludeProject := strings.TrimSpace(r.URL.Query().Get("project_id"))
-		hasRefs, refErr := svc.store.HasOtherProjectReferences(r.Context(), t.ID, excludeProject)
-		if refErr != nil {
-			writeErr(w, http.StatusInternalServerError, "check business project references: "+refErr.Error())
-			return
-		}
-		if hasRefs {
-			writeErr(w, http.StatusConflict, fmt.Sprintf("target %q is still referenced by one or more business projects; detach it first or pass force=1", t.ID))
-			return
-		}
-	}
-
+	t = snapshot.Target
 	samplePath := svc.revlabUnboundUploadPath(t)
-	deleted, err := svc.store.DeleteTarget(r.Context(), t.ID)
+	deleted, err := svc.store.DeleteTargetIfUnchanged(r.Context(), snapshot)
+	if errors.Is(err, revlabstore.ErrTargetDeleteChanged) {
+		writeErr(w, http.StatusConflict, err.Error())
+		return
+	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -3462,10 +3485,25 @@ func (s *Server) revlabTargetTasks(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	// An explicit empty project_id requests the unscoped workspace. Keep the
+	// legacy target-wide response for clients that omitted the parameter.
+	scope := revlabAnalysisScope{Mode: "full"}
+	if !scope.validate(w, r, s, t.ID) {
+		return
+	}
+	scoped := r.URL.Query().Has("project_id")
+	var allowed map[string]revlabAnalysisTask
+	if scoped {
+		view := revlabAnalysisSummaryDTO{TargetID: t.ID, ProjectID: scope.ProjectID, Mode: "full"}
+		allowed = view.scopedTaskLinks(t.TaskID, links)
+	}
 	linked := s.revlabBuildTaskIndex().linked(t, links)
 	subgraphStats, _ := svc.store.CountTaskSubgraphStats(r.Context(), t.ID)
 	out := make([]map[string]any, 0, len(linked))
 	for _, lt := range linked {
+		if _, ok := allowed[lt.ID]; scoped && !ok {
+			continue
+		}
 		item := map[string]any{"id": lt.ID, "linked_via": lt.Via, "status": ""}
 		if tid, pErr := strconv.ParseInt(lt.ID, 10, 64); pErr == nil && tid > 0 {
 			st := subgraphStats[tid]
@@ -3477,15 +3515,20 @@ func (s *Server) revlabTargetTasks(w http.ResponseWriter, r *http.Request) {
 		}
 		if d := lt.DTO; d != nil {
 			item["name"] = d.Name
-			item["status"] = d.Status
+			item["status"] = revlabTaskDisplayStatus(d)
 			item["created_at"] = d.CreatedAt
 			item["tokens"] = d.Tokens
 			item["goals_total"] = d.GoalsTotal
 			item["goals_met"] = d.GoalsMet
 			item["findings"] = d.Findings
 			item["paused"] = d.Paused
+			item["queued"] = d.Queued
 		}
 		out = append(out, item)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"target_id": t.ID, "tasks": out})
+	response := map[string]any{"target_id": t.ID, "tasks": out}
+	if scoped {
+		response["project_id"] = scope.ProjectID
+	}
+	writeJSON(w, http.StatusOK, response)
 }

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -748,6 +749,8 @@ func (s *Server) revlabUpdateResearchEntry(w http.ResponseWriter, r *http.Reques
 
 	updated, found, err := svc.store.ReviewResearchEntryAtomic(ctx, t.ID, projectID, entryID, expectedVer, func(existing *revlabstore.ResearchEntryRecord) error {
 		prevStatus := revlabstore.DeriveLedgerStatus(*existing)
+		before := *existing
+		beforeMetaNode := revlabMetaString(existing.Meta, "node_id")
 		if req.LineID != nil {
 			existing.LineID = strings.TrimSpace(*req.LineID)
 		}
@@ -796,12 +799,35 @@ func (s *Server) revlabUpdateResearchEntry(w http.ResponseWriter, r *http.Reques
 			return revlabErrf(http.StatusBadRequest, "entry title or body is required")
 		}
 		newStatus := revlabstore.DeriveLedgerStatus(*existing)
+		// Compare normalized values inside the CAS. A review belongs to the
+		// original claim and scope, not to the mutable entry ID alone.
+		ownerChanged := before.LineID != existing.LineID || before.TaskID != existing.TaskID ||
+			before.ApplicableTargetID != existing.ApplicableTargetID
+		claimChanged := before.Kind != existing.Kind || before.Title != existing.Title ||
+			before.Body != existing.Body || before.Source != existing.Source || before.NodeID != existing.NodeID ||
+			beforeMetaNode != revlabMetaString(existing.Meta, "node_id") ||
+			!slices.Equal(before.EvidenceRefs, existing.EvidenceRefs) ||
+			!slices.Equal(before.SupportingRefs, existing.SupportingRefs) ||
+			!slices.Equal(before.ContradictingRefs, existing.ContradictingRefs)
+		note := ""
+		if ownerChanged || claimChanged || newStatus != prevStatus {
+			existing.ReviewedBy, existing.ReviewedAt = "", nil
+			if newStatus == revlabstore.LedgerStatusReviewed {
+				newStatus = revlabstore.LedgerStatusStale
+			}
+			if ownerChanged {
+				note = "Entry ownership changed; review required"
+			} else if claimChanged && prevStatus == revlabstore.LedgerStatusReviewed {
+				note = "Reviewed evidence changed; review required"
+			}
+		}
 		existing.LedgerStatus = newStatus
 		revlabstore.AppendEntryRevision(existing, revlabstore.ResearchEntryRevision{
 			Action:    "updated",
 			Actor:     actor,
 			FromState: prevStatus,
 			ToState:   newStatus,
+			Note:      note,
 			Timestamp: time.Now().UTC(),
 		})
 		return nil

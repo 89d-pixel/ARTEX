@@ -1,9 +1,6 @@
 "use client";
 
-import { progressCounts } from "@/components/revlab/detail-availability";
 import * as React from "react";
-import {AnalysisOutcomePanel} from "@/components/revlab/analysis-outcome-panel";
-import {analysisScopeKey,type AnalysisMode} from "@/components/revlab/analysis-summary";
 
 import Link from "next/link";
 
@@ -44,6 +41,9 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { AnalysisOutcomePanel } from "@/components/revlab/analysis-outcome-panel";
+import type { AnalysisIntent } from "@/components/revlab/analysis-runs";
+import { type AnalysisMode, analysisScopeKey, taskState } from "@/components/revlab/analysis-summary";
 import {
   attachBusinessProjectObject,
   createResearchEntry,
@@ -67,10 +67,8 @@ import {
 } from "@/components/revlab/api";
 import { BusinessProjectsPanel } from "@/components/revlab/business-projects-panel";
 import { CallGraph } from "@/components/revlab/call-graph";
-import {
-  isNodeDynamicallyVerified,
-  resolveGraphCoverage,
-} from "@/components/revlab/contract-utils";
+import { isNodeDynamicallyVerified, resolveGraphCoverage } from "@/components/revlab/contract-utils";
+import { progressCounts } from "@/components/revlab/detail-availability";
 import type { DeviceAppLaunch } from "@/components/revlab/device-app-picker";
 import { DeviceCenter } from "@/components/revlab/device-center";
 import { deviceKey, isAppPickableDevice, kindMeta, present, targetLabel } from "@/components/revlab/device-meta";
@@ -100,10 +98,11 @@ import { ProjectOverview } from "@/components/revlab/project-overview";
 import { ProjectReport } from "@/components/revlab/project-report";
 import { ProjectResearch } from "@/components/revlab/project-research";
 import { HostdQuickStart, ReadinessBar } from "@/components/revlab/readiness";
+import { RuntimeExperimentDock } from "@/components/revlab/runtime-experiment-dock";
+import { RuntimeSessionProvider } from "@/components/revlab/runtime-session-context";
 import { defaultSampleSource, type SampleSource, SampleSourcePanel } from "@/components/revlab/sample-source";
 import { StructInspectorPanel } from "@/components/revlab/struct-inspector";
 import { ToolkitPanel } from "@/components/revlab/toolkit-panel";
-import { UnifiedTimelinePanel } from "@/components/revlab/unified-timeline";
 import type {
   CallGraphNode,
   DeviceControlState,
@@ -121,6 +120,7 @@ import type {
   RevlabTool,
   RevlabTopicLens,
 } from "@/components/revlab/types";
+import { UnifiedTimelinePanel } from "@/components/revlab/unified-timeline";
 import { visibleProjects } from "@/components/revlab/visible-projects";
 import type { WorkflowGraphSignals, WorkflowOpenOptions, WorkflowSub } from "@/components/revlab/workflow-pipeline";
 import { Badge } from "@/components/ui/badge";
@@ -153,7 +153,18 @@ import { cn } from "@/lib/utils";
 
 const VIEWS = ["projects", "workspace", "devices", "hosts", "toolkit", "setup"] as const;
 type View = (typeof VIEWS)[number];
-const SUBS = ["overview", "code", "graph", "structs", "locator", "timeline", "screen", "research", "tasks", "report"] as const;
+const SUBS = [
+  "overview",
+  "code",
+  "graph",
+  "structs",
+  "locator",
+  "timeline",
+  "screen",
+  "research",
+  "tasks",
+  "report",
+] as const;
 const SUB_QUERY_VALUES = [...SUBS, "device"] as const;
 type WorkspaceSub = (typeof SUBS)[number];
 
@@ -290,6 +301,7 @@ export default function RevlabPage() {
   // One AI-task dialog for the whole page; the call graph, project cards, sample
   // picker and Device Center all route their "launch AI task" requests here.
   const [launchReq, setLaunchReq] = React.useState<LaunchTaskRequest | null>(null);
+  const [analysisIntent, setAnalysisIntent] = React.useState<AnalysisIntent>();
   const [lastProjectId, setLastProjectId] = React.useState<string | null>(null);
   const [localBindings, setLocalBindings] = React.useState<LocalBindings>({});
   // Bumped after a task launch so the workspace's task list refetches immediately.
@@ -661,6 +673,36 @@ export default function RevlabPage() {
   // Requests from components that may already be unmounted (the APK picker's sheet closes on pull).
   useLaunchTaskRequests(openLaunchTask);
 
+  // Carry only the draft, never a device selection or an implicit task creation.
+  const launchTargetId = launchReq?.target?.id ?? launchReq?.targetId;
+  const openAnalysis = (goal: string) => {
+    if (!launchReq || !launchTargetId) return;
+    const projectId =
+      businessProjects.find(
+        (bp) => bp.id === activeBusinessProjectId && bp.objects.some((object) => object.target_id === launchTargetId),
+      )?.id ?? "";
+    const mode = launchReq.analysisMode ?? (launchReq.researchLine ? "feature" : "full");
+    const line = mode === "feature" ? launchReq.researchLine : undefined;
+    if (
+      (launchReq.businessProjectId !== undefined && launchReq.businessProjectId !== projectId) ||
+      (mode === "feature" && (!line?.id || line.target_id !== launchTargetId || (line.project_id ?? "") !== projectId))
+    ) {
+      toast.error(t("Analysis scope mismatch"));
+      return;
+    }
+    setAnalysisIntent({
+      targetId: launchTargetId,
+      projectId,
+      mode,
+      lineId: line?.id,
+      goal,
+      strategy: launchReq.analysisStrategy ?? "auto",
+      consume: () => setAnalysisIntent(undefined),
+    });
+    setLaunchReq(null);
+    openProject(launchTargetId, "overview");
+  };
+
   const openSampleSheet = (source?: SampleSource, businessProjectId?: string | null) => {
     setAttachToBusinessProjectId(businessProjectId ?? null);
     setSampleSource(source ?? defaultSampleSource(devices));
@@ -726,9 +768,9 @@ export default function RevlabPage() {
     openProject(id, "screen");
   };
 
-  const deleteProject = async (project: RevlabTarget) => {
+  const deleteProject = async (project: RevlabTarget, detachIds: readonly string[]) => {
     try {
-      await deleteTarget(project.id);
+      await deleteTarget(project.id, detachIds);
     } catch (e) {
       toast.error(t("Delete failed: {error}", { error: errText(e) }));
       throw e;
@@ -878,10 +920,7 @@ export default function RevlabPage() {
       aria-label={t("RevLab workbench")}
       data-content-padding={inWorkspace ? "false" : undefined}
       style={inWorkspace ? { height: `calc(100dvh - ${workspaceTopPx}px)` } : undefined}
-      className={cn(
-        "relative flex min-w-0 flex-1 flex-col",
-        inWorkspace ? "min-h-0 overflow-hidden" : "gap-3 pb-10",
-      )}
+      className={cn("relative flex min-w-0 flex-1 flex-col", inWorkspace ? "min-h-0 overflow-hidden" : "gap-3 pb-10")}
       onDragEnter={onDragEnter}
       onDragLeave={onDragLeave}
       onDragOver={(e) => isFileDrag(e) && e.preventDefault()}
@@ -974,7 +1013,9 @@ export default function RevlabPage() {
                   onClick={() => go({ view: id })}
                   className={cn(
                     "inline-flex h-7 items-center gap-1.5 rounded-md px-2 transition-colors",
-                    view === id ? "bg-muted text-foreground font-medium" : "text-muted-foreground hover:text-foreground",
+                    view === id
+                      ? "bg-muted text-foreground font-medium"
+                      : "text-muted-foreground hover:text-foreground",
                   )}
                 >
                   <Icon className="size-3.5" />
@@ -1072,7 +1113,13 @@ export default function RevlabPage() {
       {view === "workspace" &&
         (activeProject ? (
           <ProjectWorkspace
-            key={activeProject.id}
+            analysisIntent={analysisIntent}
+            key={analysisScopeKey(
+              activeProject.id,
+              businessProjects.find(
+                (bp) => bp.id === activeBusinessProjectId && bp.objects.some((o) => o.target_id === activeProject.id),
+              )?.id,
+            )}
             project={activeProject}
             projects={projects}
             devices={devices}
@@ -1218,6 +1265,7 @@ export default function RevlabPage() {
       {launchReq && (
         <LaunchTaskDialog
           {...launchReq}
+          onOpenAnalysis={projects.some((project) => project.id === launchTargetId) ? openAnalysis : undefined}
           open
           onOpenChange={(open) => {
             if (!open) setLaunchReq(null);
@@ -1227,7 +1275,7 @@ export default function RevlabPage() {
               const project = projects.find((p) => p.id === info.targetId);
               patchProject(info.targetId, {
                 active_task_id: task.id,
-                active_task_status: task.status || "running",
+                active_task_status: taskState(task),
                 task_ids: [...new Set([task.id, ...(project?.task_ids ?? [])])],
               });
             }
@@ -1264,7 +1312,7 @@ export default function RevlabPage() {
 // Project workspace
 // ---------------------------------------------------------------------------
 
-function useProjectTasks(project: RevlabTarget, reloadKey: number) {
+function useProjectTasks(project: RevlabTarget, reloadKey: number, projectId: string) {
   const [tasks, setTasks] = React.useState<RevlabProjectTask[]>([]);
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState<string | null>(null);
@@ -1272,7 +1320,7 @@ function useProjectTasks(project: RevlabTarget, reloadKey: number) {
   ref.current = project;
   const reqSeqRef = React.useRef(0);
   const mountedRef = React.useRef(true);
-  const serverRunning = isRunningTaskStatus(project.active_task_status);
+  const linkedIds = JSON.stringify(project.task_ids ?? []);
 
   React.useEffect(() => {
     mountedRef.current = true;
@@ -1285,13 +1333,14 @@ function useProjectTasks(project: RevlabTarget, reloadKey: number) {
   const fetchTasks = React.useCallback(async (): Promise<boolean> => {
     const seq = ++reqSeqRef.current;
     try {
-      const list = await listProjectTasks(ref.current);
+      const list = await listProjectTasks(ref.current, projectId);
       if (!mountedRef.current || seq !== reqSeqRef.current) return true;
-      setTasks(list);
+      setTasks(list.map((task) => ({ ...task, status: taskState(task) })));
       setError(null);
       return true;
     } catch (e: unknown) {
       if (mountedRef.current && seq === reqSeqRef.current) {
+        setTasks([]);
         setError(errText(e));
       }
       return false;
@@ -1300,20 +1349,21 @@ function useProjectTasks(project: RevlabTarget, reloadKey: number) {
         setLoading(false);
       }
     }
-  }, []);
+  }, [projectId]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: reloadKey / active task are refetch triggers.
   React.useEffect(() => {
     setLoading(true);
     void fetchTasks();
-  }, [project.id, reloadKey, project.active_task_id, project.active_task_status, fetchTasks]);
+  }, [project.id, reloadKey, linkedIds, project.active_task_id, project.active_task_status, fetchTasks]);
 
-  const running = tasks.some((x) => isRunningTaskStatus(x.status) && !x.paused) || serverRunning;
+  const running = tasks.some((task) => task.status === "running");
+  const poll = running || !!error || tasks.some((task) => task.status === "created" || task.status === "queued");
 
   // P1-10: Sequential setTimeout poll scheduled strictly AFTER previous fetch finishes,
   // with exponential backoff on errors so slow (>6s) responses are never starved.
   React.useEffect(() => {
-    if (!running) return;
+    if (!poll) return;
     let cancelled = false;
     let inFlight = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
@@ -1322,8 +1372,7 @@ function useProjectTasks(project: RevlabTarget, reloadKey: number) {
     const scheduleNext = () => {
       if (cancelled) return;
       if (timer) clearTimeout(timer);
-      const delay =
-        consecutiveErrors === 0 ? TASK_POLL_MS : Math.min(TASK_POLL_MS * 2 ** consecutiveErrors, 30_000);
+      const delay = consecutiveErrors === 0 ? TASK_POLL_MS : Math.min(TASK_POLL_MS * 2 ** consecutiveErrors, 30_000);
       timer = setTimeout(async () => {
         timer = null;
         if (cancelled) return;
@@ -1353,7 +1402,7 @@ function useProjectTasks(project: RevlabTarget, reloadKey: number) {
       if (timer) clearTimeout(timer);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [running, fetchTasks]);
+  }, [poll, fetchTasks]);
 
   return { tasks, loading, error, running, reload: fetchTasks };
 }
@@ -1463,6 +1512,7 @@ interface ProjectWorkspaceProps {
   onAddSample: (source: "upload" | "device") => void;
   onDelete: () => void;
   onLaunchTask: (req: LaunchTaskRequest) => void;
+  analysisIntent?: AnalysisIntent;
   onDeviceStatus: (key: string, s: DeviceControlState) => void;
   onOpenDeviceCenter: () => void;
   /** Business project this sample is being viewed under (R02 scoping), if any. */
@@ -1489,17 +1539,31 @@ function ProjectWorkspace({
   onPatchProject,
   onAddSample,
   onDelete,
-  onLaunchTask:launchTask,
+  onLaunchTask: launchTask,
+  analysisIntent,
   onDeviceStatus,
   onOpenDeviceCenter,
   businessProject,
 }: ProjectWorkspaceProps) {
-  const { tasks, loading: tasksLoading, error: tasksError, running, reload } = useProjectTasks(project, tasksReloadKey);
+  const {
+    tasks,
+    loading: tasksLoading,
+    error: tasksError,
+    running,
+    reload,
+  } = useProjectTasks(project, tasksReloadKey, businessProject?.id ?? "");
   const [research, setResearch] = React.useState<RevlabResearchWorkspace | null>(null);
-  const modeKey=analysisScopeKey(project.id,businessProject?.id);
-  const [modePref,setModePref]=React.useState<{key:string;mode:AnalysisMode}>({key:modeKey,mode:lsGet(modeKey)==='feature'?'feature':'full'});
-  const analysisMode:AnalysisMode=modePref.key===modeKey?modePref.mode:(lsGet(modeKey)==='feature'?'feature':'full');
-  const changeMode=(mode:AnalysisMode)=>{lsSet(modeKey,mode);setModePref({key:modeKey,mode})};
+  const modeKey = analysisScopeKey(project.id, businessProject?.id);
+  const [modePref, setModePref] = React.useState<{ key: string; mode: AnalysisMode }>({
+    key: modeKey,
+    mode: lsGet(modeKey) === "feature" ? "feature" : "full",
+  });
+  const analysisMode: AnalysisMode =
+    modePref.key === modeKey ? modePref.mode : lsGet(modeKey) === "feature" ? "feature" : "full";
+  const changeMode = (mode: AnalysisMode) => {
+    lsSet(modeKey, mode);
+    setModePref({ key: modeKey, mode });
+  };
   const [researchLoading, setResearchLoading] = React.useState(true);
   const [researchLoaded, setResearchLoaded] = React.useState(false);
   const [researchError, setResearchError] = React.useState<string | null>(null);
@@ -1531,12 +1595,28 @@ function ProjectWorkspace({
   const [timelineFocusReq, setTimelineFocusReq] = React.useState<{ seq: number; requestSeq: number } | null>(null);
   const focusSeqRef = React.useRef(0);
   const [activeLineId, setActiveLineId] = React.useState<string>("");
-  const onLaunchTask=(request:LaunchTaskRequest)=>{
-    const line=request.researchLine??research?.lines.find(l=>l.id===activeLineId);
-    const mode=request.analysisMode??(request.researchLine?'feature':analysisMode);
-    if(mode==='feature'&&!line){toast.error(t('Select a research line to constrain the analysis.'));onSubChange('research');return;}
-    launchTask({...request,analysisMode:mode,businessProjectId:request.businessProjectId??businessProject?.id,researchLine:mode==='feature'?line:request.researchLine,researchGoal:mode==='feature'?(request.researchGoal||line?.summary||line?.title):request.researchGoal});
-  };
+  const onLaunchTask = React.useCallback(
+    (request: LaunchTaskRequest) => {
+      const line = request.researchLine ?? research?.lines.find((l) => l.id === activeLineId);
+      const mode = request.analysisMode ?? (request.researchLine ? "feature" : analysisMode);
+      if (mode === "feature" && !line) {
+        toast.error(t("Select a research line to constrain the analysis."));
+        onSubChange("research");
+        return;
+      }
+      launchTask({
+        ...request,
+        analysisMode: mode,
+        businessProjectId: request.businessProjectId ?? businessProject?.id,
+        researchLine: mode === "feature" ? line : request.researchLine,
+        researchGoal:
+          mode === "feature"
+            ? [request.researchGoal, line?.summary, line?.title].find((value) => Boolean(value))
+            : request.researchGoal,
+      });
+    },
+    [activeLineId, analysisMode, businessProject?.id, launchTask, onSubChange, research?.lines],
+  );
   const [layoutPreset, setLayoutPreset] = React.useState<RevlabIDELayoutPreset>("focus");
   const [lockSelection, setLockSelection] = React.useState(false);
   const [searchOpen, setSearchOpen] = React.useState(false);
@@ -1575,7 +1655,7 @@ function ProjectWorkspace({
     project,
     sub === "overview",
     running,
-    graphReloadKey + dynamicTraceTick + workspaceRefreshVersion,
+    graphReloadKey + dynamicTraceTick + workspaceRefreshVersion + tasksReloadKey,
   );
 
   React.useEffect(() => {
@@ -1614,7 +1694,12 @@ function ProjectWorkspace({
     }
     setNavHistory((prev) => {
       const head = prev[navIdx];
-      if (head && head.sub === sub && head.layoutPreset === layoutPreset && head.selectedNodeId === currentSelectedNodeId) {
+      if (
+        head &&
+        head.sub === sub &&
+        head.layoutPreset === layoutPreset &&
+        head.selectedNodeId === currentSelectedNodeId
+      ) {
         return prev;
       }
       const sliced = prev.slice(0, navIdx + 1);
@@ -1854,10 +1939,7 @@ function ProjectWorkspace({
 
   React.useEffect(() => {
     try {
-      window.localStorage.setItem(
-        wsStateStorageKey,
-        JSON.stringify({ lineId: activeLineId, layout: layoutPreset }),
-      );
+      window.localStorage.setItem(wsStateStorageKey, JSON.stringify({ lineId: activeLineId, layout: layoutPreset }));
     } catch {
       /* ignore */
     }
@@ -1871,6 +1953,43 @@ function ProjectWorkspace({
       setActiveLineId(lines[0].id);
     }
   }, [research?.lines, activeLineId]);
+
+  React.useEffect(() => {
+    if (!analysisIntent || sub !== "overview") return;
+    if (analysisIntent.targetId !== project.id || analysisIntent.projectId !== (businessProject?.id ?? "")) {
+      analysisIntent.consume();
+      return;
+    }
+    if (analysisIntent.mode === "feature") {
+      if (!researchLoaded && !researchError) return;
+      const line = research?.lines.find(
+        (item) =>
+          item.id === analysisIntent.lineId &&
+          item.target_id === project.id &&
+          (item.project_id ?? "") === analysisIntent.projectId,
+      );
+      if (!line) {
+        toast.error(t("Analysis scope mismatch"));
+        analysisIntent.consume();
+        return;
+      }
+      setActiveLineId(line.id);
+    }
+    if (analysisIntent.mode !== analysisMode) {
+      lsSet(modeKey, analysisIntent.mode);
+      setModePref({ key: modeKey, mode: analysisIntent.mode });
+    }
+  }, [
+    analysisIntent,
+    analysisMode,
+    modeKey,
+    sub,
+    project.id,
+    businessProject?.id,
+    research?.lines,
+    researchLoaded,
+    researchError,
+  ]);
 
   // Global IDE keyboard shortcuts: Cmd/Ctrl+K (Global Search) & Alt+Left/Right (Nav History).
   // P2-01: Ignore Alt+ArrowLeft/Right inside editable fields, during IME composition, or when dialogs are open.
@@ -1992,9 +2111,7 @@ function ProjectWorkspace({
         );
         const mergedLines = nextLines.some((l) => l.id === targetLineId)
           ? nextLines.map((l) =>
-              l.id === targetLineId
-                ? { ...l, entries: [...l.entries.filter((e) => e.id !== entry.id), entry] }
-                : l,
+              l.id === targetLineId ? { ...l, entries: [...l.entries.filter((e) => e.id !== entry.id), entry] } : l,
             )
           : nextLines;
         handleResearchChange({
@@ -2039,9 +2156,8 @@ function ProjectWorkspace({
   const researchEntryTotal = research
     ? research.lines.reduce((sum, l) => sum + l.entries.length, 0)
     : (project.research_entry_count ?? 0);
-  const runningTasks = tasks.filter((x) => isRunningTaskStatus(x.status) && !x.paused);
-  const runningId =
-    runningTasks[0]?.id ?? (isRunningTaskStatus(project.active_task_status) ? project.active_task_id : undefined);
+  const runningTasks = tasks.filter((x) => taskState(x) === "running");
+  const runningId = runningTasks[0]?.id;
   const selectedProjectTargets = React.useMemo(() => {
     if (!businessProject) return projects;
     const allowed = new Set(businessProject.objects.map((o) => o.target_id));
@@ -2075,7 +2191,9 @@ function ProjectWorkspace({
     {
       id: "home",
       label: t("Home"),
-      items: [{ id: "overview", label: t("Overview"), title: t("Project overview and settings"), icon: LayoutDashboardIcon }],
+      items: [
+        { id: "overview", label: t("Overview"), title: t("Project overview and settings"), icon: LayoutDashboardIcon },
+      ],
     },
     {
       id: "analyze",
@@ -2177,526 +2295,615 @@ function ProjectWorkspace({
   );
 
   return (
-    <div
-      data-testid="workspace-shell"
-      className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background"
+    <RuntimeSessionProvider
+      key={JSON.stringify([project.id, project.sha256, businessProject?.id, analysisMode, activeLineId])}
+      initialBinding={{
+        host_id: project.host_id ?? "",
+        device_id: project.device_id ?? "",
+        package: project.package_name ?? "",
+        branch: "main",
+        consent: false,
+      }}
     >
-      {/* Row 1: Compact 44px Project Context Bar */}
-      <header
-        data-testid="project-context-bar"
-        className="flex h-11 shrink-0 flex-nowrap items-center gap-1.5 overflow-hidden border-b bg-card px-2 xl:px-2.5"
+      <RuntimeExperimentDock />
+      <div
+        data-testid="workspace-shell"
+        className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background"
       >
-        <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-hidden xl:gap-1.5">
-          <Button
-            size="icon"
-            variant="ghost"
-            className="size-7 shrink-0"
-            onClick={onBack}
-            title={t("All projects")}
-            aria-label={t("All projects")}
-          >
-            <ChevronLeftIcon className="size-4" />
-          </Button>
-
-          <Select value={project.id} onValueChange={(v) => v && v !== project.id && onSwitchProject(v)}>
-            <SelectTrigger
-              className="h-7 w-auto min-w-[60px] max-w-[120px] shrink gap-1 overflow-hidden px-1.5 text-xs font-semibold xl:max-w-[152px] xl:px-2 2xl:max-w-[165px] [&>[data-slot=select-value]]:min-w-0 [&>[data-slot=select-value]]:flex-1 [&>[data-slot=select-value]]:overflow-hidden [&>[data-slot=select-value]]:truncate"
-              aria-label={t("Switch project")}
-            >
-              <FolderIcon className="size-3.5 shrink-0 text-indigo-500" />
-              <SelectValue>
-                <span className="truncate">{targetLabel(project)}</span>
-              </SelectValue>
-            </SelectTrigger>
-            <SelectContent>
-              {projects.map((p) => (
-                <SelectItem key={p.id} value={p.id} className="text-xs">
-                  <span className="truncate font-medium">{targetLabel(p)}</span>
-                  <span className="text-muted-foreground ml-2 font-mono text-[10.5px]">
-                    {shortSha(p.sha256)} · {t("{n} nodes", { n: p.node_count ?? 0 })}
-                  </span>
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-
-          {(research?.lines.length ?? 0) > 0 && (
-            <Select value={activeResearchLine?.id ?? ""} onValueChange={(v) => v && setActiveLineId(v)}>
-              <SelectTrigger
-                className="h-7 w-auto min-w-[56px] max-w-[110px] shrink gap-1 overflow-hidden px-1.5 text-xs xl:max-w-[138px] xl:px-2 2xl:max-w-[155px] [&>[data-slot=select-value]]:min-w-0 [&>[data-slot=select-value]]:flex-1 [&>[data-slot=select-value]]:overflow-hidden [&>[data-slot=select-value]]:truncate"
-                aria-label={t("Active research line")}
-              >
-                <GitBranchIcon className="size-3 shrink-0 text-sky-500" />
-                <SelectValue placeholder={t("Research line")}>
-                  {activeResearchLine ? (
-                    <span className="truncate">
-                      {activeResearchLine.title} ({activeResearchLine.entries.length})
-                    </span>
-                  ) : null}
-                </SelectValue>
-              </SelectTrigger>
-              <SelectContent>
-                {(research?.lines ?? []).map((l) => (
-                  <SelectItem key={l.id} value={l.id} className="text-xs">
-                    {l.title} ({l.entries.length})
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          )}
-
-          {(numericTasks.length > 0 || activeScopeTaskId !== null) && (
-            <Select
-              value={activeScopeTaskId ? String(activeScopeTaskId) : "all"}
-              onValueChange={(v) => {
-                if (!v || v === "all") setActiveScopeTaskId(null);
-                else {
-                  const parsed = Number.parseInt(v, 10);
-                  setActiveScopeTaskId(Number.isFinite(parsed) && parsed > 0 ? parsed : null);
-                }
-              }}
-            >
-              <SelectTrigger
-                data-testid="task-scope-select"
-                className={cn(
-                  "h-7 w-auto min-w-[56px] max-w-[105px] shrink gap-1 overflow-hidden px-1.5 text-xs xl:max-w-[128px] xl:px-2 2xl:max-w-[140px] [&>[data-slot=select-value]]:min-w-0 [&>[data-slot=select-value]]:flex-1 [&>[data-slot=select-value]]:overflow-hidden [&>[data-slot=select-value]]:truncate",
-                  activeScopeTaskId && "border-indigo-500/50 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300",
-                )}
-                aria-label={t("Call graph task scope")}
-                title={t("Switch call graph scope (full target or task subgraph)")}
-              >
-                <WaypointsIcon className="size-3 shrink-0 text-indigo-500" />
-                <SelectValue>
-                  <span className="truncate">
-                    {activeScopeTaskId
-                      ? (() => {
-                          const found = numericTasks.find((x) => x.numericId === activeScopeTaskId);
-                          const base = t("Task #{id}", { id: activeScopeTaskId });
-                          return typeof found?.task.subgraph_node_count === "number"
-                            ? `${base} (${found.task.subgraph_node_count})`
-                            : base;
-                        })()
-                      : t("Full graph")}
-                  </span>
-                </SelectValue>
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="all" className="text-xs">
-                  {t("Full graph")}
-                </SelectItem>
-                {numericTasks.map(({ task, numericId }) => (
-                  <SelectItem key={task.id} value={String(numericId)} className="text-xs">
-                    <span className="font-mono">
-                      {t("Task #{id}", { id: numericId })}
-                    </span>
-                    {typeof task.subgraph_node_count === "number" && (
-                      <span className="ml-1.5 font-mono text-[10.5px] text-muted-foreground tabular-nums">
-                        ({task.subgraph_node_count})
-                      </span>
-                    )}
-                    {task.name && (
-                      <span className="ml-1.5 max-w-[140px] truncate text-[10.5px] text-muted-foreground">
-                        · {task.name}
-                      </span>
-                    )}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          )}
-
-          <Button
-            size="sm"
-            variant="outline"
-            className="h-7 shrink-0 gap-1 px-1.5 text-xs"
-            onClick={() => setSearchOpen(true)}
-            title={t("Global Workbench Search (Cmd/Ctrl+K)")}
-            aria-label={t("Global Workbench Search (Cmd/Ctrl+K)")}
-          >
-            <SearchIcon className="size-3.5" />
-            <kbd className="hidden rounded bg-muted px-1 font-mono text-[10px] text-muted-foreground xl:inline">⌘K</kbd>
-          </Button>
-        </div>
-
-        <div className="flex shrink-0 flex-nowrap items-center gap-1 xl:gap-1.5">
-          {/* Compact Layout Preset Dropdown */}
-          <Select value={layoutPreset} onValueChange={(v) => setLayoutPreset(v as RevlabIDELayoutPreset)}>
-            <SelectTrigger
-              className="h-7 w-auto min-w-[58px] max-w-[88px] shrink-0 gap-1 overflow-hidden px-1.5 text-xs xl:max-w-[98px] xl:px-2"
-              aria-label={t("IDE layout presets")}
-              title={t("IDE layout presets")}
-            >
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="focus" className="text-xs">
-                {t("Focus")}
-              </SelectItem>
-              <SelectItem value="research" className="text-xs">
-                {t("Research")}
-              </SelectItem>
-              <SelectItem value="reading" className="text-xs">
-                {t("Reading")}
-              </SelectItem>
-              <SelectItem value="observation" className="text-xs">
-                {t("Observe")}
-              </SelectItem>
-              <SelectItem value="compare" className="text-xs">
-                {t("Compare")}
-              </SelectItem>
-            </SelectContent>
-          </Select>
-
-          {/* Compact Device Selector */}
-          <DeviceBindSelect
-            devices={devices}
-            project={project}
-            onChange={onBindDevice}
-            className="h-7 w-auto min-w-[56px] max-w-[100px] shrink gap-1 overflow-hidden px-1.5 text-xs xl:max-w-[132px] xl:px-2 2xl:max-w-[145px] [&>[data-slot=select-value]]:min-w-0 [&>[data-slot=select-value]]:flex-1 [&>[data-slot=select-value]]:overflow-hidden [&>[data-slot=select-value]]:truncate"
-          />
-
-          {/* Optional subtle running task indicator */}
-          {runningId && (
-            <Link
-              href={taskHref(runningId)}
-              title={t("AI analysing #{id}", { id: runningId })}
-              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-1.5 font-mono text-[11px] font-medium text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300"
-            >
-              <PulseDot />
-              <span>#{runningId}</span>
-            </Link>
-          )}
-
-          {/* ONE Primary CTA in Workspace Chrome */}
-          <Button size="sm" variant="default" className="h-7 shrink-0 gap-1 px-2 text-xs xl:px-2.5" onClick={launch}>
-            <SparklesIcon className="size-3.5" />
-            <span>{t("Launch AI analysis")}</span>
-          </Button>
-
-          {/* Workspace Overflow Menu (···) */}
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button
-                size="icon"
-                variant="ghost"
-                className="size-7 shrink-0"
-                title={t("More")}
-                aria-label={t("More")}
-              >
-                <MoreHorizontalIcon className="size-4" />
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="w-60 text-xs">
-              <DropdownMenuLabel className="space-y-0.5 font-normal">
-                <div className="truncate font-semibold text-xs text-foreground">{targetLabel(project)}</div>
-                <div className="truncate font-mono text-[10.5px] text-muted-foreground">
-                  {projectKindLabel(project.kind)} · {project.platform} · {shortSha(project.sha256)}
-                </div>
-              </DropdownMenuLabel>
-              <DropdownMenuSeparator />
-              <DropdownMenuItem onSelect={() => onNavigateView("devices")} className="text-xs">
-                <MonitorSmartphoneIcon className="size-3.5" />
-                {t("Device Center")}
-              </DropdownMenuItem>
-              <DropdownMenuItem onSelect={() => onNavigateView("hosts")} className="text-xs">
-                <ServerIcon className="size-3.5" />
-                {t("Hosts")}
-              </DropdownMenuItem>
-              <DropdownMenuItem onSelect={() => onNavigateView("toolkit")} className="text-xs">
-                <SwordsIcon className="size-3.5" />
-                {t("Toolkit")}
-              </DropdownMenuItem>
-              <DropdownMenuItem onSelect={() => onNavigateView("setup")} className="text-xs">
-                <StethoscopeIcon className="size-3.5" />
-                {t("Setup / Doctor")}
-              </DropdownMenuItem>
-              <DropdownMenuItem asChild className="text-xs">
-                <Link href={`/function/studio?target=${encodeURIComponent(project.id)}`}>
-                  <NotebookTabsIcon className="size-3.5" />
-                  {t("Research Studio")}
-                </Link>
-              </DropdownMenuItem>
-              <DropdownMenuSeparator />
-              <DropdownMenuItem disabled={navIdx <= 0} onSelect={() => navigateHistory(-1)} className="text-xs">
-                <ArrowLeftIcon className="size-3.5" />
-                {t("Navigate back (Alt+Left)")}
-              </DropdownMenuItem>
-              <DropdownMenuItem
-                disabled={navIdx >= navHistory.length - 1}
-                onSelect={() => navigateHistory(1)}
-                className="text-xs"
-              >
-                <ArrowRightIcon className="size-3.5" />
-                {t("Navigate forward (Alt+Right)")}
-              </DropdownMenuItem>
-              <DropdownMenuItem onSelect={() => setLockSelection((v) => !v)} className="text-xs">
-                {lockSelection ? <LockIcon className="size-3.5" /> : <UnlockIcon className="size-3.5" />}
-                {lockSelection
-                  ? t("Selection locked (click to follow events)")
-                  : t("Following selection (click to lock)")}
-              </DropdownMenuItem>
-              <DropdownMenuItem
-                disabled={workspaceRefreshing}
-                onSelect={() => void handleWorkspaceRefresh()}
-                className="text-xs"
-              >
-                <RefreshCwIcon className={cn("size-3.5", workspaceRefreshing && "animate-spin")} />
-                {t("Refresh")}
-              </DropdownMenuItem>
-              <DropdownMenuSeparator />
-              <DropdownMenuItem variant="destructive" onSelect={onDelete} className="text-xs">
-                <Trash2Icon className="size-3.5" />
-                {t("Delete project")}
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
-        </div>
-      </header>
-
-      {/* Main IDE Body: Left Activity Rail + Central Workspace Area */}
-      <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
-        {/* Left Activity Rail (48px) — 4 Commercial Workflow Pillars + Activity */}
-        <nav
-          data-testid="activity-rail"
-          aria-label={t("RevLab sections")}
-          className="flex w-12 shrink-0 flex-col items-center gap-0.5 overflow-y-auto border-r bg-muted/20 py-1.5"
+        {/* Row 1: Compact 44px Project Context Bar */}
+        <header
+          data-testid="project-context-bar"
+          className="flex h-11 shrink-0 flex-nowrap items-center gap-1.5 overflow-hidden border-b bg-card px-2 xl:px-2.5"
         >
-          {activityPillars.map((pillar, pillarIdx) => (
-            <React.Fragment key={pillar.id}>
-              {pillarIdx > 0 && (
-                <div
-                  role="separator"
-                  aria-hidden="true"
-                  className={cn(
-                    "my-0.5 h-px w-6 shrink-0 bg-border/70",
-                    pillar.id === "activity" && "mt-auto",
-                  )}
-                />
-              )}
-              <div
-                role="group"
-                aria-label={pillar.label}
-                data-rail-pillar={pillar.id}
-                className="flex shrink-0 flex-col items-center gap-1"
+          <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-hidden xl:gap-1.5">
+            <Button
+              size="icon"
+              variant="ghost"
+              className="size-7 shrink-0"
+              onClick={onBack}
+              title={t("All projects")}
+              aria-label={t("All projects")}
+            >
+              <ChevronLeftIcon className="size-4" />
+            </Button>
+
+            <Select value={project.id} onValueChange={(v) => v && v !== project.id && onSwitchProject(v)}>
+              <SelectTrigger
+                className="h-7 w-auto min-w-[60px] max-w-[120px] shrink gap-1 overflow-hidden px-1.5 text-xs font-semibold xl:max-w-[152px] xl:px-2 2xl:max-w-[165px] [&>[data-slot=select-value]]:min-w-0 [&>[data-slot=select-value]]:flex-1 [&>[data-slot=select-value]]:overflow-hidden [&>[data-slot=select-value]]:truncate"
+                aria-label={t("Switch project")}
               >
-                {pillar.items.map((item) => {
-                  const Icon = item.icon;
-                  const isActive =
-                    layoutPreset === "focus"
-                      ? sub === item.id
-                      : (layoutPreset === "research" && (item.id === "graph" || item.id === "research")) ||
-                        (layoutPreset === "reading" && (item.id === "code" || item.id === "structs")) ||
-                        (layoutPreset === "observation" &&
-                          (item.id === "graph" || item.id === "screen" || (item.id === "timeline" && bottomDrawerOpen))) ||
-                        (layoutPreset === "compare" && (item.id === "report" || item.id === "locator"));
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      data-activity-sub={item.id}
-                      aria-label={item.label}
-                      aria-current={isActive ? "page" : undefined}
-                      title={`${pillar.label} · ${item.title}`}
-                      onClick={() => handleActivitySelect(item.id)}
-                      className={cn(
-                        "relative flex size-9 shrink-0 items-center justify-center rounded-md transition-colors",
-                        isActive
-                          ? "bg-accent text-accent-foreground before:absolute before:inset-y-1.5 before:left-0 before:w-0.5 before:rounded-r before:bg-primary"
-                          : item.muted
-                            ? "text-muted-foreground/55 hover:bg-muted hover:text-foreground"
-                            : "text-muted-foreground hover:bg-muted hover:text-foreground",
-                      )}
-                    >
-                      <Icon className="size-4" />
-                      {item.indicator === "online" && (
-                        <span className="absolute top-1.5 right-1.5 size-1.5 rounded-full bg-emerald-500" />
-                      )}
-                      {item.indicator === "mobile" && (
-                        <span className="absolute top-1.5 right-1.5 size-1.5 rounded-full bg-sky-500/80" />
-                      )}
-                      {item.indicator === "running" && (
-                        <span className="absolute top-1 right-1">
-                          <PulseDot />
-                        </span>
-                      )}
-                      {(!item.indicator || item.indicator === "mobile") && item.count !== undefined && (
-                        <span className="absolute right-0.5 bottom-0.5 rounded bg-muted px-0.5 font-mono text-[8.5px] leading-none text-muted-foreground tabular-nums">
-                          {item.count > 99 ? "99+" : item.count}
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            </React.Fragment>
-          ))}
-        </nav>
+                <FolderIcon className="size-3.5 shrink-0 text-indigo-500" />
+                <SelectValue>
+                  <span className="truncate">{targetLabel(project)}</span>
+                </SelectValue>
+              </SelectTrigger>
+              <SelectContent>
+                {projects.map((p) => (
+                  <SelectItem key={p.id} value={p.id} className="text-xs">
+                    <span className="truncate font-medium">{targetLabel(p)}</span>
+                    <span className="text-muted-foreground ml-2 font-mono text-[10.5px]">
+                      {shortSha(p.sha256)} · {t("{n} nodes", { n: p.node_count ?? 0 })}
+                    </span>
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
 
-        {/* Central Workspace Area */}
-        <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-          {appliedPlaybook && (sub === "graph" || layoutPreset === "research" || layoutPreset === "observation") && (
-            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-indigo-500/30 bg-indigo-500/10 px-3 py-1.5 text-xs">
-              <div className="flex min-w-0 items-center gap-2">
-                <SparklesIcon className="size-3.5 shrink-0 text-indigo-600 dark:text-indigo-400" />
-                <span className="truncate font-medium text-foreground">
-                  {t("Switched to recommended lens for playbook “{title}”", { title: appliedPlaybook.title })}
-                </span>
-              </div>
-              <div className="flex shrink-0 items-center gap-1.5">
-                <Button
-                  size="sm"
-                  className="h-6 gap-1 bg-indigo-600 px-2 text-[11px] text-white hover:bg-indigo-600/90"
-                  onClick={() => launchPlaybookTask(appliedPlaybook)}
+            {(research?.lines.length ?? 0) > 0 && (
+              <Select value={activeResearchLine?.id ?? ""} onValueChange={(v) => v && setActiveLineId(v)}>
+                <SelectTrigger
+                  className="h-7 w-auto min-w-[56px] max-w-[110px] shrink gap-1 overflow-hidden px-1.5 text-xs xl:max-w-[138px] xl:px-2 2xl:max-w-[155px] [&>[data-slot=select-value]]:min-w-0 [&>[data-slot=select-value]]:flex-1 [&>[data-slot=select-value]]:overflow-hidden [&>[data-slot=select-value]]:truncate"
+                  aria-label={t("Active research line")}
                 >
-                  <SparklesIcon className="size-3" />
-                  {t("Launch playbook task")}
-                </Button>
+                  <GitBranchIcon className="size-3 shrink-0 text-sky-500" />
+                  <SelectValue placeholder={t("Research line")}>
+                    {activeResearchLine ? (
+                      <span className="truncate">
+                        {activeResearchLine.title} ({activeResearchLine.entries.length})
+                      </span>
+                    ) : null}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectContent>
+                  {(research?.lines ?? []).map((l) => (
+                    <SelectItem key={l.id} value={l.id} className="text-xs">
+                      {l.title} ({l.entries.length})
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            )}
+
+            {(numericTasks.length > 0 || activeScopeTaskId !== null) && (
+              <Select
+                value={activeScopeTaskId ? String(activeScopeTaskId) : "all"}
+                onValueChange={(v) => {
+                  if (!v || v === "all") setActiveScopeTaskId(null);
+                  else {
+                    const parsed = Number.parseInt(v, 10);
+                    setActiveScopeTaskId(Number.isFinite(parsed) && parsed > 0 ? parsed : null);
+                  }
+                }}
+              >
+                <SelectTrigger
+                  data-testid="task-scope-select"
+                  className={cn(
+                    "h-7 w-auto min-w-[56px] max-w-[105px] shrink gap-1 overflow-hidden px-1.5 text-xs xl:max-w-[128px] xl:px-2 2xl:max-w-[140px] [&>[data-slot=select-value]]:min-w-0 [&>[data-slot=select-value]]:flex-1 [&>[data-slot=select-value]]:overflow-hidden [&>[data-slot=select-value]]:truncate",
+                    activeScopeTaskId && "border-indigo-500/50 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300",
+                  )}
+                  aria-label={t("Call graph task scope")}
+                  title={t("Switch call graph scope (full target or task subgraph)")}
+                >
+                  <WaypointsIcon className="size-3 shrink-0 text-indigo-500" />
+                  <SelectValue>
+                    <span className="truncate">
+                      {activeScopeTaskId
+                        ? (() => {
+                            const found = numericTasks.find((x) => x.numericId === activeScopeTaskId);
+                            const base = t("Task #{id}", { id: activeScopeTaskId });
+                            return typeof found?.task.subgraph_node_count === "number"
+                              ? `${base} (${found.task.subgraph_node_count})`
+                              : base;
+                          })()
+                        : t("Full graph")}
+                    </span>
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all" className="text-xs">
+                    {t("Full graph")}
+                  </SelectItem>
+                  {numericTasks.map(({ task, numericId }) => (
+                    <SelectItem key={task.id} value={String(numericId)} className="text-xs">
+                      <span className="font-mono">{t("Task #{id}", { id: numericId })}</span>
+                      {typeof task.subgraph_node_count === "number" && (
+                        <span className="ml-1.5 font-mono text-[10.5px] text-muted-foreground tabular-nums">
+                          ({task.subgraph_node_count})
+                        </span>
+                      )}
+                      {task.name && (
+                        <span className="ml-1.5 max-w-[140px] truncate text-[10.5px] text-muted-foreground">
+                          · {task.name}
+                        </span>
+                      )}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            )}
+
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-7 shrink-0 gap-1 px-1.5 text-xs"
+              onClick={() => setSearchOpen(true)}
+              title={t("Global Workbench Search (Cmd/Ctrl+K)")}
+              aria-label={t("Global Workbench Search (Cmd/Ctrl+K)")}
+            >
+              <SearchIcon className="size-3.5" />
+              <kbd className="hidden rounded bg-muted px-1 font-mono text-[10px] text-muted-foreground xl:inline">
+                ⌘K
+              </kbd>
+            </Button>
+          </div>
+
+          <div className="flex shrink-0 flex-nowrap items-center gap-1 xl:gap-1.5">
+            {/* Compact Layout Preset Dropdown */}
+            <Select value={layoutPreset} onValueChange={(v) => setLayoutPreset(v as RevlabIDELayoutPreset)}>
+              <SelectTrigger
+                className="h-7 w-auto min-w-[58px] max-w-[88px] shrink-0 gap-1 overflow-hidden px-1.5 text-xs xl:max-w-[98px] xl:px-2"
+                aria-label={t("IDE layout presets")}
+                title={t("IDE layout presets")}
+              >
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="focus" className="text-xs">
+                  {t("Focus")}
+                </SelectItem>
+                <SelectItem value="research" className="text-xs">
+                  {t("Research")}
+                </SelectItem>
+                <SelectItem value="reading" className="text-xs">
+                  {t("Reading")}
+                </SelectItem>
+                <SelectItem value="observation" className="text-xs">
+                  {t("Observe")}
+                </SelectItem>
+                <SelectItem value="compare" className="text-xs">
+                  {t("Compare")}
+                </SelectItem>
+              </SelectContent>
+            </Select>
+
+            {/* Compact Device Selector */}
+            <DeviceBindSelect
+              devices={devices}
+              project={project}
+              onChange={onBindDevice}
+              className="h-7 w-auto min-w-[56px] max-w-[100px] shrink gap-1 overflow-hidden px-1.5 text-xs xl:max-w-[132px] xl:px-2 2xl:max-w-[145px] [&>[data-slot=select-value]]:min-w-0 [&>[data-slot=select-value]]:flex-1 [&>[data-slot=select-value]]:overflow-hidden [&>[data-slot=select-value]]:truncate"
+            />
+
+            {/* Optional subtle running task indicator */}
+            {runningId && (
+              <Link
+                href={taskHref(runningId)}
+                title={t("AI analysing #{id}", { id: runningId })}
+                className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-1.5 font-mono text-[11px] font-medium text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300"
+              >
+                <PulseDot />
+                <span>#{runningId}</span>
+              </Link>
+            )}
+
+            {/* ONE Primary CTA in Workspace Chrome */}
+            <Button size="sm" variant="default" className="h-7 shrink-0 gap-1 px-2 text-xs xl:px-2.5" onClick={launch}>
+              <SparklesIcon className="size-3.5" />
+              <span>{t("Launch AI analysis")}</span>
+            </Button>
+
+            {/* Workspace Overflow Menu (···) */}
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
                 <Button
-                  size="sm"
+                  size="icon"
                   variant="ghost"
-                  className="h-6 px-1.5 text-[11px]"
-                  onClick={() => setAppliedPlaybook(null)}
+                  className="size-7 shrink-0"
+                  title={t("More")}
+                  aria-label={t("More")}
                 >
-                  {t("Dismiss")}
+                  <MoreHorizontalIcon className="size-4" />
                 </Button>
-              </div>
-            </div>
-          )}
-          {layoutPreset === "focus" && (
-            <>
-              {sub === "graph" && (
-                <div className="min-h-0 min-w-0 flex-1 overflow-hidden">{renderCallGraph("focus")}</div>
-              )}
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className="w-60 text-xs">
+                <DropdownMenuLabel className="space-y-0.5 font-normal">
+                  <div className="truncate font-semibold text-xs text-foreground">{targetLabel(project)}</div>
+                  <div className="truncate font-mono text-[10.5px] text-muted-foreground">
+                    {projectKindLabel(project.kind)} · {project.platform} · {shortSha(project.sha256)}
+                  </div>
+                </DropdownMenuLabel>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem onSelect={() => onNavigateView("devices")} className="text-xs">
+                  <MonitorSmartphoneIcon className="size-3.5" />
+                  {t("Device Center")}
+                </DropdownMenuItem>
+                <DropdownMenuItem onSelect={() => onNavigateView("hosts")} className="text-xs">
+                  <ServerIcon className="size-3.5" />
+                  {t("Hosts")}
+                </DropdownMenuItem>
+                <DropdownMenuItem onSelect={() => onNavigateView("toolkit")} className="text-xs">
+                  <SwordsIcon className="size-3.5" />
+                  {t("Toolkit")}
+                </DropdownMenuItem>
+                <DropdownMenuItem onSelect={() => onNavigateView("setup")} className="text-xs">
+                  <StethoscopeIcon className="size-3.5" />
+                  {t("Setup / Doctor")}
+                </DropdownMenuItem>
+                <DropdownMenuItem asChild className="text-xs">
+                  <Link href={`/function/studio?target=${encodeURIComponent(project.id)}`}>
+                    <NotebookTabsIcon className="size-3.5" />
+                    {t("Research Studio")}
+                  </Link>
+                </DropdownMenuItem>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem disabled={navIdx <= 0} onSelect={() => navigateHistory(-1)} className="text-xs">
+                  <ArrowLeftIcon className="size-3.5" />
+                  {t("Navigate back (Alt+Left)")}
+                </DropdownMenuItem>
+                <DropdownMenuItem
+                  disabled={navIdx >= navHistory.length - 1}
+                  onSelect={() => navigateHistory(1)}
+                  className="text-xs"
+                >
+                  <ArrowRightIcon className="size-3.5" />
+                  {t("Navigate forward (Alt+Right)")}
+                </DropdownMenuItem>
+                <DropdownMenuItem onSelect={() => setLockSelection((v) => !v)} className="text-xs">
+                  {lockSelection ? <LockIcon className="size-3.5" /> : <UnlockIcon className="size-3.5" />}
+                  {lockSelection
+                    ? t("Selection locked (click to follow events)")
+                    : t("Following selection (click to lock)")}
+                </DropdownMenuItem>
+                <DropdownMenuItem
+                  disabled={workspaceRefreshing}
+                  onSelect={() => void handleWorkspaceRefresh()}
+                  className="text-xs"
+                >
+                  <RefreshCwIcon className={cn("size-3.5", workspaceRefreshing && "animate-spin")} />
+                  {t("Refresh")}
+                </DropdownMenuItem>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem variant="destructive" onSelect={onDelete} className="text-xs">
+                  <Trash2Icon className="size-3.5" />
+                  {t("Delete project")}
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </div>
+        </header>
 
-              {sub === "code" && (
-                <div data-testid="code-reader-view" className="min-h-0 min-w-0 flex-1 overflow-y-auto p-3">
-                  <ProjectCodeReader
-                    key={project.id}
-                    project={project}
-                    siblingTargets={projects.filter((p) => p.id !== project.id)}
-                    compact={false}
-                    onJumpToCallGraph={(nodeId) => {
-                      if (nodeId) jumpToGraphNode(nodeId);
-                      else navigateToVisiblePanel("graph");
-                    }}
-                    onCiteToResearch={(citation, summary) => void handleCiteFromCodeReader(citation, summary)}
-                    onLaunchTask={onLaunchTask}
-                    onSymbolUpdated={() => setGraphReloadKey((k) => k + 1)}
-                  />
-                </div>
-              )}
-
-              {sub === "overview" && (
-                <div className="min-h-0 min-w-0 flex-1 overflow-y-auto p-4">
-                  <ProjectOverview
-                    outcome={<AnalysisOutcomePanel targetId={project.id} projectId={businessProject?.id} mode={analysisMode} lineId={activeLineId} lines={research?.lines??[]} onMode={changeMode} onLine={setActiveLineId} onResearch={()=>navigateToVisiblePanel('research')} onTask={()=>navigateToVisiblePanel('tasks')} onNode={jumpToGraphNode}/>}
-                    project={project}
-                    businessProjectId={businessProject?.id}
-                    boundDevice={boundDevice}
-                    hosts={hosts}
-                    tools={tools}
-                    tasks={tasks}
-                    research={research}
-                    activeLineId={activeLineId}
-                    lastWorkSub={lastActiveWorkSub}
-                    graphSignals={graphSignals}
-                    onResearchGoalSaved={handleResearchGoalSaved}
-                    onLaunchTask={onLaunchTask}
-                    onOpenSub={(nextSub: WorkflowSub, opts?: WorkflowOpenOptions) => {
-                      if (nextSub === "overview" && opts?.focusIdentity) {
-                        const card = document.querySelector('[data-testid="artifact-identity-card"]');
-                        if (card instanceof HTMLElement) {
-                          card.focus({ preventScroll: true });
-                          card.scrollIntoView({ block: "center" });
-                        }
-                        return;
-                      }
-                      if (nextSub === "graph" && opts?.focusCross) {
-                        setActiveLens("feature-trace");
-                        setCrossFocusReq({ seq: ++focusSeqRef.current });
-                        navigateToVisiblePanel("graph");
-                        return;
-                      }
-                      navigateToVisiblePanel(nextSub);
-                    }}
-                    onAddSample={onAddSample}
-                    onOpenDeviceCenter={onOpenDeviceCenter}
-                    onOpenDoctor={() => onNavigateView("setup")}
-                  />
-                </div>
-              )}
-
-              {sub === "structs" && (
-                <div data-testid="structs-view" className="min-h-0 min-w-0 flex-1 overflow-y-auto p-4">
-                  <StructInspectorPanel
-                    key={project.id}
-                    target={project}
-                    boundDevice={boundDevice}
-                    hosts={hosts}
-                    focusRequest={structFocusReq}
-                    refreshVersion={workspaceRefreshVersion}
-                  />
-                </div>
-              )}
-
-              {sub === "locator" && (
-                <div className="min-h-0 min-w-0 flex-1 overflow-y-auto p-4">
-                  <LocatorWorkbench
-                    key={project.id}
-                    target={project}
-                    onJumpNode={jumpToGraphNode}
-                    onGraphMutated={() => setGraphReloadKey((k) => k + 1)}
-                  />
-                </div>
-              )}
-
-              {sub === "timeline" && (
-                <div className="min-h-0 min-w-0 flex-1 overflow-y-auto p-4">
-                  <UnifiedTimelinePanel
-                    key={project.id}
-                    target={project}
-                    compact={false}
-                    focusSeqRequest={timelineFocusReq}
-                    refreshVersion={workspaceRefreshVersion}
-                    onJumpNode={jumpToGraphNode}
-                    onApplyPlaybook={handleApplyPlaybook}
-                  />
-                </div>
-              )}
-
-              {sub === "screen" && (
-                <div data-testid="screen-view" className="min-h-0 min-w-0 flex-1 overflow-y-auto p-4">
-                  <ProjectScreen
-                    project={project}
-                    devices={devices}
-                    proxyAddr={proxyAddr}
-                    boundDevice={boundDevice}
-                    overrideKey={screenOverrideKey}
-                    onClearOverride={onClearScreenOverride}
-                    onBindDevice={onBindDevice}
-                    onDeviceStatus={onDeviceStatus}
-                    onOpenDeviceCenter={onOpenDeviceCenter}
-                  />
-                </div>
-              )}
-
-              {sub === "research" && (
-                <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-2 overflow-y-auto p-4">
-                  {businessProject && (
-                    <div className="flex flex-wrap items-center gap-2 text-muted-foreground text-xs">
-                      <Badge
-                        variant="outline"
-                        className="gap-1 border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300"
-                        title={t(
-                          "Only research threads for this sample in this business project are shown. Data from other projects is excluded.",
+        {/* Main IDE Body: Left Activity Rail + Central Workspace Area */}
+        <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
+          {/* Left Activity Rail (48px) — 4 Commercial Workflow Pillars + Activity */}
+          <nav
+            data-testid="activity-rail"
+            aria-label={t("RevLab sections")}
+            className="flex w-12 shrink-0 flex-col items-center gap-0.5 overflow-y-auto border-r bg-muted/20 py-1.5"
+          >
+            {activityPillars.map((pillar, pillarIdx) => (
+              <React.Fragment key={pillar.id}>
+                {pillarIdx > 0 && (
+                  <hr className={cn("my-0.5 h-px w-6 shrink-0 bg-border/70", pillar.id === "activity" && "mt-auto")} />
+                )}
+                <fieldset
+                  aria-label={pillar.label}
+                  data-rail-pillar={pillar.id}
+                  className="flex shrink-0 flex-col items-center gap-1"
+                >
+                  {pillar.items.map((item) => {
+                    const Icon = item.icon;
+                    const isActive =
+                      layoutPreset === "focus"
+                        ? sub === item.id
+                        : (layoutPreset === "research" && (item.id === "graph" || item.id === "research")) ||
+                          (layoutPreset === "reading" && (item.id === "code" || item.id === "structs")) ||
+                          (layoutPreset === "observation" &&
+                            (item.id === "graph" ||
+                              item.id === "screen" ||
+                              (item.id === "timeline" && bottomDrawerOpen))) ||
+                          (layoutPreset === "compare" && (item.id === "report" || item.id === "locator"));
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        data-activity-sub={item.id}
+                        aria-label={item.label}
+                        aria-current={isActive ? "page" : undefined}
+                        title={`${pillar.label} · ${item.title}`}
+                        onClick={() => handleActivitySelect(item.id)}
+                        className={cn(
+                          "relative flex size-9 shrink-0 items-center justify-center rounded-md transition-colors",
+                          isActive
+                            ? "bg-accent text-accent-foreground before:absolute before:inset-y-1.5 before:left-0 before:w-0.5 before:rounded-r before:bg-primary"
+                            : item.muted
+                              ? "text-muted-foreground/55 hover:bg-muted hover:text-foreground"
+                              : "text-muted-foreground hover:bg-muted hover:text-foreground",
                         )}
                       >
-                        <GitBranchIcon className="size-3" />
-                        {t("Isolated view of current business project")}
-                      </Badge>
-                      <span className="truncate">{t("Business project: {name}", { name: businessProject.name })}</span>
-                    </div>
-                  )}
+                        <Icon className="size-4" />
+                        {item.indicator === "online" && (
+                          <span className="absolute top-1.5 right-1.5 size-1.5 rounded-full bg-emerald-500" />
+                        )}
+                        {item.indicator === "mobile" && (
+                          <span className="absolute top-1.5 right-1.5 size-1.5 rounded-full bg-sky-500/80" />
+                        )}
+                        {item.indicator === "running" && (
+                          <span className="absolute top-1 right-1">
+                            <PulseDot />
+                          </span>
+                        )}
+                        {(!item.indicator || item.indicator === "mobile") && item.count !== undefined && (
+                          <span className="absolute right-0.5 bottom-0.5 rounded bg-muted px-0.5 font-mono text-[8.5px] leading-none text-muted-foreground tabular-nums">
+                            {item.count > 99 ? "99+" : item.count}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </fieldset>
+              </React.Fragment>
+            ))}
+          </nav>
+
+          {/* Central Workspace Area */}
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+            {appliedPlaybook && (sub === "graph" || layoutPreset === "research" || layoutPreset === "observation") && (
+              <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-indigo-500/30 bg-indigo-500/10 px-3 py-1.5 text-xs">
+                <div className="flex min-w-0 items-center gap-2">
+                  <SparklesIcon className="size-3.5 shrink-0 text-indigo-600 dark:text-indigo-400" />
+                  <span className="truncate font-medium text-foreground">
+                    {t("Switched to recommended lens for playbook “{title}”", { title: appliedPlaybook.title })}
+                  </span>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <Button
+                    size="sm"
+                    className="h-6 gap-1 bg-indigo-600 px-2 text-[11px] text-white hover:bg-indigo-600/90"
+                    onClick={() => launchPlaybookTask(appliedPlaybook)}
+                  >
+                    <SparklesIcon className="size-3" />
+                    {t("Launch playbook task")}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="h-6 px-1.5 text-[11px]"
+                    onClick={() => setAppliedPlaybook(null)}
+                  >
+                    {t("Dismiss")}
+                  </Button>
+                </div>
+              </div>
+            )}
+            {layoutPreset === "focus" && (
+              <>
+                {sub === "graph" && (
+                  <div className="min-h-0 min-w-0 flex-1 overflow-hidden">{renderCallGraph("focus")}</div>
+                )}
+
+                {sub === "code" && (
+                  <div data-testid="code-reader-view" className="min-h-0 min-w-0 flex-1 overflow-y-auto p-3">
+                    <ProjectCodeReader
+                      key={project.id}
+                      project={project}
+                      businessProjectId={businessProject?.id ?? ""}
+                      siblingTargets={projects.filter((p) => p.id !== project.id)}
+                      compact={false}
+                      onJumpToCallGraph={(nodeId) => {
+                        if (nodeId) jumpToGraphNode(nodeId);
+                        else navigateToVisiblePanel("graph");
+                      }}
+                      onCiteToResearch={(citation, summary) => void handleCiteFromCodeReader(citation, summary)}
+                      onLaunchTask={onLaunchTask}
+                      onSymbolUpdated={() => setGraphReloadKey((k) => k + 1)}
+                    />
+                  </div>
+                )}
+
+                {sub === "overview" && (
+                  <div className="min-h-0 min-w-0 flex-1 overflow-y-auto p-4">
+                    <ProjectOverview
+                      outcome={
+                        <AnalysisOutcomePanel
+                          intent={analysisIntent}
+                          revision={workspaceRefreshVersion + tasksReloadKey}
+                          targetId={project.id}
+                          projectId={businessProject?.id}
+                          mode={analysisMode}
+                          lineId={activeLineId}
+                          lines={research?.lines ?? []}
+                          onMode={changeMode}
+                          onLine={setActiveLineId}
+                          onResearch={() => navigateToVisiblePanel("research")}
+                          onTask={() => navigateToVisiblePanel("tasks")}
+                          onNode={jumpToGraphNode}
+                        />
+                      }
+                      taskStatus={tasksError ? "error" : tasksLoading ? "loading" : "ready"}
+                      project={project}
+                      businessProjectId={businessProject?.id}
+                      boundDevice={boundDevice}
+                      hosts={hosts}
+                      tools={tools}
+                      tasks={tasks}
+                      research={research}
+                      activeLineId={activeLineId}
+                      lastWorkSub={lastActiveWorkSub}
+                      graphSignals={graphSignals}
+                      onResearchGoalSaved={handleResearchGoalSaved}
+                      onLaunchTask={onLaunchTask}
+                      onOpenSub={(nextSub: WorkflowSub, opts?: WorkflowOpenOptions) => {
+                        if (nextSub === "overview" && opts?.focusIdentity) {
+                          const card = document.querySelector('[data-testid="artifact-identity-card"]');
+                          if (card instanceof HTMLElement) {
+                            card.focus({ preventScroll: true });
+                            card.scrollIntoView({ block: "center" });
+                          }
+                          return;
+                        }
+                        if (nextSub === "graph" && opts?.focusCross) {
+                          setActiveLens("feature-trace");
+                          setCrossFocusReq({ seq: ++focusSeqRef.current });
+                          navigateToVisiblePanel("graph");
+                          return;
+                        }
+                        navigateToVisiblePanel(nextSub);
+                      }}
+                      onAddSample={onAddSample}
+                      onOpenDeviceCenter={onOpenDeviceCenter}
+                      onOpenDoctor={() => onNavigateView("setup")}
+                    />
+                  </div>
+                )}
+
+                {sub === "structs" && (
+                  <div data-testid="structs-view" className="min-h-0 min-w-0 flex-1 overflow-y-auto p-4">
+                    <StructInspectorPanel
+                      key={project.id}
+                      target={project}
+                      boundDevice={boundDevice}
+                      hosts={hosts}
+                      focusRequest={structFocusReq}
+                      refreshVersion={workspaceRefreshVersion}
+                    />
+                  </div>
+                )}
+
+                {sub === "locator" && (
+                  <div className="min-h-0 min-w-0 flex-1 overflow-y-auto p-4">
+                    <LocatorWorkbench
+                      key={project.id}
+                      target={project}
+                      onJumpNode={jumpToGraphNode}
+                      onGraphMutated={() => setGraphReloadKey((k) => k + 1)}
+                    />
+                  </div>
+                )}
+
+                {sub === "timeline" && (
+                  <div className="min-h-0 min-w-0 flex-1 overflow-y-auto p-4">
+                    <UnifiedTimelinePanel
+                      key={project.id}
+                      target={project}
+                      compact={false}
+                      focusSeqRequest={timelineFocusReq}
+                      refreshVersion={workspaceRefreshVersion}
+                      onJumpNode={jumpToGraphNode}
+                      onApplyPlaybook={handleApplyPlaybook}
+                    />
+                  </div>
+                )}
+
+                {sub === "screen" && (
+                  <div data-testid="screen-view" className="min-h-0 min-w-0 flex-1 overflow-y-auto p-4">
+                    <ProjectScreen
+                      project={project}
+                      devices={devices}
+                      proxyAddr={proxyAddr}
+                      boundDevice={boundDevice}
+                      overrideKey={screenOverrideKey}
+                      onClearOverride={onClearScreenOverride}
+                      onBindDevice={onBindDevice}
+                      onDeviceStatus={onDeviceStatus}
+                      onOpenDeviceCenter={onOpenDeviceCenter}
+                    />
+                  </div>
+                )}
+
+                {sub === "research" && (
+                  <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-2 overflow-y-auto p-4">
+                    {businessProject && (
+                      <div className="flex flex-wrap items-center gap-2 text-muted-foreground text-xs">
+                        <Badge
+                          variant="outline"
+                          className="gap-1 border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300"
+                          title={t(
+                            "Only research threads for this sample in this business project are shown. Data from other projects is excluded.",
+                          )}
+                        >
+                          <GitBranchIcon className="size-3" />
+                          {t("Isolated view of current business project")}
+                        </Badge>
+                        <span className="truncate">
+                          {t("Business project: {name}", { name: businessProject.name })}
+                        </span>
+                      </div>
+                    )}
+                    <ProjectResearch
+                      key={businessProject?.id ?? "unscoped"}
+                      project={project}
+                      businessProjectId={businessProject?.id}
+                      workspace={research}
+                      loading={researchLoading}
+                      error={researchError}
+                      activeLineId={activeLineId}
+                      onActiveLineChange={setActiveLineId}
+                      onWorkspaceChange={handleResearchChange}
+                      onReload={() => void loadResearch()}
+                      onLaunchTask={onLaunchTask}
+                      onJumpNode={jumpToGraphNode}
+                      focusRequest={researchFocusReq}
+                      refreshVersion={workspaceRefreshVersion}
+                      compact={false}
+                    />
+                  </div>
+                )}
+
+                {sub === "tasks" && (
+                  <div className="min-h-0 min-w-0 flex-1 overflow-y-auto p-4">
+                    <ProjectTasks
+                      tasks={tasks}
+                      loading={tasksLoading}
+                      error={tasksError}
+                      running={running}
+                      activeScopeTaskId={activeScopeTaskId}
+                      onViewTaskGraph={(taskId) => {
+                        setActiveScopeTaskId(taskId);
+                        navigateToVisiblePanel("graph");
+                      }}
+                      onReload={() => void reload()}
+                      onLaunch={launch}
+                    />
+                  </div>
+                )}
+
+                {sub === "report" && (
+                  <div className="min-h-0 min-w-0 flex-1 overflow-y-auto p-4">
+                    <ProjectReport
+                      key={project.id}
+                      project={project}
+                      businessProjectId={businessProject?.id}
+                      projectTargets={selectedProjectTargets}
+                      boundDevice={boundDevice}
+                      research={research}
+                      tasks={tasks}
+                      refreshVersion={workspaceRefreshVersion}
+                      onHighlightDiffOnGraph={(diff) => {
+                        setDiffOverlay(diff);
+                        navigateToVisiblePanel("graph");
+                      }}
+                      onContinueWork={(nextSub) => navigateToVisiblePanel(nextSub)}
+                      onResearchMutated={() => void loadResearch()}
+                    />
+                  </div>
+                )}
+              </>
+            )}
+
+            {layoutPreset === "research" && (
+              <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
+                <div className="min-h-0 min-w-0 flex-1 overflow-hidden">{renderCallGraph("split-res")}</div>
+                <aside className="hidden min-h-0 w-[360px] shrink-0 flex-col overflow-y-auto border-l bg-card p-2.5 min-[1200px]:flex">
                   <ProjectResearch
                     key={businessProject?.id ?? "unscoped"}
                     project={project}
@@ -2712,31 +2919,66 @@ function ProjectWorkspace({
                     onJumpNode={jumpToGraphNode}
                     focusRequest={researchFocusReq}
                     refreshVersion={workspaceRefreshVersion}
-                    compact={false}
+                    compact={true}
                   />
-                </div>
-              )}
+                </aside>
+              </div>
+            )}
 
-              {sub === "tasks" && (
-                <div className="min-h-0 min-w-0 flex-1 overflow-y-auto p-4">
-                  <ProjectTasks
-                    tasks={tasks}
-                    loading={tasksLoading}
-                    error={tasksError}
-                    running={running}
-                    activeScopeTaskId={activeScopeTaskId}
-                    onViewTaskGraph={(taskId) => {
-                      setActiveScopeTaskId(taskId);
-                      navigateToVisiblePanel("graph");
+            {layoutPreset === "reading" && (
+              <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
+                <div className="min-h-0 min-w-0 flex-1 overflow-y-auto p-3">
+                  <ProjectCodeReader
+                    key={project.id}
+                    project={project}
+                    businessProjectId={businessProject?.id ?? ""}
+                    siblingTargets={projects.filter((p) => p.id !== project.id)}
+                    compact={true}
+                    onJumpToCallGraph={(nodeId) => {
+                      if (nodeId) jumpToGraphNode(nodeId);
+                      else navigateToVisiblePanel("graph");
                     }}
-                    onReload={() => void reload()}
-                    onLaunch={launch}
+                    onCiteToResearch={(citation, summary) => void handleCiteFromCodeReader(citation, summary)}
+                    onLaunchTask={onLaunchTask}
+                    onSymbolUpdated={() => setGraphReloadKey((k) => k + 1)}
                   />
                 </div>
-              )}
+                <aside className="hidden min-h-0 w-[360px] shrink-0 overflow-y-auto border-l bg-card p-3 min-[1200px]:block">
+                  <StructInspectorPanel
+                    key={project.id}
+                    target={project}
+                    boundDevice={boundDevice}
+                    hosts={hosts}
+                    compact={true}
+                    focusRequest={structFocusReq}
+                    refreshVersion={workspaceRefreshVersion}
+                  />
+                </aside>
+              </div>
+            )}
 
-              {sub === "report" && (
-                <div className="min-h-0 min-w-0 flex-1 overflow-y-auto p-4">
+            {layoutPreset === "observation" && (
+              <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
+                <div className="min-h-0 min-w-0 flex-1 overflow-hidden">{renderCallGraph("split-obs")}</div>
+                <aside className="hidden min-h-0 w-[320px] shrink-0 overflow-y-auto border-l bg-card p-2.5 min-[1200px]:block">
+                  <ProjectScreen
+                    project={project}
+                    devices={devices}
+                    proxyAddr={proxyAddr}
+                    boundDevice={boundDevice}
+                    overrideKey={screenOverrideKey}
+                    onClearOverride={onClearScreenOverride}
+                    onBindDevice={onBindDevice}
+                    onDeviceStatus={onDeviceStatus}
+                    onOpenDeviceCenter={onOpenDeviceCenter}
+                  />
+                </aside>
+              </div>
+            )}
+
+            {layoutPreset === "compare" && (
+              <div className="grid min-h-0 min-w-0 flex-1 grid-cols-1 divide-y overflow-hidden xl:grid-cols-2 xl:divide-x xl:divide-y-0">
+                <div className="min-h-0 min-w-0 overflow-y-auto p-3">
                   <ProjectReport
                     key={project.id}
                     project={project}
@@ -2750,264 +2992,164 @@ function ProjectWorkspace({
                       setDiffOverlay(diff);
                       navigateToVisiblePanel("graph");
                     }}
-                    onContinueWork={(nextSub) => navigateToVisiblePanel(nextSub)}
                     onResearchMutated={() => void loadResearch()}
                   />
                 </div>
-              )}
-            </>
-          )}
-
-          {layoutPreset === "research" && (
-            <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
-              <div className="min-h-0 min-w-0 flex-1 overflow-hidden">{renderCallGraph("split-res")}</div>
-              <aside className="hidden min-h-0 w-[360px] shrink-0 flex-col overflow-y-auto border-l bg-card p-2.5 min-[1200px]:flex">
-                <ProjectResearch
-                  key={businessProject?.id ?? "unscoped"}
-                  project={project}
-                  businessProjectId={businessProject?.id}
-                  workspace={research}
-                  loading={researchLoading}
-                  error={researchError}
-                  activeLineId={activeLineId}
-                  onActiveLineChange={setActiveLineId}
-                  onWorkspaceChange={handleResearchChange}
-                  onReload={() => void loadResearch()}
-                  onLaunchTask={onLaunchTask}
-                  onJumpNode={jumpToGraphNode}
-                  focusRequest={researchFocusReq}
-                  refreshVersion={workspaceRefreshVersion}
-                  compact={true}
-                />
-              </aside>
-            </div>
-          )}
-
-          {layoutPreset === "reading" && (
-            <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
-              <div className="min-h-0 min-w-0 flex-1 overflow-y-auto p-3">
-                <ProjectCodeReader
-                  key={project.id}
-                  project={project}
-                  siblingTargets={projects.filter((p) => p.id !== project.id)}
-                  compact={true}
-                  onJumpToCallGraph={(nodeId) => {
-                    if (nodeId) jumpToGraphNode(nodeId);
-                    else navigateToVisiblePanel("graph");
-                  }}
-                  onCiteToResearch={(citation, summary) => void handleCiteFromCodeReader(citation, summary)}
-                  onLaunchTask={onLaunchTask}
-                  onSymbolUpdated={() => setGraphReloadKey((k) => k + 1)}
-                />
+                <div className="min-h-0 min-w-0 overflow-y-auto p-3">
+                  <LocatorWorkbench
+                    key={project.id}
+                    target={project}
+                    onJumpNode={jumpToGraphNode}
+                    onGraphMutated={() => setGraphReloadKey((k) => k + 1)}
+                  />
+                </div>
               </div>
-              <aside className="hidden min-h-0 w-[360px] shrink-0 overflow-y-auto border-l bg-card p-3 min-[1200px]:block">
-                <StructInspectorPanel
-                  key={project.id}
-                  target={project}
-                  boundDevice={boundDevice}
-                  hosts={hosts}
-                  compact={true}
-                  focusRequest={structFocusReq}
-                  refreshVersion={workspaceRefreshVersion}
-                />
-              </aside>
-            </div>
-          )}
-
-          {layoutPreset === "observation" && (
-            <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
-              <div className="min-h-0 min-w-0 flex-1 overflow-hidden">{renderCallGraph("split-obs")}</div>
-              <aside className="hidden min-h-0 w-[320px] shrink-0 overflow-y-auto border-l bg-card p-2.5 min-[1200px]:block">
-                <ProjectScreen
-                  project={project}
-                  devices={devices}
-                  proxyAddr={proxyAddr}
-                  boundDevice={boundDevice}
-                  overrideKey={screenOverrideKey}
-                  onClearOverride={onClearScreenOverride}
-                  onBindDevice={onBindDevice}
-                  onDeviceStatus={onDeviceStatus}
-                  onOpenDeviceCenter={onOpenDeviceCenter}
-                />
-              </aside>
-            </div>
-          )}
-
-          {layoutPreset === "compare" && (
-            <div className="grid min-h-0 min-w-0 flex-1 grid-cols-1 divide-y overflow-hidden xl:grid-cols-2 xl:divide-x xl:divide-y-0">
-              <div className="min-h-0 min-w-0 overflow-y-auto p-3">
-                <ProjectReport
-                  key={project.id}
-                  project={project}
-                  businessProjectId={businessProject?.id}
-                  projectTargets={selectedProjectTargets}
-                  boundDevice={boundDevice}
-                  research={research}
-                  tasks={tasks}
-                  refreshVersion={workspaceRefreshVersion}
-                  onHighlightDiffOnGraph={(diff) => {
-                    setDiffOverlay(diff);
-                    navigateToVisiblePanel("graph");
-                  }}
-                  onResearchMutated={() => void loadResearch()}
-                />
-              </div>
-              <div className="min-h-0 min-w-0 overflow-y-auto p-3">
-                <LocatorWorkbench
-                  key={project.id}
-                  target={project}
-                  onJumpNode={jumpToGraphNode}
-                  onGraphMutated={() => setGraphReloadKey((k) => k + 1)}
-                />
-              </div>
-            </div>
-          )}
-        </div>
-      </div>
-
-      {/* Collapsible 28px Bottom Status / Timeline Bar */}
-      <div data-testid="bottom-drawer" className="flex shrink-0 flex-col border-t bg-card">
-        {bottomDrawerOpen && (
-          <div
-            data-testid="bottom-drawer-content"
-            className="h-[240px] shrink-0 overflow-y-auto border-b bg-background p-2.5"
-          >
-            <UnifiedTimelinePanel
-              key={project.id}
-              target={project}
-              compact={layoutPreset === "observation" || bottomDrawerOpen}
-              focusSeqRequest={timelineFocusReq}
-              refreshVersion={workspaceRefreshVersion}
-              onJumpNode={jumpToGraphNode}
-              onApplyPlaybook={handleApplyPlaybook}
-            />
+            )}
           </div>
-        )}
-        <div className="flex h-7 shrink-0 items-center justify-between gap-3 px-3 text-[11px] text-muted-foreground">
-          <div className="flex min-w-0 items-center gap-2.5">
-            <button
-              type="button"
-              onClick={() => setBottomDrawerOpen((v) => !v)}
-              aria-expanded={bottomDrawerOpen}
-              className="inline-flex h-5 items-center gap-1 rounded px-1.5 font-medium transition-colors hover:bg-muted hover:text-foreground"
+        </div>
+
+        {/* Collapsible 28px Bottom Status / Timeline Bar */}
+        <div data-testid="bottom-drawer" className="flex shrink-0 flex-col border-t bg-card">
+          {bottomDrawerOpen && (
+            <div
+              data-testid="bottom-drawer-content"
+              className="h-[240px] shrink-0 overflow-y-auto border-b bg-background p-2.5"
             >
-              <ActivityIcon className="size-3" />
-              <span>{t("Timeline & Playbooks")}</span>
-              {bottomDrawerOpen ? <ChevronDownIcon className="size-3" /> : <ChevronUpIcon className="size-3" />}
-            </button>
-            <span className="bg-border h-3 w-px" />
-            <button
-              type="button"
-              onClick={() => handleActivitySelect("tasks")}
-              className="inline-flex items-center gap-1 hover:text-foreground"
-            >
-              {running ? <PulseDot /> : <SparklesIcon className="size-3" />}
-              <span className="tabular-nums">
-                {t("Tasks")}: {runningTasks.length > 0 ? `${runningTasks.length}/${tasks.length}` : tasks.length}
-              </span>
-            </button>
-            {layoutPreset === "research" && (
+              <UnifiedTimelinePanel
+                key={project.id}
+                target={project}
+                compact={layoutPreset === "observation" || bottomDrawerOpen}
+                focusSeqRequest={timelineFocusReq}
+                refreshVersion={workspaceRefreshVersion}
+                onJumpNode={jumpToGraphNode}
+                onApplyPlaybook={handleApplyPlaybook}
+              />
+            </div>
+          )}
+          <div className="flex h-7 shrink-0 items-center justify-between gap-3 px-3 text-[11px] text-muted-foreground">
+            <div className="flex min-w-0 items-center gap-2.5">
               <button
                 type="button"
-                onClick={() => setNarrowResearchOpen(true)}
-                className="inline-flex items-center gap-1 rounded border px-1.5 py-px hover:bg-muted hover:text-foreground min-[1200px]:hidden"
+                onClick={() => setBottomDrawerOpen((v) => !v)}
+                aria-expanded={bottomDrawerOpen}
+                className="inline-flex h-5 items-center gap-1 rounded px-1.5 font-medium transition-colors hover:bg-muted hover:text-foreground"
               >
-                <GitBranchIcon className="size-3" />
-                <span>{t("Research")}</span>
+                <ActivityIcon className="size-3" />
+                <span>{t("Timeline & Playbooks")}</span>
+                {bottomDrawerOpen ? <ChevronDownIcon className="size-3" /> : <ChevronUpIcon className="size-3" />}
               </button>
-            )}
-          </div>
-          <div className="flex min-w-0 items-center gap-2.5">
-            {selectedGraphNode && (
-              <span className="max-w-[260px] truncate font-mono text-foreground" title={selectedGraphNode.label}>
-                {selectedGraphNode.semantic_name || selectedGraphNode.label}
-              </span>
-            )}
-            <span className="shrink-0 font-mono tabular-nums">
-              {t("{n} nodes", { n: project.node_count ?? 0 })}
-            </span>
+              <span className="bg-border h-3 w-px" />
+              <button
+                type="button"
+                onClick={() => handleActivitySelect("tasks")}
+                className="inline-flex items-center gap-1 hover:text-foreground"
+              >
+                {running ? <PulseDot /> : <SparklesIcon className="size-3" />}
+                <span className="tabular-nums">
+                  {t("Tasks")}: {runningTasks.length > 0 ? `${runningTasks.length}/${tasks.length}` : tasks.length}
+                </span>
+              </button>
+              {layoutPreset === "research" && (
+                <button
+                  type="button"
+                  onClick={() => setNarrowResearchOpen(true)}
+                  className="inline-flex items-center gap-1 rounded border px-1.5 py-px hover:bg-muted hover:text-foreground min-[1200px]:hidden"
+                >
+                  <GitBranchIcon className="size-3" />
+                  <span>{t("Research")}</span>
+                </button>
+              )}
+            </div>
+            <div className="flex min-w-0 items-center gap-2.5">
+              {selectedGraphNode && (
+                <span className="max-w-[260px] truncate font-mono text-foreground" title={selectedGraphNode.label}>
+                  {selectedGraphNode.semantic_name || selectedGraphNode.label}
+                </span>
+              )}
+              <span className="shrink-0 font-mono tabular-nums">{t("{n} nodes", { n: project.node_count ?? 0 })}</span>
+            </div>
           </div>
         </div>
-      </div>
 
-      {/* Narrow-viewport drawer for Research preset (< 1200px) */}
-      <Sheet open={narrowResearchOpen} onOpenChange={setNarrowResearchOpen}>
-        <SheetContent className="w-full overflow-y-auto sm:max-w-[380px]">
-          <SheetHeader>
-            <SheetTitle>{t("Research")}</SheetTitle>
-            <SheetDescription>{t("Research threads and evidence index")}</SheetDescription>
-          </SheetHeader>
-          <div className="px-4 pb-4">
-            <ProjectResearch
-              key={businessProject?.id ?? "unscoped"}
-              project={project}
-              businessProjectId={businessProject?.id}
-              workspace={research}
-              loading={researchLoading}
-              error={researchError}
-              activeLineId={activeLineId}
-              onActiveLineChange={setActiveLineId}
-              onWorkspaceChange={handleResearchChange}
-              onReload={() => void loadResearch()}
-              onLaunchTask={onLaunchTask}
-              onJumpNode={jumpToGraphNode}
-              focusRequest={researchFocusReq}
-              refreshVersion={workspaceRefreshVersion}
-              compact={true}
-            />
-          </div>
-        </SheetContent>
-      </Sheet>
+        {/* Narrow-viewport drawer for Research preset (< 1200px) */}
+        <Sheet open={narrowResearchOpen} onOpenChange={setNarrowResearchOpen}>
+          <SheetContent className="w-full overflow-y-auto sm:max-w-[380px]">
+            <SheetHeader>
+              <SheetTitle>{t("Research")}</SheetTitle>
+              <SheetDescription>{t("Research threads and evidence index")}</SheetDescription>
+            </SheetHeader>
+            <div className="px-4 pb-4">
+              <ProjectResearch
+                key={businessProject?.id ?? "unscoped"}
+                project={project}
+                businessProjectId={businessProject?.id}
+                workspace={research}
+                loading={researchLoading}
+                error={researchError}
+                activeLineId={activeLineId}
+                onActiveLineChange={setActiveLineId}
+                onWorkspaceChange={handleResearchChange}
+                onReload={() => void loadResearch()}
+                onLaunchTask={onLaunchTask}
+                onJumpNode={jumpToGraphNode}
+                focusRequest={researchFocusReq}
+                refreshVersion={workspaceRefreshVersion}
+                compact={true}
+              />
+            </div>
+          </SheetContent>
+        </Sheet>
 
-      <GlobalSearchDialog
-        open={searchOpen}
-        onOpenChange={setSearchOpen}
-        targetId={project.id}
-        businessProjectId={businessProject?.id}
-        onJumpResult={(res) => {
-          if (lockSelection) {
-            notifySelectionLocked();
-            return;
-          }
-          const meta = res.meta ?? {};
-          if (res.kind === "node" || res.kind === "symbol") {
-            jumpToGraphNode(res.id);
-          } else if (res.kind === "struct" || res.kind === "struct_field") {
-            const structId =
-              typeof meta.struct_id === "string" && meta.struct_id
-                ? meta.struct_id
-                : res.kind === "struct"
-                  ? res.id
-                  : undefined;
-            const fieldOffset = typeof meta.offset === "number" ? meta.offset : undefined;
-            setStructFocusReq({ structId, fieldOffset, seq: ++focusSeqRef.current });
-            navigateToVisiblePanel("structs");
-          } else if (res.kind === "research_line" || res.kind === "research_entry") {
-            const lineId =
-              typeof meta.line_id === "string" && meta.line_id
-                ? meta.line_id
-                : res.kind === "research_line"
-                  ? res.id
-                  : undefined;
-            const entryId = res.kind === "research_entry" ? res.id : undefined;
-            if (lineId) setActiveLineId(lineId);
-            setResearchFocusReq({ lineId, entryId, seq: ++focusSeqRef.current });
-            navigateToVisiblePanel("research");
-          } else if (res.kind === "evidence") {
-            if (typeof meta.seq === "number") {
-              setTimelineFocusReq({ seq: meta.seq, requestSeq: ++focusSeqRef.current });
-              navigateToVisiblePanel("timeline");
-            } else if (typeof meta.node_id === "string" && meta.node_id) {
-              jumpToGraphNode(meta.node_id);
+        <GlobalSearchDialog
+          open={searchOpen}
+          onOpenChange={setSearchOpen}
+          targetId={project.id}
+          businessProjectId={businessProject?.id}
+          onJumpResult={(res) => {
+            if (lockSelection) {
+              notifySelectionLocked();
+              return;
+            }
+            const meta = res.meta ?? {};
+            if (res.kind === "node" || res.kind === "symbol") {
+              jumpToGraphNode(res.id);
+            } else if (res.kind === "struct" || res.kind === "struct_field") {
+              const structId =
+                typeof meta.struct_id === "string" && meta.struct_id
+                  ? meta.struct_id
+                  : res.kind === "struct"
+                    ? res.id
+                    : undefined;
+              const fieldOffset = typeof meta.offset === "number" ? meta.offset : undefined;
+              setStructFocusReq({ structId, fieldOffset, seq: ++focusSeqRef.current });
+              navigateToVisiblePanel("structs");
+            } else if (res.kind === "research_line" || res.kind === "research_entry") {
+              const lineId =
+                typeof meta.line_id === "string" && meta.line_id
+                  ? meta.line_id
+                  : res.kind === "research_line"
+                    ? res.id
+                    : undefined;
+              const entryId = res.kind === "research_entry" ? res.id : undefined;
+              if (lineId) setActiveLineId(lineId);
+              setResearchFocusReq({ lineId, entryId, seq: ++focusSeqRef.current });
+              navigateToVisiblePanel("research");
+            } else if (res.kind === "evidence") {
+              if (typeof meta.seq === "number") {
+                setTimelineFocusReq({ seq: meta.seq, requestSeq: ++focusSeqRef.current });
+                navigateToVisiblePanel("timeline");
+              } else if (typeof meta.node_id === "string" && meta.node_id) {
+                jumpToGraphNode(meta.node_id);
+              } else {
+                navigateToVisiblePanel("research");
+              }
             } else {
               navigateToVisiblePanel("research");
             }
-          } else {
-            navigateToVisiblePanel("research");
-          }
-        }}
-      />
-    </div>
+          }}
+        />
+      </div>
+    </RuntimeSessionProvider>
   );
 }
 
@@ -3187,6 +3329,13 @@ function TaskStatusBadge({ task }: { task: RevlabProjectTask }) {
     return (
       <Badge title={raw || "paused"} className="h-5 bg-amber-500/15 px-1.5 text-amber-700 dark:text-amber-300">
         {t("Paused")}
+      </Badge>
+    );
+  }
+  if (norm === "queued" || norm === "created" || norm === "blocked") {
+    return (
+      <Badge variant="secondary">
+        {norm === "queued" ? t("Queued") : norm === "blocked" ? t("Blocked") : t("Created")}
       </Badge>
     );
   }

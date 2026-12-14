@@ -942,9 +942,9 @@ func (s *Server) attachDecompilerExport(payload map[string]any, outJSON, cacheRe
 	// Build a clean, valid JSON summary preserving high-value metadata,
 	// decompiled pseudocode, top prioritized nodes/edges, and string xrefs.
 	summary := map[string]any{
-		"_truncated":            true,
-		"_full_artifact_path":   payload["export_artifact_path"],
-		"_full_export_bytes":    len(raw),
+		"_truncated":          true,
+		"_full_artifact_path": payload["export_artifact_path"],
+		"_full_export_bytes":  len(raw),
 	}
 	for _, scalarKey := range []string{
 		"input_file", "program", "processor", "language",
@@ -1665,11 +1665,12 @@ func (s *Server) toolEmulateUnicorn(ctx context.Context, rawArgs json.RawMessage
 		return mcpErrorResult("unicorn emulation failed: " + err.Error())
 	}
 	return mcpJSONResult(map[string]any{
-		"arch":      arch,
-		"abi":       abi,
-		"exit_code": res.ExitCode,
-		"stdout":    truncateStr(res.Stdout, 16384),
-		"stderr":    truncateStr(res.Stderr, 4096),
+		"execution_plane": "emulated",
+		"arch":            arch,
+		"abi":             abi,
+		"exit_code":       res.ExitCode,
+		"stdout":          truncateStr(res.Stdout, 16384),
+		"stderr":          truncateStr(res.Stderr, 4096),
 	})
 }
 
@@ -1858,63 +1859,7 @@ func (s *Server) toolDeviceExec(ctx context.Context, rawArgs json.RawMessage) MC
 }
 
 func (s *Server) toolFridaRun(ctx context.Context, rawArgs json.RawMessage) MCPToolCallResult {
-	var a struct {
-		DeviceID      string `json:"device_id"`
-		Target        string `json:"target"`
-		TaskID        string `json:"task_id"`
-		ScriptRelPath string `json:"script_rel_path"`
-		TimeoutSec    int    `json:"timeout_sec"`
-	}
-	if err := json.Unmarshal(rawArgs, &a); err != nil {
-		return mcpErrorResult("invalid arguments: " + err.Error())
-	}
-	if err := validateDeviceID(a.DeviceID); err != nil {
-		return mcpErrorResult(err.Error())
-	}
-	if !reSafeFlagArg.MatchString(a.Target) {
-		return mcpErrorResult("invalid frida target identifier")
-	}
-	scriptPath, err := s.resolveTaskArtifact(a.TaskID, a.ScriptRelPath)
-	if err != nil {
-		return mcpErrorResult(err.Error())
-	}
-	fridaBin := s.toolPath("frida")
-	if fridaBin == "" {
-		return mcpErrorResult("frida CLI not detected on host")
-	}
-	ensureRes, err := s.ensureFridaServer(ctx, a.DeviceID)
-	if err != nil || !ensureRes.OK {
-		msg := ensureRes.Error
-		if msg == "" && err != nil {
-			msg = err.Error()
-		}
-		return mcpErrorResult("ensure frida-server failed: " + msg)
-	}
-	timeout := 15 * time.Second
-	if a.TimeoutSec > 0 && a.TimeoutSec <= 60 {
-		timeout = time.Duration(a.TimeoutSec) * time.Second
-	}
-	targetFlag := "-N"
-	if reDecimalPID.MatchString(a.Target) {
-		targetFlag = "-p"
-	}
-	res, err := s.runTool(ctx, ToolExecRequest{
-		Binary:  fridaBin,
-		Args:    []string{"-D", a.DeviceID, targetFlag, a.Target, "-l", scriptPath, "-q"},
-		Timeout: timeout,
-	})
-	if err != nil && !errors.Is(err, context.DeadlineExceeded) {
-		return mcpErrorResult("frida run failed: " + err.Error())
-	}
-	timedOut := res.TimedOut || errors.Is(err, context.DeadlineExceeded)
-	return mcpJSONResult(map[string]any{
-		"exit_code":        res.ExitCode,
-		"timed_out":        timedOut,
-		"frida_started":    ensureRes.Started,
-		"frida_server_pid": ensureRes.PID,
-		"stdout":           truncateStr(res.Stdout, 16384),
-		"stderr":           truncateStr(res.Stderr, 4096),
-	})
+	return s.runLegacyFrida(ctx, rawArgs)
 }
 
 func (s *Server) toolDbgExec(ctx context.Context, rawArgs json.RawMessage) MCPToolCallResult {

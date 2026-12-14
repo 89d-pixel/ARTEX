@@ -391,6 +391,10 @@ func (s *Server) revlabTargetTimeline(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
+	filter, ok := s.timelineScope(w, r, t.ID)
+	if !ok {
+		return
+	}
 	var sinceSeq int64
 	if raw := strings.TrimSpace(q.Get("since_seq")); raw != "" {
 		parsed, err := strconv.ParseInt(raw, 10, 64)
@@ -430,6 +434,37 @@ func (s *Server) revlabTargetTimeline(w http.ResponseWriter, r *http.Request) {
 		err       error
 	)
 	switch {
+	case filter != nil:
+		latestSeq, err = store.LatestTimelineSeq(r.Context(), t.ID)
+		cursor := max(sinceSeq, fromSeq-1)
+		latestPage := sinceSeq == 0 && fromSeq == 0
+		for err == nil && cursor < latestSeq {
+			page, readErr := store.ListTimelineEvents(r.Context(), t.ID, cursor, kind, 500)
+			if readErr != nil {
+				err = readErr
+				break
+			}
+			if len(page) == 0 {
+				break
+			}
+			for _, ev := range page {
+				cursor = ev.Seq
+				if cursor > latestSeq {
+					break
+				}
+				if !filter(ev) {
+					continue
+				}
+				events = append(events, ev)
+				if len(events) == limit && !latestPage {
+					latestSeq = cursor
+					break
+				}
+			}
+			if len(events) > limit {
+				events = events[len(events)-limit:]
+			}
+		}
 	case fromSeq > 0:
 		effectiveFrom := fromSeq
 		if sinceSeq+1 > effectiveFrom {
@@ -474,6 +509,10 @@ func (s *Server) revlabTargetEventsStream(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	filter, ok := s.timelineScope(w, r, t.ID)
+	if !ok {
+		return
+	}
 	var sinceSeq int64
 	if rawHeader := strings.TrimSpace(r.Header.Get("Last-Event-ID")); rawHeader != "" {
 		parsed, err := strconv.ParseInt(rawHeader, 10, 64)
@@ -523,6 +562,9 @@ func (s *Server) revlabTargetEventsStream(w http.ResponseWriter, r *http.Request
 	w.WriteHeader(http.StatusOK)
 
 	writeEvent := func(ev revlabstore.TimelineEvent) error {
+		if filter != nil && !filter(ev) {
+			return nil
+		}
 		payload, err := json.Marshal(ev)
 		if err != nil {
 			return err

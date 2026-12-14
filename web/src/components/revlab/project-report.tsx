@@ -53,6 +53,7 @@ import { projectKindLabel } from "./project-list";
 import {
   createRegressionGuard,
   isRegressionResultCurrent,
+  matchesDeliveryLedger,
   resolveRegressionBaselineLabel,
   shouldApplyFreezeSelection,
 } from "./report-utils";
@@ -304,7 +305,10 @@ function reportCoverage(quality?: RevlabReportQualityAssessment | null) {
 
 function coverageText(coverage: ReturnType<typeof reportCoverage>) {
   if (!coverage) return t("Unavailable");
-  return [t("{nodes} nodes", { nodes: coverage.total }), t("{count} dynamically verified", { count: coverage.verified })].join(" · ");
+  return [
+    t("{nodes} nodes", { nodes: coverage.total }),
+    t("{count} dynamically verified", { count: coverage.verified }),
+  ].join(" · ");
 }
 
 function buildComprehensiveMarkdown(opts: {
@@ -316,15 +320,7 @@ function buildComprehensiveMarkdown(opts: {
   detectedTechniques?: RevlabProtectionTechniqueSummary[];
   qualityAssessment?: RevlabReportQualityAssessment | null;
 }): string {
-  const {
-    project,
-    boundDevice,
-    research,
-    tasks,
-    graphReport,
-    detectedTechniques = [],
-    qualityAssessment,
-  } = opts;
+  const { project, boundDevice, research, tasks, graphReport, detectedTechniques = [], qualityAssessment } = opts;
   const lines: string[] = [];
 
   lines.push(`# ${t("ARTEX RevLab Comprehensive Research Report")} · ${targetLabel(project)}`);
@@ -341,6 +337,23 @@ function buildComprehensiveMarkdown(opts: {
   const rel = sampleRelPath(project);
   if (rel) lines.push(`- **${t("Workspace path")}**: \`${rel}\``);
   lines.push(`- **${t("Call graph coverage")}**: ${coverageText(reportCoverage(qualityAssessment))}`);
+  const audit = qualityAssessment?.runtime_audit;
+  if (audit) {
+    lines.push(`- **${t("Runtime experiments")}**: ${audit.verified} / ${audit.experiments} ${t("Verified")}`);
+    lines.push(
+      `- **${t("Automatic tests")}**: ${audit.automated.passed ?? 0} ${t("Passed")} · ${audit.automated.failed ?? 0} ${t("Failed")} · ${audit.automated.not_run ?? 0} ${t("Not run")}`,
+    );
+    lines.push(
+      `- **${t("Operator reviews")}**: ${audit.manual.verified ?? 0} ${t("Verified")} · ${audit.manual.rejected ?? 0} ${t("Rejected")} · ${audit.manual.unverified ?? 0} ${t("Unverified")}`,
+    );
+    lines.push(
+      `- **${t("Recovery")}**: ${audit.recovery.verified ?? 0} ${t("Verified")} · ${audit.recovery.pending ?? 0} ${t("Pending")} · ${audit.recovery.unknown ?? 0} ${t("Unknown")}`,
+    );
+    lines.push(`- **${t("Recovery versions")}**: ${audit.code_versions}`);
+    lines.push(
+      `- **${t("Review conflicts")}**: ${audit.review_conflict} · ${t("Missing evidence links")}: ${audit.missing_provenance}`,
+    );
+  }
   const normalizedTech = normalizeDetectedTechniques(detectedTechniques);
   const confirmedTech = normalizedTech.filter((tech) => tech.status === "detected");
   const suspectedTech = normalizedTech.filter((tech) => tech.status === "suspected");
@@ -360,7 +373,8 @@ function buildComprehensiveMarkdown(opts: {
       );
     }
   } else {
-    if (project.is_packed) lines.push(`- **${t("Packer")}**: ${project.packer || t("Packed binary detected")}`);
+    if (project.is_packed)
+      lines.push(`- **${t("Packer")}**: ${project.packer ? project.packer : t("Packed binary detected")}`);
     if (project.obfuscation_level && project.obfuscation_level !== "none") {
       lines.push(`- **${t("Obfuscation level")}**: ${project.obfuscation_level}`);
     }
@@ -423,9 +437,7 @@ function buildComprehensiveMarkdown(opts: {
     lines.push(`_${t("No linked AI tasks yet.")}_`);
     lines.push("");
   } else {
-    lines.push(
-      `| ${t("Task ID")} | ${t("Name")} | ${t("Status")} | ${t("Goals")} | ${t("Findings")} |`,
-    );
+    lines.push(`| ${t("Task ID")} | ${t("Name")} | ${t("Status")} | ${t("Goals")} | ${t("Findings")} |`);
     lines.push("|---|---|---|---|---|");
     for (const task of tasks) {
       const f =
@@ -440,7 +452,7 @@ function buildComprehensiveMarkdown(opts: {
       const g = task.goals_total ? `${task.goals_met ?? 0}/${task.goals_total}` : "—";
       const statusLabel = localizeTaskStatus(task.status);
       lines.push(
-        `| #${task.id} | ${(task.name || t("Untitled task")).replace(/\|/g, "\\|")} | ${statusLabel} | ${g} | ${f} |`,
+        `| #${task.id} | ${(task.name ? task.name : t("Untitled task")).replace(/\|/g, "\\|")} | ${statusLabel} | ${g} | ${f} |`,
       );
     }
     lines.push("");
@@ -552,7 +564,8 @@ export function ProjectReport({
   } | null>(null);
   const [activeInheritBucket, setActiveInheritBucket] = React.useState<RevlabInheritanceBucket>("reusable");
   const [selectedInheritIds, setSelectedInheritIds] = React.useState<Record<string, boolean>>({});
-  const effectiveInheritProjectId = businessProjectId || "compare";
+  const effectiveInheritProjectId = businessProjectId ? businessProjectId : "compare";
+  const checkboxPrefix = React.useId();
   const inheritGuardRef = React.useRef(
     createInheritancePreviewGuard(effectiveInheritProjectId, siblingTargets[0]?.id ?? "", project.id),
   );
@@ -570,7 +583,7 @@ export function ProjectReport({
     setInheritError(null);
     setInheritApplyOutcome(null);
     setSelectedInheritIds({});
-  }, [effectiveInheritProjectId, project.id, siblingTargets]);
+  }, [effectiveInheritProjectId, project.id, siblingTargets, inheritFromId]);
 
   const loadInheritancePreview = React.useCallback(
     async (fromId: string) => {
@@ -645,17 +658,16 @@ export function ProjectReport({
         to_target_id: reqToId,
         item_ids: chosen.map((it) => it.id),
       });
-      if (
-        activeTargetIdRef.current !== reqToId ||
-        (activeBusinessProjectIdRef.current || "compare") !== reqProjectId
-      ) {
+      if (activeTargetIdRef.current !== reqToId || (activeBusinessProjectIdRef.current || "compare") !== reqProjectId) {
         return;
       }
       const summary = summarizeInheritanceApplyResult(res);
       setInheritApplyOutcome({ summary, labelsById });
       if (summary.countsUnknown) {
         toast.warning(
-          t("Inheritance request completed, but the server omitted item counts; check per-item results before assuming success."),
+          t(
+            "Inheritance request completed, but the server omitted item counts; check per-item results before assuming success.",
+          ),
         );
       } else if ((summary.failedCount ?? 0) > 0) {
         toast.warning(
@@ -745,13 +757,20 @@ export function ProjectReport({
   const loadQualityAssessment = React.useCallback(async () => {
     const reqSeq = ++qualityReqSeqRef.current;
     const reqTargetId = project.id;
+    const reqProjectId = businessProjectId ?? "";
     setQualityLoading(true);
     setQualityAssessment(null);
     setQualityError(null);
     try {
       const qa = await getReportQualityAssessment(reqTargetId, businessProjectId);
-      if (qualityReqSeqRef.current !== reqSeq || activeTargetIdRef.current !== reqTargetId) return;
-      if (qa.target_id && qa.target_id !== reqTargetId) throw new Error(t("Failed to load pre-delivery quality gates"));
+      if (
+        qualityReqSeqRef.current !== reqSeq ||
+        activeTargetIdRef.current !== reqTargetId ||
+        activeBusinessProjectIdRef.current !== reqProjectId
+      )
+        return;
+      if (qa.target_id !== reqTargetId || qa.project_id !== reqProjectId)
+        throw new Error(t("Failed to load pre-delivery quality gates"));
       setQualityAssessment(qa);
       setQualityError(null);
     } catch (e) {
@@ -852,6 +871,7 @@ export function ProjectReport({
   }, [project.id, invalidateRegression, loadBaselinesForTarget]);
 
   // Reset stale regression whenever businessProjectId changes so stale evidence from another project never shows.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the project is the boundary even when two projects share the target.
   React.useEffect(() => {
     invalidateRegression(project.id, activeBaselineIdRef.current, activeBaselineTargetIdRef.current);
   }, [businessProjectId, project.id, invalidateRegression]);
@@ -1015,7 +1035,6 @@ export function ProjectReport({
       setAudienceError(null);
       try {
         const content = await exportAudienceReportScoped(reqTargetId, audience, businessProjectId);
-        audienceCacheRef.current.set(cacheKey, content);
         if (
           audienceReqSeqRef.current !== reqSeq ||
           activeTargetIdRef.current !== reqTargetId ||
@@ -1023,6 +1042,7 @@ export function ProjectReport({
         ) {
           return content;
         }
+        audienceCacheRef.current.set(cacheKey, content);
         setAudienceState({ key: cacheKey, content });
         setAudienceError(null);
         return content;
@@ -1129,19 +1149,37 @@ export function ProjectReport({
     setTimeout(() => URL.revokeObjectURL(url), 10_000);
   };
 
-  const handlePrimaryExport = async (opts?: { draft?: boolean }) => {
-    const suffix = opts?.draft ? "-draft" : "";
-    if (selectedAudience === "consolidated") {
-      triggerDownload(consolidatedMarkdown, `revlab-report-${project.id}${suffix}.md`, "text/markdown;charset=utf-8");
-      toast.success(opts?.draft ? t("Exported draft report") : t("Started consolidated report download"));
+  const handlePrimaryExport = async (opts: { draft: boolean }) => {
+    if (!opts.draft && !canDeliver) {
+      toast.error(t("CleanVerified gate not yet satisfied"));
       return;
     }
+    const suffix = opts.draft ? "-draft" : "";
+    const generation = deliveryGeneration.current;
+    const isCurrent = () =>
+      generation === deliveryGeneration.current && activeAudienceKeyRef.current === audienceCacheKey;
     const audience = selectedAudience;
-    const meta = audienceFormatMeta(audience);
     setExporting(true);
     try {
-      const content =
-        currentAudienceContent || (await loadAudienceReport(audience));
+      if (audience === "consolidated") {
+        let content = consolidatedMarkdown;
+        if (!opts.draft) {
+          // The formal document must be rendered from the very snapshot that
+          // passed the server gate, including graph and ledger contents.
+          content = await exportAudienceReport(project.id, "rd", businessProjectId, "formal");
+          if (!isCurrent()) return;
+        }
+        if (!content.trim()) throw new Error(t("Export failed"));
+        triggerDownload(content, `revlab-report-${project.id}${suffix}.md`, "text/markdown;charset=utf-8");
+        toast.success(opts.draft ? t("Exported draft report") : t("Started consolidated report download"));
+        return;
+      }
+      const meta = audienceFormatMeta(audience);
+      const content = opts.draft
+        ? currentAudienceContent || (await loadAudienceReport(audience))
+        : await exportAudienceReport(project.id, audience, businessProjectId, "formal");
+      if (!isCurrent()) return;
+      if (!content.trim()) throw new Error(t("Export failed"));
       triggerDownload(content, `revlab-${project.id}-${audience}${suffix}.${meta.ext}`, meta.mime);
       toast.success(
         opts?.draft
@@ -1149,7 +1187,10 @@ export function ProjectReport({
           : t("Exported {audience} report", { audience: audience.toUpperCase() }),
       );
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : t("Export failed"));
+      if (isCurrent()) {
+        toast.error(e instanceof Error ? e.message : t("Export failed"));
+        if (!opts.draft) void loadQualityAssessment();
+      }
     } finally {
       setExporting(false);
     }
@@ -1165,12 +1206,14 @@ export function ProjectReport({
     const completeness = qualityAssessment?.integrity?.completeness ?? qualityAssessment?.assessment?.completeness;
     const cleanVerified = qualityAssessment?.assessment?.clean_verified;
     const verdictCounts = qualityAssessment?.assessment?.verdict_counts ?? {};
-    const inconclusiveCount =
-      (verdictCounts["inconclusive"] ?? 0) + (verdictCounts["execution-failed"] ?? 0);
+    const inconclusiveCount = (verdictCounts["inconclusive"] ?? 0) + (verdictCounts["execution-failed"] ?? 0);
     const graphConflicts = qualityAssessment?.graph_summary?.conflict_count ?? 0;
     const totalConflicts = openConflicts + graphConflicts;
 
     const issues: string[] = [];
+    const audit = qualityAssessment?.runtime_audit;
+    if (audit?.review_conflict) issues.push(`${t("Review conflicts")}: ${audit.review_conflict}`);
+    if (audit?.missing_provenance) issues.push(`${t("Missing evidence links")}: ${audit.missing_provenance}`);
     if (qualityAssessment && !coverage) issues.push(`${t("Call graph coverage")}: ${t("Unavailable")}`);
     if (failedSources.length > 0 || (completeness && completeness !== "complete")) {
       issues.push(
@@ -1207,6 +1250,24 @@ export function ProjectReport({
     };
   }, [qualityAssessment, research, regression, coverage]);
 
+  const refreshingReport = selectedAudience === "consolidated" ? loading : audienceLoading;
+  const canDeliver =
+    preDeliveryGates.cleanVerified &&
+    !qualityLoading &&
+    !qualityError &&
+    !runningRegression &&
+    matchesDeliveryLedger(project.id, businessProjectId, research, qualityAssessment) &&
+    !refreshingReport &&
+    !activeReportError &&
+    !!currentAudienceContent.trim();
+  const deliveryGeneration = React.useRef(0);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: each dependency invalidates any in-flight delivery.
+  React.useEffect(
+    () => () => {
+      deliveryGeneration.current++;
+    },
+    [audienceCacheKey, research, canDeliver],
+  );
   const resolvedRegressionLabel = resolveRegressionBaselineLabel(regression, baselines);
 
   return (
@@ -1247,7 +1308,10 @@ export function ProjectReport({
             aria-label={t("Refresh report")}
           >
             <RefreshCwIcon
-              className={cn("size-3.5", (selectedAudience === "consolidated" ? loading : audienceLoading) && "animate-spin")}
+              className={cn(
+                "size-3.5",
+                (selectedAudience === "consolidated" ? loading : audienceLoading) && "animate-spin",
+              )}
             />
           </Button>
           <Button
@@ -1277,10 +1341,10 @@ export function ProjectReport({
             size="sm"
             className="h-8 shrink-0 gap-1.5 text-xs"
             disabled={exporting || activeReportLoading}
-            onClick={() => void handlePrimaryExport()}
+            onClick={() => void handlePrimaryExport({ draft: !canDeliver })}
           >
             {exporting ? <Loader2Icon className="size-3.5 animate-spin" /> : <DownloadIcon className="size-3.5" />}
-            {audienceMeta.exportLabel}
+            {canDeliver ? audienceMeta.exportLabel : t("Export draft")}
           </Button>
         </div>
       </div>
@@ -1290,14 +1354,12 @@ export function ProjectReport({
         aria-label={t("Pre-Delivery Checklist")}
         className={cn(
           "flex min-w-0 flex-col gap-2.5 rounded-xl border p-3 text-xs",
-          preDeliveryGates.cleanVerified
-            ? "border-emerald-500/30 bg-emerald-500/[0.04]"
-            : "border-amber-500/35 bg-amber-500/[0.04]",
+          canDeliver ? "border-emerald-500/30 bg-emerald-500/[0.04]" : "border-amber-500/35 bg-amber-500/[0.04]",
         )}
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex min-w-0 flex-wrap items-center gap-2">
-            {preDeliveryGates.cleanVerified ? (
+            {canDeliver ? (
               <CheckCircle2Icon className="size-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
             ) : (
               <ShieldAlertIcon className="size-4 shrink-0 text-amber-600 dark:text-amber-400" />
@@ -1321,7 +1383,7 @@ export function ProjectReport({
               <Badge variant="destructive" className="h-5 text-[10px]">
                 {t("Gate check failed")}
               </Badge>
-            ) : preDeliveryGates.cleanVerified ? (
+            ) : canDeliver ? (
               <Badge className="h-5 bg-emerald-500/15 text-[10px] text-emerald-700 dark:text-emerald-300">
                 {t("CleanVerified · Ready for formal delivery")}
               </Badge>
@@ -1332,12 +1394,16 @@ export function ProjectReport({
             )}
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
-            {onContinueWork && !preDeliveryGates.cleanVerified && (
+            {onContinueWork && !canDeliver && (
               <Button
                 size="sm"
                 variant="outline"
                 className="h-7 gap-1 text-xs"
-                onClick={() => onContinueWork(preDeliveryGates.totalConflicts > 0 || preDeliveryGates.openHypotheses > 0 ? "research" : "graph")}
+                onClick={() =>
+                  onContinueWork(
+                    preDeliveryGates.totalConflicts > 0 || preDeliveryGates.openHypotheses > 0 ? "research" : "graph",
+                  )
+                }
               >
                 <WrenchIcon className="size-3" />
                 {t("Continue refining")}
@@ -1356,7 +1422,8 @@ export function ProjectReport({
             <Button
               size="sm"
               className="h-7 gap-1 text-xs"
-              disabled={exporting || activeReportLoading}
+              disabled={exporting || !canDeliver}
+              title={canDeliver ? undefined : t("CleanVerified gate not yet satisfied")}
               onClick={() => void handlePrimaryExport({ draft: false })}
             >
               {exporting ? <Loader2Icon className="size-3 animate-spin" /> : <ShieldCheckIcon className="size-3" />}
@@ -1698,8 +1765,11 @@ export function ProjectReport({
                           const displayKind = item.item_type || item.item_kind;
                           const srcNode = item.source_node_id || item.old_node_id;
                           const dstNode = item.target_node_id || item.new_node_id;
+                          const Row = isSelectable ? "label" : "div";
+                          const checkboxId = `${checkboxPrefix}-${encodeURIComponent(item.id)}`;
                           return (
-                            <label
+                            <Row
+                              htmlFor={isSelectable ? checkboxId : undefined}
                               key={item.id}
                               className={cn(
                                 "flex min-w-0 items-start gap-2 rounded-md border px-2.5 py-2 transition-colors",
@@ -1711,6 +1781,7 @@ export function ProjectReport({
                             >
                               {isSelectable && (
                                 <input
+                                  id={checkboxId}
                                   type="checkbox"
                                   checked={checked}
                                   onChange={(e) =>
@@ -1766,7 +1837,7 @@ export function ProjectReport({
                                   </div>
                                 )}
                               </div>
-                            </label>
+                            </Row>
                           );
                         })}
                       </div>
@@ -1876,7 +1947,9 @@ export function ProjectReport({
                 <FileTextIcon className="size-3.5 shrink-0" />
                 <span className="min-w-0 break-words">
                   {selectedAudience === "consolidated"
-                    ? t("Consolidates sample metadata, research goal, thread evidence, linked AI tasks, and call graph report")
+                    ? t(
+                        "Consolidates sample metadata, research goal, thread evidence, linked AI tasks, and call graph report",
+                      )
                     : t("Server-generated audience report matching the exact exported file")}
                 </span>
               </div>

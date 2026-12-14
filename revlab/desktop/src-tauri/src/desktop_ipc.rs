@@ -37,6 +37,7 @@ fn permitted(label: &str, url: &Url, command: &str) -> bool {
                 | "set_hostd_config"
                 | "get_server_url"
                 | "set_server_url"
+                | "workbench_readiness"
                 | "open_artex_ui"
                 | "open_review_window"
         ),

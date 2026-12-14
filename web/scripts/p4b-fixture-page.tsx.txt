@@ -1,0 +1,12 @@
+"use client";
+import {useEffect,useState} from "react";
+import {RuntimePlatformPanel} from "@/components/revlab/runtime-platform-panel";
+import type {Run} from "@/components/revlab/analysis-runs";
+import {runtimeExperimentRequest} from "@/components/revlab/api";
+export default function TestPage(){
+ const [run,setRun]=useState<Run|null>(null);
+ const [result,setResult]=useState("");
+ useEffect(()=>{setRun(JSON.parse(sessionStorage.getItem("fixture-run")||"null"))},[]);
+ async function device(){const devices=await runtimeExperimentRequest("/revlab/devices");if(devices.stale_hosts.length||!devices.devices.some((d:{id:string;online:boolean;host_id:string})=>d.id==="emulator-5586"&&d.online&&d.host_id==="local"))throw Error("AVD not live");const list=await runtimeExperimentRequest("/revlab/devices/emulator-5586/packages?host_id=local&include_system=0");setResult(JSON.stringify(list).includes("io.artex.revlab.fixture")?"fixture present":"fixture absent")}
+ return <main className="mx-auto max-w-3xl p-4">{run&&<RuntimePlatformPanel host="local" run={run}/>}<button id="probe" onClick={device}>Read isolated AVD</button><output id="device">{result}</output></main>
+}

@@ -13,6 +13,7 @@ import {
   buildResearchEntryReviewBody,
   buildVersionInheritanceApplyBody,
 } from "./contract-utils";
+import { deletePath, readDeleteCheck } from "./delete-utils";
 import type {
   CallGraphData,
   CallGraphFeatureFlow,
@@ -28,15 +29,21 @@ import type {
   DoctorCheckResult,
   DoctorReport,
   RevlabADBConnectResult,
+  RevlabAdapterImportResult,
+  RevlabAIContextResponse,
   RevlabAppActionResult,
   RevlabAppDebugInfo,
+  RevlabBaselineRecord,
+  RevlabBridgeSyncPreview,
   RevlabBusinessProject,
+  RevlabCapabilitiesResponse,
   RevlabCodeFileContent,
   RevlabCodeTree,
   RevlabCustomToolSpec,
   RevlabDevice,
   RevlabDevicePackage,
   RevlabDevicePackageList,
+  RevlabDiffCandidate,
   RevlabDynamicTraceResult,
   RevlabEmulator,
   RevlabEmulatorAction,
@@ -52,9 +59,12 @@ import type {
   RevlabLaunchProjectTaskResult,
   RevlabLiveMemoryReadRequest,
   RevlabLiveMemoryReadResult,
+  RevlabPlaybook,
   RevlabProjectObjectRole,
   RevlabProjectTask,
   RevlabPullApkResult,
+  RevlabRegressionResult,
+  RevlabReportQualityAssessment,
   RevlabResearchEntry,
   RevlabResearchEntryReplay,
   RevlabResearchEntryReviewPayload,
@@ -63,26 +73,14 @@ import type {
   RevlabResearchLine,
   RevlabResearchLineStatus,
   RevlabResearchWorkspace,
-  RevlabStatus,
-  RevlabSymbolInheritResult,
-  RevlabSymbolMapping,
-  RevlabVersionInheritanceApplyPayload,
-  RevlabVersionInheritanceApplyResult,
-  RevlabVersionInheritancePreview,
-  RevlabAdapterImportResult,
-  RevlabAIContextResponse,
-  RevlabBaselineRecord,
-  RevlabBridgeSyncPreview,
-  RevlabCapabilitiesResponse,
-  RevlabDiffCandidate,
-  RevlabPlaybook,
-  RevlabRegressionResult,
-  RevlabReportQualityAssessment,
   RevlabSearchResponse,
   RevlabSearchResult,
+  RevlabStatus,
   RevlabStructDecodeResult,
   RevlabStructField,
   RevlabStructRecord,
+  RevlabSymbolInheritResult,
+  RevlabSymbolMapping,
   RevlabTarget,
   RevlabTargetDiff,
   RevlabTargetPatch,
@@ -94,6 +92,9 @@ import type {
   RevlabTopicProjection,
   RevlabVerificationPlan,
   RevlabVerificationTrial,
+  RevlabVersionInheritanceApplyPayload,
+  RevlabVersionInheritanceApplyResult,
+  RevlabVersionInheritancePreview,
   TopicCallGraphQueryOptions,
 } from "./types";
 
@@ -293,8 +294,13 @@ export async function createAnalysisTask(input: { name: string; description: str
 
 // ---------- Projects (one RevLab target == one project) ----------
 
-export async function deleteTarget(targetId: string): Promise<void> {
-  await revlabJson<unknown>(`/targets/${enc(targetId)}`, { method: "DELETE" });
+export async function getTargetDeleteCheck(targetId: string, signal: AbortSignal) {
+  const data = await revlabJson<unknown>(`/targets/${enc(targetId)}/delete-check`, { signal, cache: "no-store" });
+  return readDeleteCheck(data, targetId);
+}
+
+export async function deleteTarget(targetId: string, detachIds: readonly string[] = []): Promise<void> {
+  await revlabJson<unknown>(deletePath(targetId, detachIds), { method: "DELETE" });
 }
 
 export async function updateTarget(targetId: string, patch: RevlabTargetPatch): Promise<RevlabTarget> {
@@ -305,9 +311,9 @@ export async function updateTarget(targetId: string, patch: RevlabTargetPatch): 
 }
 
 export interface LaunchProjectTaskInput {
-  analysis_mode?:"full"|"feature";
-  research_line_id?:string;
-  project_id?:string;
+  analysis_mode?: "full" | "feature";
+  research_line_id?: string;
+  project_id?: string;
   name: string;
   description: string;
   goal: string;
@@ -385,14 +391,24 @@ export type RevlabProjectTaskList = RevlabProjectTask[] & {
  */
 export async function listProjectTasks(
   target: Pick<RevlabTarget, "id" | "task_id" | "task_ids">,
+  projectId?: string,
 ): Promise<RevlabProjectTaskList> {
   let tasks: RevlabProjectTask[];
   const failedIds: string[] = [];
   try {
-    const res = await revlabJson<unknown>(`/targets/${enc(target.id)}/tasks`);
+    const query = projectId === undefined ? "" : "?project_id=" + enc(projectId);
+    const res = await revlabJson<{ target_id?: string; project_id?: string; tasks?: unknown }>(
+      `/targets/${enc(target.id)}/tasks${query}`,
+    );
+    if (
+      projectId !== undefined &&
+      (res?.target_id !== target.id || res.project_id !== projectId || !Array.isArray(res.tasks))
+    ) {
+      throw new Error("Task scope mismatch");
+    }
     tasks = unwrapList<RevlabProjectTask>(res, ["tasks", "items"]).filter((x) => x && typeof x.id === "string");
   } catch (e) {
-    if (!isMissingRouteError(e)) throw e;
+    if (projectId !== undefined || !isMissingRouteError(e)) throw e;
     const ids = [...new Set([...(target.task_ids ?? []), ...(target.task_id ? [target.task_id] : [])])];
     const settled = await Promise.allSettled(ids.map((id) => api.task(id)));
     tasks = [];
@@ -1061,7 +1077,9 @@ export async function getRevlabVersionInheritance(
   });
   const raw = await revlabJson<
     Partial<RevlabVersionInheritancePreview> & {
-      buckets?: Partial<Pick<RevlabVersionInheritancePreview, "reusable" | "needs_confirm" | "invalidated" | "new_findings">>;
+      buckets?: Partial<
+        Pick<RevlabVersionInheritancePreview, "reusable" | "needs_confirm" | "invalidated" | "new_findings">
+      >;
     }
   >(`/projects/${enc(projectId || "compare")}/inheritance?${params.toString()}`);
   const reusable = Array.isArray(raw?.reusable)
@@ -1113,13 +1131,10 @@ export async function applyRevlabVersionInheritance(
   payload: RevlabVersionInheritanceApplyPayload,
 ): Promise<RevlabVersionInheritanceApplyResult> {
   const body = buildVersionInheritanceApplyBody(payload);
-  return revlabJson<RevlabVersionInheritanceApplyResult>(
-    `/projects/${enc(projectId || "compare")}/inheritance/apply`,
-    {
-      method: "POST",
-      body: JSON.stringify(body),
-    },
-  );
+  return revlabJson<RevlabVersionInheritanceApplyResult>(`/projects/${enc(projectId || "compare")}/inheritance/apply`, {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
 }
 
 // ---------- Code / decompilation reader & semantic symbol mappings ----------
@@ -1253,8 +1268,16 @@ export async function getTopicCallGraph(
 export async function locateActionDiff(
   targetId: string,
   body: {
-    baseline: { phase: "baseline"; hits?: Array<{ dst_id: string; count?: number; dst_name?: string }>; blocks?: string[] };
-    triggered: { phase: "triggered"; hits?: Array<{ dst_id: string; count?: number; dst_name?: string }>; blocks?: string[] };
+    baseline: {
+      phase: "baseline";
+      hits?: Array<{ dst_id: string; count?: number; dst_name?: string }>;
+      blocks?: string[];
+    };
+    triggered: {
+      phase: "triggered";
+      hits?: Array<{ dst_id: string; count?: number; dst_name?: string }>;
+      blocks?: string[];
+    };
   },
 ): Promise<{ target_id: string; candidates: RevlabDiffCandidate[]; count: number }> {
   return revlabJson(`/targets/${enc(targetId)}/locate/diff`, {
@@ -1425,18 +1448,22 @@ export async function updateTargetPolicy(
 
 export async function buildNodeAIContext(
   targetId: string,
-  body: { node_id: string; line_id?: string; lens?: string; action?: string; user_prompt?: string; project_id?: string },
+  body: {
+    node_id: string;
+    line_id?: string;
+    lens?: string;
+    action?: string;
+    user_prompt?: string;
+    project_id?: string;
+  },
   projectId?: string,
 ): Promise<RevlabAIContextResponse> {
   const pid = (projectId ?? body.project_id)?.trim() || undefined;
   const payload = { ...body, ...(pid ? { project_id: pid } : {}) };
-  return revlabJson<RevlabAIContextResponse>(
-    `/targets/${enc(targetId)}/ai-context${researchProjectQuery(pid)}`,
-    {
-      method: "POST",
-      body: JSON.stringify(payload),
-    },
-  );
+  return revlabJson<RevlabAIContextResponse>(`/targets/${enc(targetId)}/ai-context${researchProjectQuery(pid)}`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
 }
 
 export async function listVerificationPlans(
@@ -1510,31 +1537,34 @@ export async function runRegressionAgainstBaseline(
   projectId?: string,
 ): Promise<RevlabRegressionResult> {
   const pid = projectId?.trim() || undefined;
-  return revlabJson<RevlabRegressionResult>(
-    `/targets/${enc(targetId)}/regression${researchProjectQuery(pid)}`,
-    {
-      method: "POST",
-      body: JSON.stringify({
-        baseline_id: baselineId,
-        baseline_target_id: baselineTargetId,
-        ...(pid ? { project_id: pid } : {}),
-      }),
-    },
-  );
+  return revlabJson<RevlabRegressionResult>(`/targets/${enc(targetId)}/regression${researchProjectQuery(pid)}`, {
+    method: "POST",
+    body: JSON.stringify({
+      baseline_id: baselineId,
+      baseline_target_id: baselineTargetId,
+      ...(pid ? { project_id: pid } : {}),
+    }),
+  });
 }
 
 export async function exportAudienceReport(
   targetId: string,
   audience: "rd" | "security" | "executive" | "ci",
   projectId?: string,
+  delivery: "preview" | "formal" = "preview",
 ): Promise<string> {
   const params = new URLSearchParams({ audience, raw: "1" });
+  if (delivery === "formal") params.set("delivery", delivery);
   if (projectId?.trim()) params.set("project_id", projectId.trim());
   const r = await apiFetch(`/revlab/targets/${enc(targetId)}/export-report?${params.toString()}`, {
     method: "GET",
+    cache: "no-store",
   });
   if (!r.ok) {
     throw new ApiError(await errorMessage(r, `GET /revlab/targets/${targetId}/export-report: ${r.status}`), r.status);
+  }
+  if (delivery === "formal" && r.headers.get("X-Revlab-Report-Delivery") !== "formal") {
+    throw new ApiError("Server did not confirm formal delivery", 409);
   }
   return r.text();
 }
@@ -1656,3 +1686,21 @@ export const revlabApi = {
   getReportQualityAssessment,
   listRevlabPlaybooks,
 };
+
+// Runtime control uses the existing authenticated REST transport.
+export async function runtimeExperimentRequest(
+  path: string,
+  body?: unknown,
+  signal?: AbortSignal,
+  method = body === undefined ? "GET" : "POST",
+) {
+  const response = await apiFetch(path, {
+    method,
+    cache: "no-store",
+    headers: { "Content-Type": "application/json" },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    signal,
+  });
+  if (!response.ok) throw Error(await errorMessage(response, t("Runtime request failed")));
+  return response.json();
+}

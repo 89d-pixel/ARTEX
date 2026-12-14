@@ -25,6 +25,8 @@ const DefaultProtocolVersion = "2025-11-25"
 
 // Config configures a hostd Server or probe run.
 type Config struct {
+	OwnedNativeCheck         bool          `json:"-"`
+	RuntimeFixtureManifests  string        `json:"runtime_fixture_manifests,omitempty"`
 	HostID                   string        `json:"host_id"`
 	HostName                 string        `json:"host_name"`
 	ListenAddr               string        `json:"listen_addr"`
@@ -111,22 +113,28 @@ type HostStatus struct {
 
 // ToolExecRequest describes a bounded host command execution request.
 type ToolExecRequest struct {
-	Binary  string        `json:"binary"`
-	Args    []string      `json:"args,omitempty"`
-	WorkDir string        `json:"work_dir,omitempty"`
-	Timeout time.Duration `json:"timeout,omitempty"`
-	Env     []string      `json:"env,omitempty"`
-	Stdin   []byte        `json:"-"`
+	StdoutLimit int           `json:"stdout_limit,omitempty"`
+	StderrLimit int           `json:"stderr_limit,omitempty"`
+	Binary      string        `json:"binary"`
+	Args        []string      `json:"args,omitempty"`
+	WorkDir     string        `json:"work_dir,omitempty"`
+	Timeout     time.Duration `json:"timeout,omitempty"`
+	Env         []string      `json:"env,omitempty"`
+	Stdin       []byte        `json:"-"`
 }
 
 // ToolExecResult captures the bounded stdout/stderr/exit status of a command.
 type ToolExecResult struct {
-	ExitCode   int    `json:"exit_code"`
-	Stdout     string `json:"stdout"`
-	Stderr     string `json:"stderr"`
-	DurationMs int64  `json:"duration_ms"`
-	TimedOut   bool   `json:"timed_out,omitempty"`
-	Truncated  bool   `json:"truncated,omitempty"`
+	StdoutBytes     int64  `json:"stdout_bytes,omitempty"`
+	StderrBytes     int64  `json:"stderr_bytes,omitempty"`
+	StdoutTruncated bool   `json:"stdout_truncated,omitempty"`
+	StderrTruncated bool   `json:"stderr_truncated,omitempty"`
+	ExitCode        int    `json:"exit_code"`
+	Stdout          string `json:"stdout"`
+	Stderr          string `json:"stderr"`
+	DurationMs      int64  `json:"duration_ms"`
+	TimedOut        bool   `json:"timed_out,omitempty"`
+	Truncated       bool   `json:"truncated,omitempty"`
 }
 
 // DeviceFrame is one SSE event emitted by GET /v1/devices/{id}/stream.

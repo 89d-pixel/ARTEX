@@ -1389,14 +1389,15 @@ type revlabCapabilityRow struct {
 }
 
 type revlabHostCapabilities struct {
-	HostID   string                `json:"host_id"`
-	HostName string                `json:"host_name,omitempty"`
-	HostOS   revlab.HostOS         `json:"host_os"`
-	HostArch revlab.HostArch       `json:"host_arch"`
-	Online   bool                  `json:"online"`
-	Live     bool                  `json:"live"`
-	ProbedAt time.Time             `json:"probed_at,omitempty"`
-	Rows     []revlabCapabilityRow `json:"rows"`
+	RuntimeExperiments map[string]any        `json:"runtime_experiments_v1,omitempty"`
+	HostID             string                `json:"host_id"`
+	HostName           string                `json:"host_name,omitempty"`
+	HostOS             revlab.HostOS         `json:"host_os"`
+	HostArch           revlab.HostArch       `json:"host_arch"`
+	Online             bool                  `json:"online"`
+	Live               bool                  `json:"live"`
+	ProbedAt           time.Time             `json:"probed_at,omitempty"`
+	Rows               []revlabCapabilityRow `json:"rows"`
 }
 
 func capabilityStatusRank(status string) int {
@@ -1536,11 +1537,12 @@ func (s *Server) revlabCapabilities(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			var live struct {
-				HostID   string                `json:"host_id"`
-				HostOS   revlab.HostOS         `json:"host_os"`
-				HostArch revlab.HostArch       `json:"host_arch"`
-				ProbedAt time.Time             `json:"probed_at"`
-				Rows     []revlabCapabilityRow `json:"rows"`
+				RuntimeExperiments map[string]any        `json:"runtime_experiments_v1"`
+				HostID             string                `json:"host_id"`
+				HostOS             revlab.HostOS         `json:"host_os"`
+				HostArch           revlab.HostArch       `json:"host_arch"`
+				ProbedAt           time.Time             `json:"probed_at"`
+				Rows               []revlabCapabilityRow `json:"rows"`
 			}
 			if err := json.Unmarshal(body, &live); err != nil || len(live.Rows) == 0 {
 				return
@@ -1548,14 +1550,15 @@ func (s *Server) revlabCapabilities(w http.ResponseWriter, r *http.Request) {
 			// Always trust the authoritative stored host record ID rather than
 			// an untrusted self-reported live.HostID from the remote endpoint.
 			hostResults[idx] = revlabHostCapabilities{
-				HostID:   rec.ID,
-				HostName: rec.Name,
-				HostOS:   revlab.HostOS(firstNonEmpty(string(live.HostOS), string(rec.OS))),
-				HostArch: revlab.HostArch(firstNonEmpty(string(live.HostArch), string(rec.Arch))),
-				Online:   true,
-				Live:     true,
-				ProbedAt: live.ProbedAt,
-				Rows:     live.Rows,
+				RuntimeExperiments: live.RuntimeExperiments,
+				HostID:             rec.ID,
+				HostName:           rec.Name,
+				HostOS:             revlab.HostOS(firstNonEmpty(string(live.HostOS), string(rec.OS))),
+				HostArch:           revlab.HostArch(firstNonEmpty(string(live.HostArch), string(rec.Arch))),
+				Online:             true,
+				Live:               true,
+				ProbedAt:           live.ProbedAt,
+				Rows:               live.Rows,
 			}
 		}(i, h)
 	}

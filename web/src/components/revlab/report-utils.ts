@@ -1,4 +1,54 @@
-import type { RevlabBaselineRecord, RevlabRegressionResult } from "./types";
+import type {
+  RevlabBaselineRecord,
+  RevlabRegressionResult,
+  RevlabReportQualityAssessment,
+  RevlabResearchWorkspace,
+} from "./types";
+
+// A consolidated preview is assembled in the browser. A new clean assessment
+// must not authorize an older copy of the ledger, even for the same target.
+export function matchesDeliveryLedger(
+  targetId: string,
+  projectId: string | undefined,
+  research: RevlabResearchWorkspace | null,
+  quality: RevlabReportQualityAssessment | null,
+): boolean {
+  const scope = projectId ?? "";
+  if (
+    !targetId ||
+    research?.target_id !== targetId ||
+    quality?.target_id !== targetId ||
+    quality.project_id !== scope ||
+    quality.delivery_ready !== true ||
+    quality.assessment?.clean_verified !== true ||
+    !Array.isArray(quality.research_entries) ||
+    !quality.research_entries.length ||
+    !Array.isArray(research.lines)
+  )
+    return false;
+  const remaining = new Map(quality.research_entries.map((e) => [e.id, e]));
+  if (remaining.size !== quality.research_entries.length) return false;
+  for (const line of research.lines) {
+    if (line.target_id !== targetId || (line.project_id ?? "") !== scope || !Array.isArray(line.entries)) return false;
+    for (const entry of line.entries) {
+      const current = remaining.get(entry.id);
+      if (
+        !entry.id ||
+        !current ||
+        current.target_id !== targetId ||
+        entry.target_id !== targetId ||
+        current.line_id !== line.id ||
+        entry.line_id !== line.id ||
+        !Number.isSafeInteger(entry.version) ||
+        (entry.version ?? 0) < 1 ||
+        current.version !== entry.version
+      )
+        return false;
+      remaining.delete(entry.id);
+    }
+  }
+  return remaining.size === 0;
+}
 
 export interface RegressionRequestToken {
   reqSeq: number;
@@ -32,8 +82,8 @@ export function isRegressionResultCurrent(
   if (!reqTargetId || reqTargetId !== activeTargetId) return false;
   if (!reqBaselineId || reqBaselineId !== activeBaselineId) return false;
   if (reqBaselineTargetId !== undefined || activeBaselineTargetId !== undefined) {
-    const resolvedReqSource = reqBaselineTargetId || reqTargetId;
-    const resolvedActiveSource = activeBaselineTargetId || activeTargetId;
+    const resolvedReqSource = [reqBaselineTargetId, reqTargetId].find(Boolean) ?? "";
+    const resolvedActiveSource = [activeBaselineTargetId, activeTargetId].find(Boolean) ?? "";
     if (resolvedReqSource !== resolvedActiveSource) return false;
   }
   return true;

@@ -234,6 +234,7 @@ export interface RevlabProjectTask {
   /** Total findings, or the per-severity buckets of a regular Task. */
   findings?: number | { critical?: number; high?: number; medium?: number; low?: number };
   paused?: boolean;
+  queued?: boolean;
   subgraph_node_count?: number;
   subgraph_edge_count?: number;
 }
@@ -873,6 +874,7 @@ export interface RevlabResearchEntryReplay {
 export interface RevlabResearchLine {
   id: string;
   target_id: string;
+  project_id?: string;
   title: string;
   summary?: string;
   status: RevlabResearchLineStatus;
@@ -1703,7 +1705,20 @@ export interface RevlabReportIntegrityManifest {
 }
 
 export interface RevlabReportQualityAssessment {
+  runtime_audit?: {
+    experiments: number;
+    verified: number;
+    review_conflict: number;
+    missing_provenance: number;
+    code_versions: number;
+    automated: Record<string, number>;
+    manual: Record<string, number>;
+    recovery: Record<string, number>;
+  };
   target_id?: string;
+  project_id?: string;
+  delivery_ready?: boolean;
+  research_entries?: RevlabResearchEntry[];
   integrity?: RevlabReportIntegrityManifest;
   assessment?: {
     completeness?: string;
@@ -1727,3 +1742,10 @@ export interface RevlabReportQualityAssessment {
   };
   protection_summary?: RevlabProtectionPostureSummary;
 }
+
+export type {
+  RuntimeExecution,
+  RuntimeExperiment,
+  RuntimeExperimentScope,
+  RuntimePreflight,
+} from "./runtime-experiments";

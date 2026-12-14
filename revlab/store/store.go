@@ -110,27 +110,32 @@ type DeviceSession struct {
 }
 
 type memState struct {
-	appliedMigrations map[int]time.Time
-	hosts             map[string]HostRecord
-	targets           map[string]TargetRecord
-	entities          map[string]EntityRecord
-	graphs            map[string]*callgraph.Graph
-	deviceSessions    map[string]DeviceSession
-	researchLines     map[string]ResearchLineRecord
-	researchEntries   map[string]ResearchEntryRecord
-	projects          map[string]BusinessProjectRecord
-	projectObjects    map[string]ProjectObjectRecord // key: projectID + "\x00" + targetID
-	symbolMappings    map[string]SymbolMappingRecord // key: targetID + "\x00" + symbolID
-	structDefs        map[string]StructRecord        // key: targetID + "\x00" + structID
-	verificationPlans map[string]VerificationPlan    // key: targetID + "\x00" + planID
-	baselines         map[string]BaselineRecord      // key: targetID + "\x00" + baselineID
-	timelineEvents    map[string][]TimelineEvent     // key: targetID
-	timelineSeq       map[string]int64               // key: targetID -> last assigned seq
-	targetPolicies    map[string]TargetPolicy        // key: targetID
+	runtimeExperiments map[string]RuntimeExperimentRecord
+	runtimeEvents      map[string][]RuntimeExperimentEvent
+	runtimeLocks       map[string]string
+	runtimeIdempotency map[string]runtimeIdempotency
+	appliedMigrations  map[int]time.Time
+	hosts              map[string]HostRecord
+	targets            map[string]TargetRecord
+	entities           map[string]EntityRecord
+	graphs             map[string]*callgraph.Graph
+	deviceSessions     map[string]DeviceSession
+	researchLines      map[string]ResearchLineRecord
+	researchEntries    map[string]ResearchEntryRecord
+	projects           map[string]BusinessProjectRecord
+	projectObjects     map[string]ProjectObjectRecord // key: projectID + "\x00" + targetID
+	symbolMappings     map[string]SymbolMappingRecord // key: targetID + "\x00" + symbolID
+	structDefs         map[string]StructRecord        // key: targetID + "\x00" + structID
+	verificationPlans  map[string]VerificationPlan    // key: targetID + "\x00" + planID
+	baselines          map[string]BaselineRecord      // key: targetID + "\x00" + baselineID
+	timelineEvents     map[string][]TimelineEvent     // key: targetID
+	timelineSeq        map[string]int64               // key: targetID -> last assigned seq
+	targetPolicies     map[string]TargetPolicy        // key: targetID
 }
 
 func newMemState() *memState {
 	return &memState{
+		runtimeExperiments: make(map[string]RuntimeExperimentRecord), runtimeEvents: make(map[string][]RuntimeExperimentEvent), runtimeLocks: make(map[string]string), runtimeIdempotency: make(map[string]runtimeIdempotency),
 		appliedMigrations: make(map[int]time.Time),
 		hosts:             make(map[string]HostRecord),
 		targets:           make(map[string]TargetRecord),
@@ -755,6 +760,10 @@ func sortTargets(out []TargetRecord) {
 // target with the same id would silently inherit. Returns false, nil when the
 // target does not exist.
 func (s *Store) DeleteTarget(ctx context.Context, id string) (bool, error) {
+	return s.deleteTarget(ctx, id, nil)
+}
+
+func (s *Store) deleteTarget(ctx context.Context, id string, expected *TargetDeleteSnapshot) (bool, error) {
 	if strings.TrimSpace(id) == "" {
 		return false, nil
 	}
@@ -763,6 +772,17 @@ func (s *Store) DeleteTarget(ctx context.Context, id string) (bool, error) {
 		defer s.mu.Unlock()
 		if _, ok := s.mem.targets[id]; !ok {
 			return false, nil
+		}
+		if expected != nil {
+			current := s.memoryDeleteSnapshot(id, expected.runKind)
+			if !expected.matches(current) {
+				return false, ErrTargetDeleteChanged
+			}
+		}
+		for _, experiment := range s.mem.runtimeExperiments {
+			if experiment.TargetID == id {
+				return false, ErrTargetDeleteChanged
+			}
 		}
 		delete(s.mem.targets, id)
 		delete(s.mem.graphs, id)
@@ -815,6 +835,19 @@ func (s *Store) DeleteTarget(ctx context.Context, id string) (bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
+	}
+	defer tx.Rollback()
+	if expected != nil {
+		current, err := sqlDeleteSnapshot(ctx, tx, id, expected.runKind, true)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if !expected.matches(current) {
+			return false, ErrTargetDeleteChanged
+		}
 	}
 	for _, q := range []string{
 		`DELETE FROM revlab_target_policies WHERE target_id = $1`,
@@ -1037,6 +1070,15 @@ func (s *Store) SaveCallGraph(ctx context.Context, targetID string, g *callgraph
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if err := saveCallGraphTx(ctx, tx, targetID, nodes, edges); err != nil {
+		return err
+	}
+
+	return tx.Commit()
+}
+
+// Shared by normal graph writes and the observation/projection transaction.
+func saveCallGraphTx(ctx context.Context, tx *sql.Tx, targetID string, nodes []callgraph.Node, edges []callgraph.Edge) error {
 	// Serialize per-target writes so concurrent DB connections inserting a
 	// brand-new node/edge for the first time never race past FOR UPDATE and
 	// lose task_ids / intent_ids / meta_json.
@@ -1274,7 +1316,7 @@ ON CONFLICT (target_id, src_id, dst_id, kind) DO UPDATE SET
 		}
 	}
 
-	return tx.Commit()
+	return nil
 }
 
 // ApplyCallGraphSemanticInheritance atomically applies explicit semantic

@@ -27,10 +27,11 @@ import {
 import { t } from "@/i18n";
 import { cn } from "@/lib/utils";
 
+import { stateName } from "./analysis-outcome-panel";
+import { taskState } from "./analysis-summary";
 import { summarizeLedgerEvidence } from "./contract-utils";
 import { isAndroidTarget, isMobileTarget } from "./device-meta";
 import type { LaunchTaskRequest } from "./launch-task-dialog";
-import { isRunningTaskStatus } from "./project-list";
 import type {
   RevlabDevice,
   RevlabHost,
@@ -71,14 +72,21 @@ export interface WorkflowGraphSignals {
   onRetry?: () => void;
 }
 
-export type StageState = "not_started" | "in_progress" | "partial" | "verified" | "error";
+export type StageState =
+  | "not_started"
+  | "in_progress"
+  | "partial"
+  | "verified"
+  | "error"
+  | "loading"
+  | "unknown"
+  | "no_records";
 type StageId = "ingest" | "static" | "dynamic" | "cross" | "report";
-type TaskLane = "static" | "dynamic" | "hybrid";
 
 interface StageAction {
   label: string;
   run: () => void;
-  variant?: "primary" | "retry";
+  variant?: "primary" | "retry" | "view";
 }
 
 interface Stage {
@@ -100,34 +108,11 @@ interface WorkflowPipelineProps {
   boundDevice?: RevlabDevice;
   hosts: RevlabHost[];
   tasks: RevlabProjectTask[];
+  taskStatus?: "loading" | "error" | "ready";
   research: RevlabResearchWorkspace | null;
   graph?: WorkflowGraphSignals;
   onOpenSub: (sub: WorkflowSub, opts?: WorkflowOpenOptions) => void;
   onLaunchTask?: (req: LaunchTaskRequest) => void;
-}
-
-// Task names default to the sample label but operators usually rename them after the
-// template ("动态 Hook 签名", "Native 深度静态"). Hybrid is checked first because
-// "动静态交叉" also contains "静态".
-const HYBRID_RE = /交叉|混合|动静|hybrid|cross|综合验证/i;
-const DYNAMIC_RE =
-  /动态|dynamic|frida|hook|trace|追踪|插桩|运行时|runtime|unidbg|抓包|流量|traffic|8788|调试|debug|协议|protocol/i;
-const STATIC_RE =
-  /静态|static|分诊|triage|反编译|decompil|jadx|\bida\b|ghidra|调用图|mapping|映射|native|脱壳|unpack|反混淆|deobf|审计|audit/i;
-
-function classifyTask(name: string | undefined, fallback: TaskLane): TaskLane {
-  const text = name ?? "";
-  if (HYBRID_RE.test(text)) return "hybrid";
-  if (DYNAMIC_RE.test(text)) return "dynamic";
-  if (STATIC_RE.test(text)) return "static";
-  return fallback;
-}
-
-/** Server-side project phase is the best guess for tasks whose name says nothing. */
-function laneFromPhase(phase: RevlabTarget["phase"]): TaskLane {
-  if (phase === "dynamic") return "dynamic";
-  if (phase === "hybrid") return "hybrid";
-  return "static";
 }
 
 function taskDetailHref(id: string): string {
@@ -163,15 +148,26 @@ function deriveWorkflow(props: WorkflowPipelineProps): Derived {
   const mobile = isMobileTarget(project);
   const android = isAndroidTarget(project);
 
-  // ---- running AI tasks by lane ----
-  const runningTasks = tasks.filter((task) => isRunningTaskStatus(task.status) && !task.paused);
-  const phaseLane = laneFromPhase(project.phase);
-  const lanes = new Set<TaskLane>(runningTasks.map((task) => classifyTask(task.name, phaseLane)));
-  // The target list (15s poll) can know about a running task before the task list refetches.
-  const serverOnlyRunning = runningTasks.length === 0 && isRunningTaskStatus(project.active_task_status);
-  if (serverOnlyRunning) lanes.add(phaseLane);
-  const runningCount = runningTasks.length || (serverOnlyRunning ? 1 : 0);
-  const firstRunningId = runningTasks[0]?.id ?? (serverOnlyRunning ? project.active_task_id : undefined);
+  // A task is linked to a sample, not to a workflow stage. Names and phases are not evidence.
+  const taskStatus = props.taskStatus ?? "ready";
+  const visibleTasks = taskStatus === "ready" ? tasks : [];
+  const runningTasks = visibleTasks.filter((task) => taskState(task) === "running");
+  const runningCount = runningTasks.length;
+  const firstRunningId = runningTasks[0]?.id;
+  const latest = visibleTasks[0];
+  const taskText =
+    taskStatus === "error"
+      ? t("Read failed")
+      : taskStatus === "loading"
+        ? t("Loading…")
+        : latest
+          ? t("Latest task #{id} ({status})", { id: latest.id, status: stateName(taskState(latest)) })
+          : t("No linked tasks in this scope");
+  const canStart =
+    taskStatus === "ready" &&
+    !visibleTasks.some((task) =>
+      ["running", "queued", "created", "paused", "blocked", "unknown"].includes(taskState(task)),
+    );
 
   // ---- static / dynamic facts (NEVER treat fetch failure as 0) ----
   const nodeCount = graph?.totalNodeCount;
@@ -185,11 +181,6 @@ function deriveWorkflow(props: WorkflowPipelineProps): Derived {
   const crossFlows = graph?.crossFlowCount ?? 0;
   const mapped = graph?.mappedSymbolCount ?? 0;
 
-  const staticRunning = lanes.has("static");
-  const dynamicRunning = lanes.has("dynamic");
-  const hybridRunning =
-    lanes.has("hybrid") || (staticRunning && dynamicRunning) || (runningCount > 0 && hasStatic && hasDynamic);
-
   // ---- research ----
   const lineCount = research ? research.lines.length : (project.research_line_count ?? 0);
   const allEntries = research ? research.lines.flatMap((l) => l.entries) : [];
@@ -199,7 +190,12 @@ function deriveWorkflow(props: WorkflowPipelineProps): Derived {
   const goal = firstNonEmpty(research?.research_goal, project.research_goal);
 
   const launch = (template: LaunchTaskRequest["template"], researchGoal?: string) =>
-    onLaunchTask?.({ target: project, researchGoal: researchGoal ?? goal, template });
+    onLaunchTask?.({
+      target: project,
+      researchGoal: researchGoal ?? goal,
+      template,
+      analysisStrategy: template === "full_mapping" ? "static" : "auto",
+    });
 
   // ---- stage 1: intake & environment ----
   const onlineHosts = hosts.filter((h) => h.online).length;
@@ -224,20 +220,20 @@ function deriveWorkflow(props: WorkflowPipelineProps): Derived {
   const staticVerified = hasStatic && (flowCount > 0 || crossFlows > 0 || mapped > 0);
   const staticState: StageState = graphError
     ? "error"
-    : staticRunning
-      ? "in_progress"
-      : staticVerified
-        ? "verified"
-        : hasStatic
-          ? "partial"
-          : "not_started";
+    : graph?.loading
+      ? "loading"
+      : nodeCount == null
+        ? "unknown"
+        : staticVerified
+          ? "verified"
+          : hasStatic
+            ? "partial"
+            : "not_started";
   let staticDetail = t("Not started · No static model yet");
   if (graphError) {
     staticDetail = t("Failed to read graph signals (retryable)");
-  } else if (staticRunning) {
-    staticDetail = hasStatic
-      ? t("Running static analysis… Nodes so far: {count}", { count: nodeCount })
-      : t("Running static analysis…");
+  } else if (graph?.loading || nodeCount == null) {
+    staticDetail = graph?.loading ? t("Loading…") : t("Unknown");
   } else if (staticVerified) {
     staticDetail = t("Indexed {nodes} nodes · {flows} flows · {edges} edges", {
       nodes: nodeCount,
@@ -256,43 +252,31 @@ function deriveWorkflow(props: WorkflowPipelineProps): Derived {
     detail: staticDetail,
     sub: "code",
     action:
-      !graphError && !graph?.loading && !staticRunning && !hasStatic && onLaunchTask
+      staticState === "not_started" && canStart && onLaunchTask
         ? { label: t("Start static analysis"), run: () => launch("full_mapping") }
         : undefined,
   };
 
-  // ---- stage 3: dynamic analysis / emulation (platform-aware, error-honest) ----
-  const deviceOnline = Boolean(boundDevice?.online);
-  const dynamicEnvReady = mobile ? deviceOnline : onlineHosts > 0;
-  const dynamicLoading = Boolean(graph?.loading && graph.dynamicHitCount === undefined && !graphError);
+  // Keep sample task lifecycle separate from runtime evidence, including paused jobs.
   const dynamicVerified = hasDynamic && (crossFlows > 0 || mapped > 0);
   const dynamicState: StageState = graphError
     ? "error"
-    : dynamicRunning
-      ? "in_progress"
-      : dynamicVerified
-        ? "verified"
-        : hasDynamic
-          ? "partial"
-          : "not_started";
-  let dynamicDetail = mobile
-    ? deviceOnline
-      ? t("Awaiting capture · Click to open")
-      : t("Awaiting capture · Bind an online device first")
-    : onlineHosts > 0
-      ? t("Awaiting dynamic trace or emulation · Host ready")
-      : t("Awaiting dynamic trace or emulation · Connect a host daemon first");
-  if (graphError) {
-    dynamicDetail = t("Failed to read graph signals (retryable)");
-  } else if (dynamicRunning) {
-    dynamicDetail = hasDynamic
-      ? `${t("Running dynamic analysis")} · ${verifiedText}`
-      : t("Running dynamic analysis…");
-  } else if (dynamicLoading) {
-    dynamicDetail = t("Counting runtime hits…");
-  } else if (hasDynamic) {
-    dynamicDetail = verifiedText;
-  }
+    : graph?.loading
+      ? "loading"
+      : dynamicHits == null || !Number.isSafeInteger(dynamicHits) || dynamicHits < 0
+        ? "unknown"
+        : dynamicVerified
+          ? "verified"
+          : hasDynamic
+            ? "partial"
+            : "no_records";
+  const dynamicDetail = graphError
+    ? t("Failed to read graph signals (retryable)")
+    : graph?.loading
+      ? t("Counting runtime hits…")
+      : hasDynamic
+        ? verifiedText
+        : taskText;
   const dynamicStage: Stage = {
     id: "dynamic",
     index: 3,
@@ -300,17 +284,11 @@ function deriveWorkflow(props: WorkflowPipelineProps): Derived {
     icon: ActivityIcon,
     state: dynamicState,
     detail: dynamicDetail,
-    warn: !graphError && !dynamicRunning && !hasDynamic && !dynamicEnvReady,
     sub: mobile ? "screen" : "structs",
     action:
       graphError && graph?.onRetry
         ? { label: t("Retry"), run: graph.onRetry, variant: "retry" }
-        : !graphError && !dynamicRunning && !hasDynamic && hasStatic && dynamicEnvReady && onLaunchTask
-          ? {
-              label: mobile ? t("Start runtime hooking") : t("Start dynamic trace"),
-              run: () => launch(mobile ? "protocol_crypto" : "native_deep"),
-            }
-          : undefined,
+        : { label: t("View tasks"), run: () => props.onOpenSub("tasks"), variant: "view" },
   };
 
   // ---- stage 4: static & dynamic cross-validation (platform-neutral wording) ----
@@ -318,21 +296,23 @@ function deriveWorkflow(props: WorkflowPipelineProps): Derived {
   const crossVerified = crossReady && (crossFlows > 0 || mapped > 0);
   const crossState: StageState = graphError
     ? "error"
-    : hybridRunning
-      ? "in_progress"
-      : crossVerified
-        ? "verified"
-        : crossReady
-          ? "partial"
-          : "not_started";
+    : graph?.loading
+      ? "loading"
+      : dynamicHits == null || nodeCount == null
+        ? "unknown"
+        : crossVerified
+          ? "verified"
+          : crossReady
+            ? "partial"
+            : "not_started";
   const mappedSuffix = mapped > 0 ? ` · ${t("Symbol mappings: {count}", { count: mapped })}` : "";
   let crossDetail = hasStatic
     ? t("Waiting for runtime hits to cross-validate")
     : t("Static model and runtime hits required");
   if (graphError) {
     crossDetail = t("Failed to read graph signals (retryable)");
-  } else if (hybridRunning) {
-    crossDetail = t("Correlating static and dynamic analysis…");
+  } else if (crossState === "loading" || crossState === "unknown") {
+    crossDetail = stateLabel(crossState);
   } else if (crossVerified && crossFlows > 0) {
     crossDetail = `${t("Cross-validated")} · ${t("Cross-validated flows: {count}", { count: crossFlows })}${mappedSuffix}`;
   } else if (crossVerified) {
@@ -340,9 +320,7 @@ function deriveWorkflow(props: WorkflowPipelineProps): Derived {
   } else if (crossReady) {
     crossDetail = `${t("Static and dynamic results ready · Awaiting flow correlation")}${mappedSuffix}`;
   }
-  const layerHint = android
-    ? t("Java/JNI/Native cross-layer chains")
-    : t("static and runtime call chains");
+  const layerHint = android ? t("Java/JNI/Native cross-layer chains") : t("static and runtime call chains");
   const crossGoal = `${t("Static and dynamic cross-validation")}: ${t("Correlate dynamically hit methods with static call chains and complete {scope} and symbol semantics.", { scope: layerHint })}${goal ? `\n${t("Research Goal")}: ${goal}` : ""}`;
   const crossStage: Stage = {
     id: "cross",
@@ -356,13 +334,13 @@ function deriveWorkflow(props: WorkflowPipelineProps): Derived {
     action:
       graphError && graph?.onRetry
         ? { label: t("Retry"), run: graph.onRetry, variant: "retry" }
-        : crossReady && !hybridRunning && !crossVerified && onLaunchTask
+        : crossReady && canStart && !graph?.loading && !crossVerified && onLaunchTask
           ? { label: t("Start cross-validation"), run: () => launch("custom", crossGoal) }
           : undefined,
   };
 
   // ---- stage 5: evidence & report (entryCount > 0 is partial, NOT done!) ----
-  const hasEvidence = entryCount > 0;
+  const hasEvidence = allEntries.some((entry) => entry.kind !== "todo");
   const reportVerified = !graphError && !graph?.loading && dynamicHits != null && ledgerVerified;
   const reportState: StageState = reportVerified ? "verified" : hasEvidence ? "partial" : "not_started";
   const checkpointSuffix = checkpointCount > 0 ? ` · ${t("Checkpoints: {count}", { count: checkpointCount })}` : "";
@@ -387,12 +365,16 @@ function deriveWorkflow(props: WorkflowPipelineProps): Derived {
   let headline: Derived["headline"];
   if (graphError) {
     headline = { text: t("Graph signal read failed — retry to verify progress"), tone: "error" };
-  } else if (hybridRunning) {
-    headline = { text: t("Correlating static and dynamic analysis"), tone: "active" };
-  } else if (dynamicRunning) {
-    headline = { text: t("Running dynamic analysis"), tone: "active" };
-  } else if (staticRunning) {
-    headline = { text: t("Running static analysis"), tone: "active" };
+  } else if (taskStatus !== "ready" || (latest && !["completed", "cancelled"].includes(taskState(latest)))) {
+    headline = {
+      text: taskText,
+      tone:
+        taskStatus === "error" || (latest && taskState(latest) === "failed")
+          ? "error"
+          : latest && taskState(latest) === "running"
+            ? "active"
+            : "idle",
+    };
   } else if (crossVerified && reportVerified) {
     headline = { text: t("Cross-validated and ready for formal delivery"), tone: "verified" };
   } else if (crossVerified) {
@@ -433,6 +415,9 @@ function quickLinks(mobile: boolean): { sub: WorkflowSub; label: string; icon: L
 }
 
 function stateLabel(state: StageState): string {
+  if (state === "loading") return t("Loading…");
+  if (state === "unknown") return t("Unknown");
+  if (state === "no_records") return t("No runtime records");
   switch (state) {
     case "verified":
       return t("Verified");
@@ -546,7 +531,8 @@ function StageCard({
               stage.state === "in_progress" && "bg-sky-500/15 text-sky-700 dark:text-sky-300",
               stage.state === "partial" && "bg-amber-500/15 text-amber-700 dark:text-amber-300",
               stage.state === "error" && "bg-red-500/15 text-red-700 dark:text-red-300",
-              stage.state === "not_started" && "bg-muted text-muted-foreground",
+              ["not_started", "no_records", "loading", "unknown"].includes(stage.state) &&
+                "bg-muted text-muted-foreground",
             )}
           >
             {label}
@@ -577,11 +563,15 @@ function StageCard({
               "inline-flex h-7 w-full items-center justify-center gap-1 rounded-md px-2 text-xs font-medium transition-colors",
               stage.action.variant === "retry"
                 ? "border border-red-500/40 bg-red-500/10 text-red-700 hover:bg-red-500/15 dark:text-red-300"
-                : "bg-indigo-600 text-white hover:bg-indigo-600/90",
+                : stage.action.variant === "view"
+                  ? "border bg-background hover:bg-muted"
+                  : "bg-indigo-600 text-white hover:bg-indigo-600/90",
             )}
           >
             {stage.action.variant === "retry" ? (
               <RefreshCwIcon className="size-3" />
+            ) : stage.action.variant === "view" ? (
+              <ArrowRightIcon className="size-3" />
             ) : (
               <SparklesIcon className="size-3" />
             )}

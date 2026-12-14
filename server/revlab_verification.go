@@ -489,6 +489,15 @@ func (s *Server) executeBoundaryEmulation(
 	maxSteps, timeoutMs int,
 ) error {
 	plan.RestoreStatus = "not_needed"
+	defer func() {
+		if plan.Results != nil {
+			plan.Results["execution_plane"] = "emulated"
+			plan.Results["device_evidence"] = false
+		}
+		if plan.Attribution != nil {
+			plan.Attribution["execution_plane"] = "emulated"
+		}
+	}()
 	codeHex = strings.TrimSpace(codeHex)
 	explicitHost := strings.TrimSpace(hostID)
 
@@ -590,21 +599,28 @@ func (s *Server) executeBoundaryEmulation(
 	}
 
 	var emulResp map[string]any
-	if err := json.Unmarshal(body, &emulResp); err != nil {
+	if err := json.Unmarshal(body, &emulResp); err != nil || emulResp == nil {
 		plan.Status = "failed"
 		plan.Verdict = "inconclusive"
 		plan.Results = map[string]any{
 			"mode":  "emulate_boundary",
-			"error": "invalid JSON from hostd /v1/emulate/boundary: " + err.Error(),
+			"error": "invalid JSON from hostd /v1/emulate/boundary",
 		}
 		return nil
 	}
 
-	crashFound := detectBoundaryCrash(emulResp)
+	if plane, ok := emulResp["execution_plane"]; ok && plane != "emulated" {
+		plan.Status = "failed"
+		plan.Verdict = "inconclusive"
+		plan.Results = map[string]any{"mode": "emulate_boundary", "error": "invalid execution plane"}
+		return nil
+	}
+	emulResp["execution_plane"] = "emulated"
+	crashFound := status >= 200 && status < 300 && detectBoundaryCrash(emulResp)
 	plan.Status = "completed"
 	if crashFound {
 		plan.Verdict = "stability-logic-bug"
-	} else if status >= 200 && status < 300 {
+	} else if status >= 200 && status < 300 && completedEmulatedCases(emulResp, len(inputs)) {
 		plan.Verdict = "pass"
 	} else {
 		plan.Verdict = "inconclusive"
@@ -623,6 +639,31 @@ func (s *Server) executeBoundaryEmulation(
 		"arch":   arch,
 	}
 	return nil
+}
+
+// A successful transport or an empty output is not evidence that a vector ran.
+func completedEmulatedCases(resp map[string]any, expected int) bool {
+	if resp["ok"] != true || resp["execution_plane"] != "emulated" {
+		return false
+	}
+	cases, ok := resp["cases"].([]any)
+	if !ok || len(cases) == 0 || expected > 0 && len(cases) != expected {
+		return false
+	}
+	for _, raw := range cases {
+		v, ok := raw.(map[string]any)
+		if !ok || v["fault"] != false {
+			return false
+		}
+		steps, ok := v["steps"].(float64)
+		if !ok || steps <= 0 || steps != float64(int64(steps)) {
+			return false
+		}
+		if err, ok := v["error"]; ok && err != "" {
+			return false
+		}
+	}
+	return true
 }
 
 func detectBoundaryCrash(resp map[string]any) bool {

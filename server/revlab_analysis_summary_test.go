@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/revlab/callgraph"
 	revlabstore "github.com/Autumn-27/artex/revlab/store"
 )
@@ -129,7 +130,7 @@ func TestRevlabAnalysisSummaryUnknownAndTimes(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct{ status, state string }{
-		{"", "unknown"}, {"paused", "paused"}, {"blocked", "blocked"}, {"running", "running"}, {"failed", "failed"}, {"done", "unknown"}, {"created", "not_started"},
+		{"", "unknown"}, {"paused", "paused"}, {"blocked", "blocked"}, {"running", "running"}, {"failed", "failed"}, {"done", "unknown"}, {"created", "unknown"}, {"queued", "unknown"},
 	} {
 		if tc.status != "" {
 			fake.put(TaskDTO{ID: "17", Status: tc.status, CreatedUnix: 111, LastActivity: 222, CompletedUnix: 333, LLMFailoverReason: "not a blocker"})
@@ -157,6 +158,136 @@ func TestRevlabAnalysisSummaryUnknownAndTimes(t *testing.T) {
 		if out.State != "partial" || len(out.Conclusions) != 1 || out.Counts.Reviewed != 1 || out.Tasks[0].LastResultAt != nil {
 			t.Fatalf("checkpoint, stale or missing citation counted as complete: %+v", out)
 		}
+	}
+}
+
+func TestRevlabScopedTaskListMatchesSummary(t *testing.T) {
+	rs, fake, id := revlabSummaryFixture(t)
+	for n, p := range []string{"", "p1", "p2"} {
+		if err := rs.s.revlabLinkAnalysisTask(context.Background(), id, int64(n+7), "launch-task", revlabAnalysisScope{Mode: "full", ProjectID: p}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fake.put(TaskDTO{ID: "7", Status: "created"})
+	fake.put(TaskDTO{ID: "8", Status: "completed", Paused: true})
+	fake.put(TaskDTO{ID: "9", Status: "running", Queued: true})
+	fake.put(TaskDTO{ID: "10", Status: "running", Description: "target_id: " + id})
+	base := "/api/revlab/targets/" + id + "/tasks?project_id="
+	for p, want := range map[string]string{"": "7", "p1": "8", "p2": "9"} {
+		body := revlabExpectStatus(t, rs, http.MethodGet, base+p, nil, http.StatusOK)
+		var got struct {
+			Project *string `json:"project_id"`
+			Tasks   []struct {
+				ID, Status     string
+				Paused, Queued bool
+			} `json:"tasks"`
+		}
+		if err := json.Unmarshal(body, &got); err != nil {
+			t.Fatal(err)
+		}
+		summary := revlabReadSummary(t, rs, id, "mode=full&project_id="+p)
+		if got.Project == nil || *got.Project != p || len(got.Tasks) != 1 || got.Tasks[0].ID != want || got.Tasks[0].Paused != (want == "8") || got.Tasks[0].Queued != (want == "9") || len(summary.Tasks) != 1 || summary.Tasks[0].ID != want {
+			t.Fatalf("scope %q: %s %+v", p, body, summary.Tasks)
+		}
+		wantStatus := map[string]string{"7": "created", "8": "paused", "9": "queued"}[want]
+		if got.Tasks[0].Status != wantStatus || summary.Tasks[0].Status != wantStatus {
+			t.Fatalf("scope %q: wanted %q, got %s %+v", p, wantStatus, body, summary.Tasks)
+		}
+	}
+	revlabExpectStatus(t, rs, http.MethodGet, base+"not-bound", nil, http.StatusForbidden)
+	revlabExpectStatus(t, rs, http.MethodGet, base+"p1&project_id=p2", nil, http.StatusBadRequest)
+}
+
+func TestRevlabTaskDisplayParity(t *testing.T) {
+	for _, tc := range []struct {
+		older        TaskDTO
+		badge, state string
+	}{
+		{TaskDTO{Status: "completed", Paused: true}, "paused", "paused"},
+		{TaskDTO{Status: "running", Paused: true, Queued: true}, "paused", "paused"},
+		{TaskDTO{Status: "done", Queued: true}, "queued", "unknown"},
+		{TaskDTO{Status: "created"}, "created", "unknown"},
+		{TaskDTO{Status: " Running "}, "running", "running"},
+	} {
+		newer := TaskDTO{Status: "done"}
+		id, badge := revlabActiveTask([]revlabLinkedTask{{ID: "9", DTO: &newer}, {ID: "8", DTO: &tc.older}})
+		summary := revlabAnalysisSummaryDTO{State: "reviewed", Tasks: []revlabAnalysisTask{{ID: "9", Status: "done"}, {ID: "8", Status: revlabTaskDisplayStatus(&tc.older)}}}
+		summary.resolveState()
+		if id != "8" || badge != tc.badge || summary.State != tc.state {
+			t.Errorf("want #8 %s/%s, got #%s %s/%s", tc.badge, tc.state, id, badge, summary.State)
+		}
+	}
+}
+
+func TestRevlabResearchWriteScopeIsolation(t *testing.T) {
+	rs, _, target := revlabSummaryFixture(t)
+	ctx := context.Background()
+	st := rs.s.revlabSvc().store
+	if _, err := st.UpsertBusinessProject(ctx, revlabstore.BusinessProjectRecord{ID: "p2", Name: "p2", Status: "archived"}); err != nil {
+		t.Fatal(err)
+	}
+	for id, scope := range map[int64]revlabAnalysisScope{7: {Mode: "full"}, 8: {Mode: "feature", ProjectID: "p1", LineID: "one"}, 9: {Mode: "feature", ProjectID: "p1", LineID: "missing"}} {
+		if err := rs.s.revlabLinkAnalysisTask(ctx, target, id, "launch-task", scope); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tt := range []struct {
+		task              int64
+		project, wantLine string
+		reject            bool
+	}{
+		{7, "", "legacy", false}, {7, "p1", "", true}, {8, "", "one", false}, {8, "p2", "", true}, {9, "", "", true},
+	} {
+		args := map[string]any{"target_id": target, "title": "Scope check", "line_title": "question legacy", "task_id": 123}
+		if tt.project != "" {
+			args["project_id"] = tt.project
+		}
+		out, failed := revlabCallToolWithCtx(t, agent.WithRunInfo(ctx, agent.RunInfo{TaskID: tt.task}), rs.s, "revlab_research_append", args)
+		if failed != tt.reject {
+			t.Fatalf("%+v returned %s", tt, out)
+		}
+		if failed {
+			continue
+		}
+		var rec revlabstore.ResearchEntryRecord
+		if json.Unmarshal([]byte(out), &rec) != nil || rec.TaskID != tt.task || rec.LineID != tt.wantLine {
+			t.Fatalf("wrong owner: %+v %s", tt, out)
+		}
+	}
+	lines, err := st.ListResearchLines(ctx, target)
+	if err != nil || len(lines) != 4 {
+		t.Fatalf("ghost lines: %v %v", len(lines), err)
+	}
+}
+
+func TestRevlabAnalysisSummaryPendingChecks(t *testing.T) {
+	rs, fake, id := revlabSummaryFixture(t)
+	ctx := context.Background()
+	if err := rs.s.revlabLinkAnalysisTask(ctx, id, 7, "launch-task", revlabAnalysisScope{Mode: "full"}); err != nil {
+		t.Fatal(err)
+	}
+	fake.put(TaskDTO{ID: "7", Status: "created", LastActivity: 222})
+	initial := revlabReadSummary(t, rs, id, "mode=full")
+	if initial.PendingChecks == nil || len(initial.Tasks) != 1 || initial.Tasks[0].Mode != "full" || initial.Tasks[0].LineID != "" || initial.State == "not_started" || initial.LastResultAt != nil {
+		t.Fatalf("activity without evidence: %+v", initial)
+	}
+	for key, title := range map[string]string{"check-a": "驱动加载", "check-b": "模拟器纯C加载"} {
+		_, err := rs.s.revlabSvc().store.UpsertResearchEntry(ctx, revlabstore.ResearchEntryRecord{ID: key, TargetID: id, LineID: "legacy", Kind: "todo", Title: title, TaskID: 7})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	out := revlabReadSummary(t, rs, id, "mode=full")
+	if len(out.PendingChecks) != 2 || out.PendingChecks[0].ID == out.PendingChecks[1].ID || out.Counts.Todos != 2 || out.Counts.Reviewed != 0 || out.LastResultAt != nil || out.Tasks[0].LastResultAt != nil || len(out.Conclusions) != 0 {
+		t.Fatalf("pending items must not count as evidence: %+v", out)
+	}
+	feature := revlabReadSummary(t, rs, id, "mode=feature&line_id=legacy")
+	if len(feature.Tasks) != 0 || len(feature.PendingChecks) != 2 {
+		t.Fatalf("unbound task attached to line: %+v", feature)
+	}
+	project := revlabReadSummary(t, rs, id, "mode=full&project_id=p1")
+	if len(project.Tasks) != 0 || len(project.PendingChecks) != 0 {
+		t.Fatalf("project scope leaked: %+v", project)
 	}
 }
 

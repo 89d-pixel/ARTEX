@@ -54,7 +54,7 @@ func (s *Store) SearchTimelineEvents(ctx context.Context, targetID, query string
 	)
 	if query == "" {
 		rows, err = s.db.QueryContext(ctx, `
-SELECT seq, target_id, line_id, kind, title, summary, node_id, payload_json, created_at
+SELECT seq, target_id, line_id, kind, title, summary, node_id, payload_json, created_at, COALESCE(source_event_id, '')
 FROM revlab_timeline_events
 WHERE target_id = $1
 ORDER BY seq DESC
@@ -62,7 +62,7 @@ LIMIT $2`, targetID, limit)
 	} else {
 		pattern := escapeTimelineLikePattern(query)
 		rows, err = s.db.QueryContext(ctx, `
-SELECT seq, target_id, line_id, kind, title, summary, node_id, payload_json, created_at
+SELECT seq, target_id, line_id, kind, title, summary, node_id, payload_json, created_at, COALESCE(source_event_id, '')
 FROM revlab_timeline_events
 WHERE target_id = $1
   AND (
@@ -86,7 +86,7 @@ LIMIT $3`, targetID, pattern, limit)
 		var payloadRaw []byte
 		if err := rows.Scan(
 			&ev.Seq, &ev.TargetID, &ev.LineID, &ev.Kind,
-			&ev.Title, &ev.Summary, &ev.NodeID, &payloadRaw, &ev.CreatedAt,
+			&ev.Title, &ev.Summary, &ev.NodeID, &payloadRaw, &ev.CreatedAt, &ev.SourceEventID,
 		); err != nil {
 			return nil, err
 		}

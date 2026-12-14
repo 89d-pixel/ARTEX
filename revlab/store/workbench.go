@@ -842,15 +842,16 @@ func scanBaselineRow(sc rowScanner) (BaselineRecord, error) {
 // TimelineEvent is one ordered event on a target's unified reverse-engineering
 // timeline (backing SSE Last-Event-ID incremental sync and gap backfill).
 type TimelineEvent struct {
-	Seq       int64          `json:"seq"`
-	TargetID  string         `json:"target_id"`
-	LineID    string         `json:"line_id,omitempty"`
-	Kind      string         `json:"kind"`
-	Title     string         `json:"title"`
-	Summary   string         `json:"summary,omitempty"`
-	NodeID    string         `json:"node_id,omitempty"`
-	Payload   map[string]any `json:"payload,omitempty"`
-	CreatedAt time.Time      `json:"created_at"`
+	SourceEventID string         `json:"source_event_id,omitempty"`
+	Seq           int64          `json:"seq"`
+	TargetID      string         `json:"target_id"`
+	LineID        string         `json:"line_id,omitempty"`
+	Kind          string         `json:"kind"`
+	Title         string         `json:"title"`
+	Summary       string         `json:"summary,omitempty"`
+	NodeID        string         `json:"node_id,omitempty"`
+	Payload       map[string]any `json:"payload,omitempty"`
+	CreatedAt     time.Time      `json:"created_at"`
 }
 
 // AppendTimelineEvent appends ev to target's unified timeline, assigning a
@@ -870,6 +871,15 @@ func (s *Store) AppendTimelineEvent(ctx context.Context, ev TimelineEvent) (Time
 	if s.db == nil {
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		if ev.SourceEventID != "" {
+			for _, events := range s.mem.timelineEvents {
+				for _, old := range events {
+					if old.SourceEventID == ev.SourceEventID {
+						return cloneTimelineEvent(old), nil
+					}
+				}
+			}
+		}
 		nextSeq := s.mem.timelineSeq[ev.TargetID] + 1
 		s.mem.timelineSeq[ev.TargetID] = nextSeq
 		ev.Seq = nextSeq
@@ -893,16 +903,27 @@ func (s *Store) AppendTimelineEvent(ctx context.Context, ev TimelineEvent) (Time
 	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, "revlab_timeline:"+ev.TargetID); err != nil {
 		return TimelineEvent{}, fmt.Errorf("lock timeline seq: %w", err)
 	}
+	if ev.SourceEventID != "" {
+		var seq int64
+		err := tx.QueryRowContext(ctx, "SELECT seq FROM revlab_timeline_events WHERE source_event_id=$1", ev.SourceEventID).Scan(&seq)
+		if err == nil {
+			ev.Seq = seq
+			return ev, nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return TimelineEvent{}, err
+		}
+	}
 	var nextSeq int64
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) + 1 FROM revlab_timeline_events WHERE target_id = $1`, ev.TargetID).Scan(&nextSeq); err != nil {
 		return TimelineEvent{}, fmt.Errorf("next timeline seq: %w", err)
 	}
 	ev.Seq = nextSeq
 	if err := tx.QueryRowContext(ctx, `
-INSERT INTO revlab_timeline_events (target_id, seq, line_id, kind, title, summary, node_id, payload_json, created_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9)
+INSERT INTO revlab_timeline_events (target_id, seq, line_id, kind, title, summary, node_id, payload_json, created_at, source_event_id)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9,NULLIF($10,''))
 RETURNING created_at`,
-		ev.TargetID, ev.Seq, ev.LineID, ev.Kind, ev.Title, ev.Summary, ev.NodeID, string(payloadJSON), ev.CreatedAt,
+		ev.TargetID, ev.Seq, ev.LineID, ev.Kind, ev.Title, ev.Summary, ev.NodeID, string(payloadJSON), ev.CreatedAt, ev.SourceEventID,
 	).Scan(&ev.CreatedAt); err != nil {
 		return TimelineEvent{}, fmt.Errorf("insert timeline event: %w", err)
 	}
@@ -948,7 +969,7 @@ func (s *Store) ListTimelineEvents(ctx context.Context, targetID string, sinceSe
 	}
 
 	rows, err := s.db.QueryContext(ctx, `
-SELECT seq, target_id, line_id, kind, title, summary, node_id, payload_json, created_at
+SELECT seq, target_id, line_id, kind, title, summary, node_id, payload_json, created_at, COALESCE(source_event_id, '')
 FROM revlab_timeline_events
 WHERE target_id = $1 AND seq > $2 AND ($3 = '' OR kind = $3)
 ORDER BY seq ASC
@@ -961,7 +982,7 @@ LIMIT $4`, targetID, sinceSeq, kind, limit)
 	for rows.Next() {
 		var ev TimelineEvent
 		var payloadRaw []byte
-		if err := rows.Scan(&ev.Seq, &ev.TargetID, &ev.LineID, &ev.Kind, &ev.Title, &ev.Summary, &ev.NodeID, &payloadRaw, &ev.CreatedAt); err != nil {
+		if err := rows.Scan(&ev.Seq, &ev.TargetID, &ev.LineID, &ev.Kind, &ev.Title, &ev.Summary, &ev.NodeID, &payloadRaw, &ev.CreatedAt, &ev.SourceEventID); err != nil {
 			return nil, err
 		}
 		ev.CreatedAt = ev.CreatedAt.UTC()
@@ -1014,7 +1035,7 @@ func (s *Store) ListTimelineEventsFrom(ctx context.Context, targetID string, fro
 	}
 
 	rows, err := s.db.QueryContext(ctx, `
-SELECT seq, target_id, line_id, kind, title, summary, node_id, payload_json, created_at
+SELECT seq, target_id, line_id, kind, title, summary, node_id, payload_json, created_at, COALESCE(source_event_id, '')
 FROM revlab_timeline_events
 WHERE target_id = $1 AND seq >= $2 AND ($3 = '' OR kind = $3)
 ORDER BY seq ASC
@@ -1027,7 +1048,7 @@ LIMIT $4`, targetID, fromSeq, kind, limit)
 	for rows.Next() {
 		var ev TimelineEvent
 		var payloadRaw []byte
-		if err := rows.Scan(&ev.Seq, &ev.TargetID, &ev.LineID, &ev.Kind, &ev.Title, &ev.Summary, &ev.NodeID, &payloadRaw, &ev.CreatedAt); err != nil {
+		if err := rows.Scan(&ev.Seq, &ev.TargetID, &ev.LineID, &ev.Kind, &ev.Title, &ev.Summary, &ev.NodeID, &payloadRaw, &ev.CreatedAt, &ev.SourceEventID); err != nil {
 			return nil, err
 		}
 		ev.CreatedAt = ev.CreatedAt.UTC()
@@ -1113,9 +1134,9 @@ func (s *Store) ListLatestTimelineWithCursor(ctx context.Context, targetID, kind
 		return nil, 0, fmt.Errorf("snapshot latest timeline seq: %w", err)
 	}
 	rows, err := tx.QueryContext(ctx, `
-SELECT seq, target_id, line_id, kind, title, summary, node_id, payload_json, created_at
+SELECT seq, target_id, line_id, kind, title, summary, node_id, payload_json, created_at, COALESCE(source_event_id, '')
 FROM (
-	SELECT seq, target_id, line_id, kind, title, summary, node_id, payload_json, created_at
+	SELECT seq, target_id, line_id, kind, title, summary, node_id, payload_json, created_at, source_event_id
 	FROM revlab_timeline_events
 	WHERE target_id = $1 AND ($2 = '' OR kind = $2)
 	ORDER BY seq DESC
@@ -1130,7 +1151,7 @@ ORDER BY seq ASC`, targetID, kind, limit)
 	for rows.Next() {
 		var ev TimelineEvent
 		var payloadRaw []byte
-		if err := rows.Scan(&ev.Seq, &ev.TargetID, &ev.LineID, &ev.Kind, &ev.Title, &ev.Summary, &ev.NodeID, &payloadRaw, &ev.CreatedAt); err != nil {
+		if err := rows.Scan(&ev.Seq, &ev.TargetID, &ev.LineID, &ev.Kind, &ev.Title, &ev.Summary, &ev.NodeID, &payloadRaw, &ev.CreatedAt, &ev.SourceEventID); err != nil {
 			return nil, 0, err
 		}
 		ev.CreatedAt = ev.CreatedAt.UTC()

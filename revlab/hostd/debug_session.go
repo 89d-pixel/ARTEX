@@ -659,7 +659,9 @@ func startInteractiveDebugger(ctx context.Context, spec DebugSessionSpec) (Debug
 		}
 	}
 
-	cmd := exec.Command(spec.DebuggerBin, args...)
+	// The session outlives the create request. Close owns termination;
+	// configureProcessTree installs Cancel, which requires CommandContext.
+	cmd := exec.CommandContext(context.WithoutCancel(ctx), spec.DebuggerBin, args...)
 	configureProcessTree(cmd)
 
 	stdinPipe, err := cmd.StdinPipe()

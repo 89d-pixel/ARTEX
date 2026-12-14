@@ -109,7 +109,7 @@ export function FlowPicker({
 
   const closeAndReturnFocus = React.useCallback(() => {
     setOpen(false);
-    requestAnimationFrame(() => triggerRef.current?.focus());
+    setTimeout(() => triggerRef.current?.focus(), 0);
   }, []);
 
   const commitHighlight = React.useCallback(
@@ -194,6 +194,10 @@ export function FlowPicker({
           align="start"
           sideOffset={6}
           className="z-50 flex max-h-[420px] w-[360px] flex-col gap-0 overflow-hidden rounded-lg border bg-popover p-0 shadow-lg"
+          onEscapeKeyDown={(event) => {
+            event.preventDefault();
+            closeAndReturnFocus();
+          }}
           onKeyDown={handleKeyDown}
         >
           {/* Search + Pin header */}
@@ -203,6 +207,12 @@ export function FlowPicker({
               <Input
                 ref={inputRef}
                 value={search}
+                onKeyDown={(event) => {
+                  if (event.key !== "Escape") return;
+                  event.preventDefault();
+                  event.stopPropagation();
+                  closeAndReturnFocus();
+                }}
                 onChange={(e) => {
                   onSearchChange(e.target.value);
                   setHighlightIdx(0);
@@ -229,7 +239,12 @@ export function FlowPicker({
           </div>
 
           {/* Scrollable vertical list with FULL natural-wrapping titles */}
-          <div ref={listRef} role="listbox" aria-label={t("Feature flows")} className="min-h-0 flex-1 overflow-y-auto p-1">
+          <div
+            ref={listRef}
+            role="listbox"
+            aria-label={t("Feature flows")}
+            className="min-h-0 flex-1 overflow-y-auto p-1"
+          >
             <button
               type="button"
               role="option"

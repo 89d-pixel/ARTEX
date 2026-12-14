@@ -1,6 +1,3 @@
-import assert from "node:assert/strict";
-import test from "node:test";
-
 import {
   buildLiveMemoryReadBody,
   buildResearchEntryReviewBody,
@@ -18,17 +15,54 @@ import { resolveActivityTabNavigation, shouldShowGapTrigger } from "./layout-uti
 import {
   createRegressionGuard,
   isRegressionResultCurrent,
+  matchesDeliveryLedger,
   resolveRegressionBaselineLabel,
   shouldApplyFreezeSelection,
   shouldClearSelectionOnBaselineLoadError,
 } from "./report-utils.ts";
+import assert from "node:assert/strict";
+import test from "node:test";
+
+test("formal report requires server confirmation and an exact scoped ledger snapshot", () => {
+  const entry = { id: "e", target_id: "t", line_id: "l", version: 3 };
+  const line = { id: "l", target_id: "t", project_id: "p", entries: [entry] };
+  const research = { target_id: "t", lines: [line] };
+  const quality = {
+    target_id: "t",
+    project_id: "p",
+    delivery_ready: true,
+    assessment: { clean_verified: true },
+    research_entries: [entry],
+  };
+  const valid = (changes) => matchesDeliveryLedger("t", "p", research, { ...quality, ...changes });
+  assert.equal(valid({}), true);
+  for (const change of [
+    { delivery_ready: undefined },
+    { delivery_ready: false },
+    { project_id: "other" },
+    { target_id: "other" },
+    { assessment: {} },
+    { research_entries: [] },
+    { research_entries: [entry, entry] },
+    { research_entries: [{ ...entry, version: 4 }] },
+    { research_entries: [{ ...entry, line_id: "other" }] },
+    { research_entries: [entry, { ...entry, id: "new" }] },
+  ])
+    assert.equal(valid(change), false);
+  assert.equal(matchesDeliveryLedger("t", "p", null, quality), false);
+  assert.equal(
+    matchesDeliveryLedger("t", "p", { ...research, lines: [{ ...line, project_id: "other" }] }, quality),
+    false,
+  );
+});
+
 import {
-  MAX_BACKFILL_RETRY_DELAY_MS,
-  MAX_TIMELINE_WINDOW,
   computeBackfillRetryDelayMs,
   computeBackfillStartSeq,
   createBackfillRetryScheduler,
   fetchPaginatedTimelineGap,
+  MAX_BACKFILL_RETRY_DELAY_MS,
+  MAX_TIMELINE_WINDOW,
   mergeTimelineBatch,
   mergeTimelineEvent,
   resolveSelectedTimelineEvent,
@@ -390,17 +424,11 @@ test("P2-02: regression generation guard and freeze selection guard reject stale
   // 1. Launch regression against Baseline A, then switch dropdown to Baseline B before A resolves
   const reqA = guard.next("tgt-1", "base-A", "tgt-1");
   assert.equal(guard.isCurrent(reqA), true);
-  assert.equal(
-    isRegressionResultCurrent(reqA.reqSeq, guard.currentSeq(), "tgt-1", "tgt-1", "base-A", "base-A"),
-    true,
-  );
+  assert.equal(isRegressionResultCurrent(reqA.reqSeq, guard.currentSeq(), "tgt-1", "tgt-1", "base-A", "base-A"), true);
 
   guard.invalidate("tgt-1", "base-B", "tgt-1");
   assert.equal(guard.isCurrent(reqA), false);
-  assert.equal(
-    isRegressionResultCurrent(reqA.reqSeq, guard.currentSeq(), "tgt-1", "tgt-1", "base-A", "base-B"),
-    false,
-  );
+  assert.equal(isRegressionResultCurrent(reqA.reqSeq, guard.currentSeq(), "tgt-1", "tgt-1", "base-A", "base-B"), false);
 
   // 2. Cross-target mismatch rejects stale response even with matching seq
   const reqCross = guard.next("tgt-2", "base-X", "tgt-1");
@@ -437,10 +465,7 @@ test("P2-02: regression generation guard and freeze selection guard reject stale
   let activeSelection = "base-B";
   const freezeReqSelSeq = 4;
   const currentSelSeq = 5;
-  assert.equal(
-    shouldApplyFreezeSelection("tgt-1", "tgt-1", "tgt-1", "tgt-1", freezeReqSelSeq, currentSelSeq),
-    false,
-  );
+  assert.equal(shouldApplyFreezeSelection("tgt-1", "tgt-1", "tgt-1", "tgt-1", freezeReqSelSeq, currentSelSeq), false);
   assert.equal(
     shouldClearSelectionOnBaselineLoadError("tgt-1", "tgt-1", "tgt-1", "tgt-1", freezeReqSelSeq, currentSelSeq, false),
     false,
@@ -450,15 +475,9 @@ test("P2-02: regression generation guard and freeze selection guard reject stale
     false,
   );
   // Even if selectionSeq did not change, a post-freeze refresh with preserveSelectionOnError=true never clobbers selection
-  assert.equal(
-    shouldClearSelectionOnBaselineLoadError("tgt-1", "tgt-1", "tgt-1", "tgt-1", 4, 4, true),
-    false,
-  );
+  assert.equal(shouldClearSelectionOnBaselineLoadError("tgt-1", "tgt-1", "tgt-1", "tgt-1", 4, 4, true), false);
   // Only an unpreserved initial/target-switch load where target, baselineSource, and selectionSeq all still match may clear
-  assert.equal(
-    shouldClearSelectionOnBaselineLoadError("tgt-1", "tgt-1", "tgt-1", "tgt-1", 4, 4, false),
-    true,
-  );
+  assert.equal(shouldClearSelectionOnBaselineLoadError("tgt-1", "tgt-1", "tgt-1", "tgt-1", 4, 4, false), true);
   if (
     shouldClearSelectionOnBaselineLoadError("tgt-1", "tgt-1", "tgt-1", "tgt-1", freezeReqSelSeq, currentSelSeq, true)
   ) {
@@ -475,14 +494,8 @@ test("P2-02: regression generation guard and freeze selection guard reject stale
     resolveRegressionBaselineLabel({ baseline_id: "base-A", baseline_label: "v1.0-frozen" }, baselines),
     "v1.0-frozen",
   );
-  assert.equal(
-    resolveRegressionBaselineLabel({ baseline_id: "base-A", baseline_label: "" }, baselines),
-    "v1.0-alpha",
-  );
-  assert.equal(
-    resolveRegressionBaselineLabel({ baseline_id: "base-deleted" }, baselines),
-    "base-deleted",
-  );
+  assert.equal(resolveRegressionBaselineLabel({ baseline_id: "base-A", baseline_label: "" }, baselines), "v1.0-alpha");
+  assert.equal(resolveRegressionBaselineLabel({ baseline_id: "base-deleted" }, baselines), "base-deleted");
   assert.equal(resolveRegressionBaselineLabel(null, baselines), "");
 });
 
@@ -634,11 +647,17 @@ test("Ledger: reviewed checkpoints and unresolved conflicts follow status, not k
   for (const ledger_status of [undefined, "draft", "stale", "evidenced", "conflicted", "unknown"]) {
     assert.equal(summarizeLedgerEvidence([{ kind: "checkpoint", ledger_status }]).verified, false);
   }
-  assert.deepEqual(summarizeLedgerEvidence([reviewed, { kind: "conflict", ledger_status: "reviewed" }]),
-    { checkpointCount: 1, conflictCount: 0, verified: true });
+  assert.deepEqual(summarizeLedgerEvidence([reviewed, { kind: "conflict", ledger_status: "reviewed" }]), {
+    checkpointCount: 1,
+    conflictCount: 0,
+    verified: true,
+  });
   for (const kind of ["checkpoint", "fact", "conflict"]) {
-    assert.deepEqual(summarizeLedgerEvidence([reviewed, { kind, ledger_status: "conflicted", status: "reviewed" }]),
-      { checkpointCount: 1, conflictCount: 1, verified: false });
+    assert.deepEqual(summarizeLedgerEvidence([reviewed, { kind, ledger_status: "conflicted", status: "reviewed" }]), {
+      checkpointCount: 1,
+      conflictCount: 1,
+      verified: false,
+    });
   }
   assert.equal(summarizeLedgerEvidence([reviewed, { kind: "conflict" }]).verified, false);
 });
@@ -648,8 +667,10 @@ test("Graph: refresh errors suppress both stale sources until recovery, includin
   assert.equal(graphPanelCoverage(false, null, previous).state, "ready");
   assert.deepEqual(graphPanelCoverage(false, "failed", previous, previous), { state: "error", coverage: undefined });
   assert.deepEqual(graphPanelCoverage(true, null, previous), { state: "loading", coverage: undefined });
-  assert.deepEqual(graphPanelCoverage(false, null, { total_nodes: 0, dynamic_verified_count: 0 }),
-    { state: "ready", coverage: { total: 0, verified: 0 } });
+  assert.deepEqual(graphPanelCoverage(false, null, { total_nodes: 0, dynamic_verified_count: 0 }), {
+    state: "ready",
+    coverage: { total: 0, verified: 0 },
+  });
 });
 
 test("Contract: buildResearchEntryReviewBody strips reviewed_by and forwards expected_version + evidence refs", () => {

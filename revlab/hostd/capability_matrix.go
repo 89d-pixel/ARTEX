@@ -11,11 +11,15 @@ import (
 
 // CapabilityMatrix describes the host at the time of its last probe.
 type CapabilityMatrix struct {
-	HostID   string          `json:"host_id"`
-	HostOS   revlab.HostOS   `json:"host_os"`
-	HostArch revlab.HostArch `json:"host_arch"`
-	ProbedAt time.Time       `json:"probed_at"`
-	Rows     []CapabilityRow `json:"rows"`
+	PlatformChecks     map[string]bool `json:"platform_checks_v1,omitempty"`
+	PlatformAdapters   *PlatformMatrix `json:"platform_adapters_v1,omitempty"`
+	RuntimeExperiments map[string]any  `json:"runtime_experiments_v1,omitempty"`
+	PackageVersions    map[string]any  `json:"package_versions_v1,omitempty"`
+	HostID             string          `json:"host_id"`
+	HostOS             revlab.HostOS   `json:"host_os"`
+	HostArch           revlab.HostArch `json:"host_arch"`
+	ProbedAt           time.Time       `json:"probed_at"`
+	Rows               []CapabilityRow `json:"rows"`
 }
 
 // CapabilityRow lists tool IDs, never local paths. Arch is the artifact's
@@ -34,7 +38,11 @@ type CapabilityRow struct {
 }
 
 func (s *Server) handleCapabilities(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, BuildCapabilityMatrix(s.Snapshot()))
+	matrix := BuildCapabilityMatrix(s.Snapshot())
+	matrix.PlatformChecks = s.platformChecks()
+	matrix.RuntimeExperiments = s.runtimeCapabilities()
+	matrix.PackageVersions = s.packageCapabilities()
+	writeJSON(w, http.StatusOK, matrix)
 }
 
 // BuildCapabilityMatrix dynamically builds capability rows from snap.Host.Tools,
@@ -265,6 +273,7 @@ func BuildCapabilityMatrix(snap ProbeResult) CapabilityMatrix {
 	}
 
 	m.Rows = collapseCapabilityRows(rawRows)
+	m.PlatformAdapters = platformMatrix(detected, hasOnlineIOS)
 	return m
 }
 

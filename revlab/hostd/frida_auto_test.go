@@ -845,6 +845,9 @@ func TestMCPToolFridaRunEnsuresServerBeforeAttach(t *testing.T) {
 
 	runner := &fridaFakeRunner{
 		reply: func(req ToolExecRequest) (ToolExecResult, error) {
+			if result, ok := runtimeLegacyIdentityReply(req, "com.xt.launcher", 12345); ok {
+				return result, nil
+			}
 			joined := strings.Join(req.Args, " ")
 			switch {
 			case req.Binary == fakeFridaCLI && joined == "--version":

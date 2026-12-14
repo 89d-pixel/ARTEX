@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "fixture_id": "android-runtime-lab-v1",
+  "package": "io.artex.revlab.fixture",
+  "test_package": "io.artex.revlab.fixture.test",
+  "seed": 73021,
+  "abis": [
+    "arm64-v8a",
+    "x86_64"
+  ],
+  "toolchain": {
+    "gradle": "8.4",
+    "agp": "8.2.2",
+    "jdk_major": 17,
+    "compile_sdk": 34,
+    "build_tools": "34.0.0",
+    "ndk": "25.1.8937393",
+    "cmake": "3.22.1"
+  },
+  "gradle_distribution_sha256": "3e1af3ae886920c3ac87f7a91f816c0c7c436f276a6eefdb3da152100fef72ae",
+  "gradle_wrapper_sha256": "0336f591bc0ec9aa0c9988929b93ecc916b3c1d52aed202c7381db144aa0ef15",
+  "cases": [
+    "liveScoreSequence",
+    "testBaselineEntitlement",
+    "testAuthenticatedEntitlement",
+    "testScoreSequence",
+    "testResetRestoresLocalState"
+  ],
+  "runner": "io.artex.revlab.fixture.FixtureSuiteRunner",
+  "test_class": "io.artex.revlab.fixture.FixtureInstrumentation",
+  "targets": {
+    "local_display_branch": "io.artex.revlab.fixture.FixtureEntitlement.currentState()Z",
+    "branch_result": "io.artex.revlab.fixture.FixtureBranch.resultCode(I)I",
+    "score_event": "io.artex.revlab.fixture.FixtureScore.applyEvent(II)I",
+    "native_score": "Java_io_artex_revlab_fixture_FixtureNative_scoreDelta"
+  },
+  "scripts": [],
+  "execution_enabled": false,
+  "build_status": "not_run",
+  "device_validation": "not_run"
+}

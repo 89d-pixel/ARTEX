@@ -110,8 +110,14 @@ func (c *execPermissionCache) share(path string, gid int, migrate func() error) 
 	if err != nil {
 		return err
 	}
-	if signature == "" || !os.SameFile(before, after) {
+	if signature == "" {
 		return fmt.Errorf("permission migration directory changed: %s", path)
+	}
+	if !os.SameFile(before, after) {
+		// Bind mounts can replace the inode or ignore ownership changes while
+		// reporting success. Never cache an unstable directory identity; the full
+		// walk and the isolation self-test still apply on every start.
+		return nil
 	}
 	if !before.ModTime().Equal(after.ModTime()) {
 		// The walk may have missed entries added after ReadDir. Do not certify

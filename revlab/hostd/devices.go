@@ -85,13 +85,19 @@ var (
 // handler and MCP tool goes through here so tests can assert exact argv.
 func (s *Server) runTool(ctx context.Context, req ToolExecRequest) (ToolExecResult, error) {
 	if s.cfg.CommandRunner != nil {
-		return s.cfg.CommandRunner(ctx, req)
+		result, err := s.cfg.CommandRunner(ctx, req)
+		return boundToolResult(result, req), err
 	}
 	return runCommand(ctx, req)
 }
 
 // registerDeviceRoutes wires the device management center into s.mux.
 func (s *Server) registerDeviceRoutes() {
+	s.mux.HandleFunc("POST /v1/devices/{id}/frida/run", s.requireAuth(s.handleFridaRun))
+	s.mux.HandleFunc("GET /v1/devices/{id}/frida/runs/{executionID}", s.requireAuth(s.handleFridaRunStatus))
+	s.mux.HandleFunc("POST /v1/devices/{id}/frida/runs/{executionID}/stop", s.requireAuth(s.handleFridaRunStop))
+	s.mux.HandleFunc("POST /v1/devices/{id}/frida/runs/{executionID}/reconcile", s.requireAuth(s.handleFridaRunReconcile))
+	s.mux.HandleFunc("GET /v1/devices/{id}/runtime-identity", s.requireAuth(s.handleRuntimeIdentity))
 	s.mux.HandleFunc("GET /v1/emulators", s.requireAuth(s.handleEmulators))
 	s.mux.HandleFunc("POST /v1/emulators/action", s.requireAuth(s.handleEmulatorAction))
 	s.mux.HandleFunc("POST /v1/devices/connect", s.requireAuth(s.handleDeviceConnect))
@@ -101,6 +107,10 @@ func (s *Server) registerDeviceRoutes() {
 	s.mux.HandleFunc("GET /v1/workspace/file", s.requireAuth(s.handleWorkspaceFile))
 	s.mux.HandleFunc("GET /v1/devices/{id}/packages", s.requireAuth(s.handleDevicePackages))
 	s.mux.HandleFunc("POST /v1/devices/{id}/pull-apk", s.requireAuth(s.handleDevicePullAPK))
+	s.mux.HandleFunc("POST /v1/devices/{id}/runtime-snapshots", s.requireAuth(s.handleRuntimeSnapshot))
+	s.mux.HandleFunc("POST /v1/devices/{id}/runtime-evidence", s.requireAuth(s.handleRuntimeEvidence))
+	s.mux.HandleFunc("POST /v1/devices/{id}/fixture-tests", s.requireAuth(s.handleFixtureTests))
+	s.mux.HandleFunc("POST /v1/devices/{id}/package-versions", s.requireAuth(s.handlePackageVersions))
 	s.mux.HandleFunc("POST /v1/devices/{id}/app-action", s.requireAuth(s.handleDeviceAppAction))
 	s.mux.HandleFunc("POST /v1/devices/{id}/push-ca", s.requireAuth(s.handleDevicePushCA))
 	s.mux.HandleFunc("POST /v1/devices/{id}/frida/ensure", s.requireAuth(s.handleDeviceFridaEnsure))
@@ -705,11 +715,13 @@ func (s *Server) launchDetached(ctx context.Context, c emulator.Command) (ToolEx
 		res, err := s.cfg.CommandRunner(ctx, ToolExecRequest{Binary: c.Path, Args: c.Args, Timeout: avdLaunchGrace})
 		return res, 0, err == nil && res.ExitCode == 0, err
 	}
-	// Background context: the emulator must outlive this request. It is used
-	// only so configureProcessTree may set Cancel (which requires a context);
-	// on Unix the child also gets its own process group, so a Ctrl-C aimed at
-	// hostd in a terminal does not kill the emulator.
-	cmd := exec.CommandContext(context.Background(), c.Path, c.Args...)
+	// Outlive the request, but never the hostd that owns this process tree.
+	s.ownedMu.Lock()
+	if s.ownedClosed {
+		s.ownedMu.Unlock()
+		return ToolExecResult{ExitCode: -1}, 0, false, errors.New("hostd is shutting down")
+	}
+	cmd := exec.CommandContext(s.ownedCtx, c.Path, c.Args...)
 	configureProcessTree(cmd)
 	// Detach stdio completely (nil attaches os.DevNull) so long-lived emulator
 	// processes never hold pipes open to hostd or receive SIGPIPE after launch.
@@ -718,11 +730,14 @@ func (s *Server) launchDetached(ctx context.Context, c emulator.Command) (ToolEx
 	cmd.Stderr = nil
 	start := time.Now()
 	if err := cmd.Start(); err != nil {
+		s.ownedMu.Unlock()
 		return ToolExecResult{ExitCode: -1}, 0, false, err
 	}
 	pid := cmd.Process.Pid
 	waitCh := make(chan error, 1)
-	go func() { waitCh <- cmd.Wait() }()
+	s.ownedCommands.Add(1)
+	s.ownedMu.Unlock()
+	go func() { defer s.ownedCommands.Done(); waitCh <- cmd.Wait() }()
 
 	timer := time.NewTimer(avdLaunchGrace)
 	defer timer.Stop()
@@ -1041,6 +1056,14 @@ func hasZIPHeader(p string) (bool, error) {
 func (s *Server) handleWorkspaceUpload(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	taskID, relPath := q.Get("task_id"), q.Get("rel_path")
+	if experimentNamespace(relPath) {
+		if validateTaskID(taskID) != nil {
+			writeJSONError(w, 400, "invalid task")
+			return
+		}
+		s.handleRuntimeUpload(w, r, taskID, relPath, q.Get("sha256"))
+		return
+	}
 	if err := validateTaskID(taskID); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -1609,6 +1632,10 @@ func hashPulledAPK(p string) (string, int64, error) {
 func (s *Server) handleWorkspaceFile(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	taskID, relPath := q.Get("task_id"), q.Get("rel_path")
+	if strings.HasPrefix(filepath.ToSlash(filepath.Clean(relPath)), "revlab/runtime-snapshots/") {
+		s.serveRuntimeArtifact(w, taskID, relPath)
+		return
+	}
 	if err := validateTaskID(taskID); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return

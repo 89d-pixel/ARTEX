@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Autumn-27/artex/revlab"
@@ -48,10 +49,18 @@ var (
 
 // Server is the revlab-hostd HTTP + Streamable HTTP MCP server.
 type Server struct {
-	cfg           Config
-	startedAt     time.Time
-	screenshotSem chan struct{}
-	mux           *http.ServeMux
+	platformCheckBusy atomic.Bool
+	fridaRuns         fridaRunRegistry
+	ownedMu           sync.Mutex
+	ownedClosed       bool
+	ownedCtx          context.Context
+	ownedCancel       context.CancelFunc
+	ownedCommands     sync.WaitGroup
+	closeOnce         sync.Once
+	cfg               Config
+	startedAt         time.Time
+	screenshotSem     chan struct{}
+	mux               *http.ServeMux
 
 	mu        sync.RWMutex
 	refreshMu sync.Mutex
@@ -121,15 +130,21 @@ func NewServer(cfg Config) (*Server, error) {
 		cacheLocks:    make(map[string]*refCountedMutex),
 		debugSessions: NewDebugSessionManager(cfg.MaxDebugSessions, cfg.DebugSessionIdleTTL, cfg.DebugSessionFactory),
 	}
+	s.ownedCtx, s.ownedCancel = context.WithCancel(context.Background())
 
 	probeCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	c, err := loadToolConfig(cfg.ToolsConfigPath)
 	if err != nil {
+		s.Close()
 		return nil, fmt.Errorf("load tools config: %w", err)
 	}
 	s.probe = probeWithConfig(probeCtx, cfg, c)
 
+	if err := s.initFridaRuns(); err != nil {
+		s.Close()
+		return nil, err
+	}
 	s.registerRoutes()
 	return s, nil
 }
@@ -142,9 +157,19 @@ func (s *Server) Handler() http.Handler {
 // Close releases background resources owned by Server (such as active
 // interactive debugger sessions and idle reapers).
 func (s *Server) Close() {
-	if s.debugSessions != nil {
-		s.debugSessions.CloseAll()
-	}
+	s.closeOnce.Do(func() {
+		s.ownedMu.Lock()
+		s.ownedClosed = true
+		if s.ownedCancel != nil {
+			s.ownedCancel()
+		}
+		s.ownedMu.Unlock()
+		if s.debugSessions != nil {
+			s.debugSessions.CloseAll()
+		}
+		s.closeFridaRuns()
+		s.ownedCommands.Wait()
+	})
 }
 
 // Config returns a copy of the resolved server configuration.
@@ -233,8 +258,11 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /v1/devices/{id}/stream", s.requireAuth(s.handleDeviceStream))
 	s.mux.HandleFunc("POST /v1/devices/{id}/proxy", s.requireAuth(s.handleDeviceProxy))
 	s.mux.HandleFunc("POST /v1/devices/{id}/memory/read", s.requireAuth(s.handleDeviceMemoryRead))
+	s.mux.HandleFunc("POST /v1/native/frida/trace", s.requireAuth(s.handleNativeFridaTrace))
+	s.mux.HandleFunc("POST /v1/native/process/action", s.requireAuth(s.handleNativeProcessAction))
 	s.mux.HandleFunc("POST /v1/workspace/sync", s.requireAuth(s.handleWorkspaceSync))
 	s.mux.HandleFunc("POST /v1/emulate/boundary", s.requireAuth(s.handleEmulateBoundary))
+	s.mux.HandleFunc("POST /v1/platform-checks/{adapter}", s.requireAuth(s.handlePlatformCheck))
 	// Managed stateful read-only debugger sessions (debug_session.go).
 	s.mux.HandleFunc("POST /v1/debug/sessions", s.requireAuth(s.handleDebugSessionCreate))
 	s.mux.HandleFunc("GET /v1/debug/sessions", s.requireAuth(s.handleDebugSessionList))
@@ -681,6 +709,10 @@ func (s *Server) handleWorkspaceSync(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := validateTaskID(req.TaskID); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if experimentNamespace(req.RelPath) {
+		writeJSONError(w, 409, "experiment scripts require the immutable upload endpoint")
 		return
 	}
 	taskDir, err := safeJoin(s.cfg.WorkspaceRoot, req.TaskID)

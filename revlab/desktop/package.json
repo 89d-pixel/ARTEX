@@ -1,6 +1,6 @@
 {
   "name": "artex-revlab-desktop",
-  "version": "3.0.0",
+  "version": "3.3.0",
   "private": true,
   "description": "ARTEX RevLab cross-platform native desktop shell (Tauri v2) with embedded revlab-hostd sidecar",
   "scripts": {

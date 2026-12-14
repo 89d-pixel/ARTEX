@@ -46,6 +46,7 @@ import { intlLocale, t } from "@/i18n";
 import { ApiError } from "@/lib/api-fetch";
 import { cn } from "@/lib/utils";
 
+import { ResearchStatus } from "./analysis-outcome-panel";
 import {
   createResearchEntry,
   createResearchLine,
@@ -57,11 +58,7 @@ import {
   updateResearchLine,
   updateRevlabResearchEntryLedger,
 } from "./api";
-import {
-  extractEntryInheritance,
-  normalizeDetectedTechniques,
-  normalizeReplayLinkedNode,
-} from "./contract-utils";
+import { extractEntryInheritance, normalizeDetectedTechniques, normalizeReplayLinkedNode } from "./contract-utils";
 import { targetLabel } from "./device-meta";
 import type { LaunchTaskRequest } from "./launch-task-dialog";
 import type {
@@ -84,7 +81,7 @@ const LEDGER_STATUS_ORDER: readonly RevlabResearchLedgerStatus[] = [
 ];
 
 function resolveLedgerStatus(entry: RevlabResearchEntry): RevlabResearchLedgerStatus {
-  const raw = String(entry.ledger_status || entry.status || entry.review_status || "")
+  const raw = String([entry.ledger_status, entry.status, entry.review_status].find(Boolean) ?? "")
     .trim()
     .toLowerCase();
   if (raw === "draft" || raw === "evidenced" || raw === "reviewed" || raw === "conflicted" || raw === "stale") {
@@ -96,7 +93,7 @@ function resolveLedgerStatus(entry: RevlabResearchEntry): RevlabResearchLedgerSt
     sourceList(entry.source).length > 0 ||
     (entry.supporting_refs?.length ?? 0) > 0 ||
     (entry.evidence_refs?.length ?? 0) > 0 ||
-    Boolean(entry.node_id) ||
+    entry.node_id ||
     (entry.node_ids?.length ?? 0) > 0 ||
     (entry.cited_node_ids?.length ?? 0) > 0
   ) {
@@ -194,15 +191,29 @@ function humanizeResearchKind(raw: string): string {
     .join(" ");
 }
 
-function kindMeta(kind: RevlabResearchKind | string): { label: string; hint: string; icon: LucideIcon; tone: string; dot: string } {
+function kindMeta(kind: RevlabResearchKind | string): {
+  label: string;
+  hint: string;
+  icon: LucideIcon;
+  tone: string;
+  dot: string;
+} {
   const base = KIND_STYLE[kind as RevlabResearchKind];
   switch (kind) {
     case "fact":
-      return { ...base, label: t("Fact"), hint: t("Verified observation or finding; attach evidence paths when possible") };
+      return {
+        ...base,
+        label: t("Fact"),
+        hint: t("Verified observation or finding; attach evidence paths when possible"),
+      };
     case "hypothesis":
       return { ...base, label: t("Hypothesis"), hint: t("Inference awaiting static or dynamic verification") };
     case "conflict":
-      return { ...base, label: t("Conflict"), hint: t("Observation or counterexample contradicting an existing conclusion") };
+      return {
+        ...base,
+        label: t("Conflict"),
+        hint: t("Observation or counterexample contradicting an existing conclusion"),
+      };
     case "todo":
       return { ...base, label: t("To-do"), hint: t("Next verification step (can be passed directly to an AI task)") };
     case "checkpoint":
@@ -289,10 +300,11 @@ export function ProjectResearch({
   onLaunchTask,
   onJumpNode,
   focusRequest = null,
+  refreshVersion,
 }: ProjectResearchProps) {
   const lines = React.useMemo(() => workspace?.lines ?? [], [workspace]);
   const [internalLineId, setInternalLineId] = React.useState<string>("");
-  const activeLineId = controlledLineId !== undefined ? controlledLineId : internalLineId;
+  const activeLineId = controlledLineId ?? internalLineId;
   const setActiveLineId = React.useCallback(
     (nextId: string) => {
       if (controlledLineId === undefined) {
@@ -329,6 +341,7 @@ export function ProjectResearch({
 
   // Composer state
   const [compKind, setCompKind] = React.useState<RevlabResearchKind>("fact");
+  const composerTitleRef = React.useRef<HTMLInputElement>(null);
   const [compTitle, setCompTitle] = React.useState("");
   const [compBody, setCompBody] = React.useState("");
   const [compSource, setCompSource] = React.useState("");
@@ -433,7 +446,7 @@ export function ProjectResearch({
     if (!lines.some((l) => l.id === activeLineId)) {
       setActiveLineId(lines[0].id);
     }
-  }, [lines, activeLineId]);
+  }, [lines, activeLineId, setActiveLineId]);
 
   const activeLine = lines.find((l) => l.id === activeLineId) ?? lines[0];
   const selectedEntry = activeLine?.entries.find((e) => e.id === selectedEntryId);
@@ -445,7 +458,7 @@ export function ProjectResearch({
     setEditBody(selectedEntry.body);
     setEditSource(selectedEntry.source);
     setEditLineId(selectedEntry.line_id);
-  }, [selectedEntry?.id, selectedEntry?.updated_at]);
+  }, [selectedEntry]);
 
   const updateWS = (nextLines: RevlabResearchLine[]) => {
     onWorkspaceChange({
@@ -777,7 +790,8 @@ export function ProjectResearch({
       .filter((e) => ledgerFilter === "all" || resolveLedgerStatus(e) === ledgerFilter)
       .filter((e) => {
         if (tokens.length === 0) return true;
-        const hay = `${e.title}\n${e.body}\n${e.source}\n${kindMeta(e.kind).label}\n${ledgerStatusMeta(resolveLedgerStatus(e)).label}`.toLowerCase();
+        const hay =
+          `${e.title}\n${e.body}\n${e.source}\n${kindMeta(e.kind).label}\n${ledgerStatusMeta(resolveLedgerStatus(e)).label}`.toLowerCase();
         return tokens.every((tk) => hay.includes(tk));
       })
       .sort((a, b) => {
@@ -860,7 +874,9 @@ export function ProjectResearch({
         : project.protection_summary?.detected_techniques,
     );
     const hasConfirmedTechniques = displayTechniques.some((tech) => tech.status === "detected");
-    const displayStatus = entry ? resolveLedgerStatus({ ...entry, ledger_status: replayData?.ledger_status ?? entry.ledger_status }) : "draft";
+    const displayStatus = entry
+      ? resolveLedgerStatus({ ...entry, ledger_status: replayData?.ledger_status ?? entry.ledger_status })
+      : "draft";
     const statusInfo = ledgerStatusMeta(displayStatus);
     const reviewer = replayData?.reviewed_by || entry?.reviewed_by;
     const reviewedAt = replayData?.reviewed_at || entry?.reviewed_at;
@@ -881,17 +897,16 @@ export function ProjectResearch({
 
     return (
       <Sheet open={replayOpen} onOpenChange={setReplayOpen}>
-        <SheetContent
-          data-testid="provenance-replay-drawer"
-          className="w-full overflow-y-auto sm:max-w-[520px]"
-        >
+        <SheetContent data-testid="provenance-replay-drawer" className="w-full overflow-y-auto sm:max-w-[520px]">
           <SheetHeader>
             <SheetTitle className="flex items-center gap-2 text-sm">
               <HistoryIcon className="size-4 text-primary" />
               {t("Evidence Provenance Replay")}
             </SheetTitle>
             <SheetDescription className="text-xs">
-              {t("Read-only audit trail of target identity, review stamp, cited CallGraph nodes, and chronological events.")}
+              {t(
+                "Read-only audit trail of target identity, review stamp, cited CallGraph nodes, and chronological events.",
+              )}
             </SheetDescription>
           </SheetHeader>
 
@@ -956,9 +971,7 @@ export function ProjectResearch({
                               : "border-dashed border-amber-500/60 bg-amber-500/10 text-amber-800 dark:text-amber-300",
                           )}
                         >
-                          <span className="font-semibold">
-                            {isDetected ? t("Detected") : t("Suspected")}
-                          </span>
+                          <span className="font-semibold">{isDetected ? t("Detected") : t("Suspected")}</span>
                           <span>·</span>
                           <span>{tech.label}</span>
                           {tech.evidence_node_count > 0 && (
@@ -989,28 +1002,20 @@ export function ProjectResearch({
                     {statusInfo.label}
                   </span>
                 </div>
-                <div className="font-semibold text-foreground break-words">
-                  {entry.title || t("Untitled entry")}
-                </div>
+                <div className="font-semibold text-foreground break-words">{entry.title || t("Untitled entry")}</div>
                 {entry.body && (
-                  <p className="whitespace-pre-wrap break-words leading-relaxed text-muted-foreground">
-                    {entry.body}
-                  </p>
+                  <p className="whitespace-pre-wrap break-words leading-relaxed text-muted-foreground">{entry.body}</p>
                 )}
                 {(reviewer || reviewedAt || reviewNote) && (
                   <div className="flex flex-wrap items-center gap-1.5 rounded border border-emerald-500/30 bg-emerald-500/5 px-2.5 py-1.5 text-[11px]">
                     <ShieldCheckIcon className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                    <span className="font-medium text-foreground">
-                      {reviewer || t("Reviewer")}
-                    </span>
+                    <span className="font-medium text-foreground">{reviewer || t("Reviewer")}</span>
                     {reviewedAt && (
                       <span className="font-mono text-[10px] text-muted-foreground">
                         · {formatDateTimeShort(reviewedAt)}
                       </span>
                     )}
-                    {reviewNote && (
-                      <span className="w-full break-words text-muted-foreground">{reviewNote}</span>
-                    )}
+                    {reviewNote && <span className="w-full break-words text-muted-foreground">{reviewNote}</span>}
                   </div>
                 )}
                 {inheritance && (
@@ -1022,12 +1027,15 @@ export function ProjectResearch({
                       <GitBranchIcon className="size-3 shrink-0" />
                       <span>
                         {t("Inherited from {source}", {
-                          source: inheritance.from_target_label || inheritance.from_target_id || "—",
+                          source: [inheritance.from_target_label, inheritance.from_target_id, "—"].find(Boolean) ?? "—",
                         })}
                       </span>
                       {typeof inheritance.match_score === "number" && (
                         <Badge variant="secondary" className="h-4 px-1 font-mono text-[10px]">
-                          {Math.round(inheritance.match_score <= 1 ? inheritance.match_score * 100 : inheritance.match_score)}%
+                          {Math.round(
+                            inheritance.match_score <= 1 ? inheritance.match_score * 100 : inheritance.match_score,
+                          )}
+                          %
                         </Badge>
                       )}
                       {inheritance.bucket && (
@@ -1036,7 +1044,7 @@ export function ProjectResearch({
                         </Badge>
                       )}
                     </div>
-                    {(inheritance.from_entry_id || inheritance.from_node_id) && (
+                    {[inheritance.from_entry_id, inheritance.from_node_id].some(Boolean) && (
                       <div className="flex flex-wrap gap-2 font-mono text-[10px] text-muted-foreground">
                         {inheritance.from_entry_id && <span>entry: {inheritance.from_entry_id}</span>}
                         {inheritance.from_node_id && <span>node: {inheritance.from_node_id}</span>}
@@ -1062,9 +1070,7 @@ export function ProjectResearch({
                 3. {t("Cited CallGraph Nodes")} ({linkedNodes.length})
               </div>
               {linkedNodes.length === 0 ? (
-                <p className="text-[11px] text-muted-foreground">
-                  {t("No CallGraph nodes linked to this entry yet.")}
-                </p>
+                <p className="text-[11px] text-muted-foreground">{t("No CallGraph nodes linked to this entry yet.")}</p>
               ) : (
                 <div className="flex flex-col gap-1.5">
                   {linkedNodes.map((node) => (
@@ -1088,9 +1094,7 @@ export function ProjectResearch({
                           </span>
                         </span>
                         {node.semantic_name && node.name && node.semantic_name !== node.name && (
-                          <span className="truncate pl-5 font-mono text-[10px] text-muted-foreground">
-                            {node.name}
-                          </span>
+                          <span className="truncate pl-5 font-mono text-[10px] text-muted-foreground">{node.name}</span>
                         )}
                       </span>
                       <span className="flex shrink-0 flex-wrap items-center justify-end gap-1 font-mono text-[10px] text-muted-foreground">
@@ -1192,7 +1196,7 @@ export function ProjectResearch({
                             <span className="font-medium text-foreground">
                               {rev.action || rev.status || t("Updated")}
                               {rev.from_state && rev.to_state ? ` (${rev.from_state} → ${rev.to_state})` : ""}
-                              {(rev.actor || rev.reviewed_by) ? ` · ${rev.actor || rev.reviewed_by}` : ""}
+                              {rev.actor || rev.reviewed_by ? ` · ${rev.actor || rev.reviewed_by}` : ""}
                             </span>
                             <span className="font-mono text-[10px] text-muted-foreground">
                               {formatDateTimeShort(rev.timestamp || rev.created_at)}
@@ -1223,9 +1227,49 @@ export function ProjectResearch({
     );
   }
 
+  const researchStatus = (
+    <ResearchStatus
+      target={project}
+      projectId={businessProjectId}
+      line={error ? undefined : activeLine}
+      revision={refreshVersion}
+      onReload={() => {
+        if (!entryDirty && !savingEntry && !creatingEntry && !busyLine) onReload();
+      }}
+      onAdd={
+        entryDirty || creatingEntry || loading || compTitle || compBody || compSource
+          ? undefined
+          : () => {
+              setCompKind("todo");
+              if (compact) setCompactComposerOpen(true);
+              requestAnimationFrame(() => composerTitleRef.current?.focus());
+            }
+      }
+      onSelect={
+        entryDirty || savingEntry
+          ? undefined
+          : (id) => {
+              setSearch("");
+              setKindFilter("all");
+              setLedgerFilter("all");
+              setSelectedEntryId(id);
+              setSideTab("detail");
+              setCompactFilesOpen(false);
+              requestAnimationFrame(() => {
+                const cards = entriesContainerRef.current?.querySelectorAll<HTMLElement>("[data-research-entry-id]");
+                Array.from(cards ?? [])
+                  .find((card) => card.dataset.researchEntryId === id)
+                  ?.scrollIntoView({ block: "nearest" });
+              });
+            }
+      }
+    />
+  );
+
   if (compact) {
     return (
       <div className="flex h-full min-h-0 min-w-0 flex-col gap-2">
+        {researchStatus}
         {/* Compact top bar: research-line selector + quick actions */}
         <div className="flex min-w-0 shrink-0 flex-col gap-1.5 rounded-lg border bg-muted/20 p-2">
           <div className="flex min-w-0 items-center gap-1.5">
@@ -1426,10 +1470,7 @@ export function ProjectResearch({
 
         {/* Keep FileIndex mounted when hidden so toggling preserves the 100k-file local index */}
         <div
-          className={cn(
-            "min-h-0 flex-1 overflow-y-auto rounded-lg border bg-card p-2",
-            !compactFilesOpen && "hidden",
-          )}
+          className={cn("min-h-0 flex-1 overflow-y-auto rounded-lg border bg-card p-2", !compactFilesOpen && "hidden")}
         >
           <FileIndex projectId={project.id} onCite={handleCiteFile} />
         </div>
@@ -1437,10 +1478,7 @@ export function ProjectResearch({
         {/* Single-column records stream */}
         <div
           ref={entriesContainerRef}
-          className={cn(
-            "min-h-0 flex-1 overflow-y-auto rounded-lg border bg-card p-2",
-            compactFilesOpen && "hidden",
-          )}
+          className={cn("min-h-0 flex-1 overflow-y-auto rounded-lg border bg-card p-2", compactFilesOpen && "hidden")}
         >
           {!activeLine ? (
             <div className="flex flex-col items-center justify-center gap-2 py-8 text-center text-xs text-muted-foreground">
@@ -1684,6 +1722,7 @@ export function ProjectResearch({
                   })}
                 </div>
                 <Input
+                  ref={composerTitleRef}
                   value={compTitle}
                   onChange={(e) => setCompTitle(e.target.value)}
                   placeholder={t("Record a “{kind}” title", { kind: kindMeta(compKind).label })}
@@ -1727,6 +1766,7 @@ export function ProjectResearch({
 
   return (
     <div className="flex min-w-0 flex-col gap-3">
+      {researchStatus}
       {/* Toolbar */}
       <div className="flex flex-wrap items-center gap-2 rounded-xl border bg-muted/20 px-3 py-2">
         <div className="relative w-full sm:w-64">
@@ -1808,7 +1848,10 @@ export function ProjectResearch({
       {/* Three-column workspace: Lines | Timeline + Composer | Detail + FileIndex */}
       <div className="grid min-h-[580px] min-w-0 gap-3 lg:grid-cols-[240px_minmax(0,1fr)_360px]">
         {/* Left: Research Lines */}
-        <nav aria-label={t("Research lines")} className="flex min-h-0 min-w-0 flex-col overflow-hidden rounded-xl border bg-card">
+        <nav
+          aria-label={t("Research lines")}
+          className="flex min-h-0 min-w-0 flex-col overflow-hidden rounded-xl border bg-card"
+        >
           <div className="flex h-10 shrink-0 items-center justify-between border-b px-3">
             <span className="text-xs font-medium text-muted-foreground">
               {t("Research lines")} · {lines.length}
@@ -1916,7 +1959,10 @@ export function ProjectResearch({
                       >
                         <span className="flex min-w-0 items-start gap-1.5">
                           <GitBranchIcon
-                            className={cn("mt-0.5 size-3.5 shrink-0", active ? "text-primary" : "text-muted-foreground")}
+                            className={cn(
+                              "mt-0.5 size-3.5 shrink-0",
+                              active ? "text-primary" : "text-muted-foreground",
+                            )}
                           />
                           <span
                             className={cn(
@@ -1972,7 +2018,11 @@ export function ProjectResearch({
           {!activeLine ? (
             <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center text-sm text-muted-foreground">
               <NotebookPenIcon className="size-8 opacity-40" />
-              <p>{t("Create a research line on the left to record facts, hypotheses, conflicts, to-dos, or checkpoints.")}</p>
+              <p>
+                {t(
+                  "Create a research line on the left to record facts, hypotheses, conflicts, to-dos, or checkpoints.",
+                )}
+              </p>
               <Button size="sm" onClick={() => void handleCreateLine(t("Main line"))}>
                 <PlusIcon className="size-3.5" />
                 {t("Create main line and start recording")}
@@ -2008,6 +2058,7 @@ export function ProjectResearch({
                 </div>
                 <div className="flex flex-col gap-2">
                   <Input
+                    ref={composerTitleRef}
                     value={compTitle}
                     onChange={(e) => setCompTitle(e.target.value)}
                     placeholder={t("Record a “{kind}” title (Ctrl/⌘+Enter to save)", {
@@ -2040,7 +2091,9 @@ export function ProjectResearch({
                       <Input
                         value={compSource}
                         onChange={(e) => setCompSource(e.target.value)}
-                        placeholder={t("Evidence source (file path, offset, or cite from Local Directory on the right)")}
+                        placeholder={t(
+                          "Evidence source (file path, offset, or cite from Local Directory on the right)",
+                        )}
                         className="h-7 pl-7 font-mono text-[11px]"
                       />
                     </div>
@@ -2152,7 +2205,9 @@ export function ProjectResearch({
                 {dayGroups.length === 0 ? (
                   <p className="py-10 text-center text-xs text-muted-foreground">
                     {activeLine.entries.length === 0
-                      ? t("No entries in this research line yet. Enter details above or cite evidence from Local Directory on the right.")
+                      ? t(
+                          "No entries in this research line yet. Enter details above or cite evidence from Local Directory on the right.",
+                        )
                       : t("No entries match the current filters.")}
                   </p>
                 ) : (
@@ -2375,14 +2430,20 @@ export function ProjectResearch({
                   })}
                 </div>
 
-                <label className="flex flex-col gap-1 text-xs font-medium">
+                <label className="flex flex-col gap-1 text-xs font-medium" htmlFor="research-entry-title">
                   {t("Title")}
-                  <Input value={editTitle} onChange={(e) => setEditTitle(e.target.value)} className="h-8 text-xs" />
+                  <Input
+                    id="research-entry-title"
+                    value={editTitle}
+                    onChange={(e) => setEditTitle(e.target.value)}
+                    className="h-8 text-xs"
+                  />
                 </label>
 
-                <label className="flex flex-col gap-1 text-xs font-medium">
+                <label className="flex flex-col gap-1 text-xs font-medium" htmlFor="research-entry-details">
                   {t("Details")}
                   <Textarea
+                    id="research-entry-details"
                     value={editBody}
                     onChange={(e) => setEditBody(e.target.value)}
                     rows={7}
@@ -2390,9 +2451,10 @@ export function ProjectResearch({
                   />
                 </label>
 
-                <label className="flex flex-col gap-1 text-xs font-medium">
+                <label className="flex flex-col gap-1 text-xs font-medium" htmlFor="research-entry-sources">
                   {t("Evidence sources (one per line)")}
                   <Textarea
+                    id="research-entry-sources"
                     value={editSource}
                     onChange={(e) => setEditSource(e.target.value)}
                     rows={3}
@@ -2419,9 +2481,10 @@ export function ProjectResearch({
                 )}
 
                 {lines.length > 1 && (
-                  <label className="flex flex-col gap-1 text-xs font-medium">
+                  <label className="flex flex-col gap-1 text-xs font-medium" htmlFor="research-entry-line">
                     {t("Research line")}
                     <NativeSelect
+                      id="research-entry-line"
                       value={editLineId}
                       onChange={(e) => setEditLineId(e.target.value)}
                       className="h-8 text-xs"

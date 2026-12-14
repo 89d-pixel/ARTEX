@@ -126,6 +126,9 @@ func TestToolFridaRunPIDvsPackageAndTimeoutPreservesStdout(t *testing.T) {
 	var capturedArgs [][]string
 	runner := &fridaFakeRunner{
 		reply: func(req ToolExecRequest) (ToolExecResult, error) {
+			if result, ok := runtimeLegacyIdentityReply(req, "com.demo.app", 12345); ok {
+				return result, nil
+			}
 			joined := strings.Join(req.Args, " ")
 			switch {
 			case req.Binary == fakeADB && strings.HasSuffix(joined, "pidof frida-server"):
@@ -156,7 +159,7 @@ func TestToolFridaRunPIDvsPackageAndTimeoutPreservesStdout(t *testing.T) {
 		t.Fatalf("timeout did not preserve stdout: %+v", outPID)
 	}
 
-	// 2. Package name -> -N <pkg>.
+	// 2. Package names resolve to the verified main-process PID before attach.
 	resPkg := srv.toolFridaRun(context.Background(), json.RawMessage(`{"device_id":"emulator-5554","target":"com.demo.app","task_id":"t1","script_rel_path":"hook.js","timeout_sec":3}`))
 	if resPkg.IsError {
 		t.Fatalf("pkg frida run returned error: %s", resPkg.Content[0].Text)
@@ -168,8 +171,8 @@ func TestToolFridaRunPIDvsPackageAndTimeoutPreservesStdout(t *testing.T) {
 	if !slices.Contains(capturedArgs[0], "-p") || slices.Contains(capturedArgs[0], "-N") {
 		t.Fatalf("numeric target args = %v, want -p", capturedArgs[0])
 	}
-	if !slices.Contains(capturedArgs[1], "-N") || slices.Contains(capturedArgs[1], "-p") {
-		t.Fatalf("package target args = %v, want -N", capturedArgs[1])
+	if !slices.Contains(capturedArgs[1], "-p") || slices.Contains(capturedArgs[1], "-N") {
+		t.Fatalf("package target args = %v, want the identity-pinned -p", capturedArgs[1])
 	}
 }
 

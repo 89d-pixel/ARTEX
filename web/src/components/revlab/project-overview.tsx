@@ -44,6 +44,8 @@ import { Textarea } from "@/components/ui/textarea";
 import { t } from "@/i18n";
 import { cn, copyText } from "@/lib/utils";
 
+import { stateName } from "./analysis-outcome-panel";
+import { taskState } from "./analysis-summary";
 import { getHostToolConfig, sampleRelPath, updateProjectResearchGoal } from "./api";
 import { normalizeDetectedTechniques } from "./contract-utils";
 import { hostOsLabel, isMobileTarget, kindMeta, present, targetLabel } from "./device-meta";
@@ -67,13 +69,14 @@ import {
 } from "./workflow-pipeline";
 
 interface ProjectOverviewProps {
-  outcome?:React.ReactNode;
+  outcome?: React.ReactNode;
   project: RevlabTarget;
   businessProjectId?: string;
   boundDevice?: RevlabDevice;
   hosts: RevlabHost[];
   tools: RevlabTool[];
   tasks: RevlabProjectTask[];
+  taskStatus?: "loading" | "error" | "ready";
   research: RevlabResearchWorkspace | null;
   activeLineId?: string;
   lastWorkSub?: "graph" | "code" | "research";
@@ -94,7 +97,12 @@ function isToolRelevantForTarget(tool: RevlabTool, target: RevlabTarget): boolea
   if (toolPlats.length === 0 || toolPlats.includes("any")) return true;
   if (plat && toolPlats.includes(plat)) return true;
   if (
-    (kind === "elf" || kind === "shared_object" || kind === "pe" || kind === "dll" || kind === "macho" || kind === "dylib") &&
+    (kind === "elf" ||
+      kind === "shared_object" ||
+      kind === "pe" ||
+      kind === "dll" ||
+      kind === "macho" ||
+      kind === "dylib") &&
     toolPlats.includes("native")
   ) {
     return true;
@@ -146,6 +154,7 @@ export function ProjectOverview({
   hosts,
   tools,
   tasks,
+  taskStatus = "ready",
   research,
   activeLineId,
   outcome,
@@ -300,7 +309,7 @@ export function ProjectOverview({
   const openHypothesisCount = research ? allEntries.filter((e) => e.kind === "hypothesis").length : 0;
   const openConflictCount = research ? allEntries.filter((e) => e.kind === "conflict").length : 0;
   const openTodoCount = research ? allEntries.filter((e) => e.kind === "todo").length : 0;
-  const latestTask = tasks[0];
+  const latestTask = taskStatus === "ready" ? tasks[0] : undefined;
 
   const detectedTechniques: RevlabProtectionTechniqueSummary[] = React.useMemo(() => {
     const fromProject = project.protection_summary?.detected_techniques;
@@ -363,8 +372,7 @@ export function ProjectOverview({
             )}
             {latestTask && (
               <Badge variant="outline" className="h-5 gap-1 px-1.5 font-mono text-[10.5px]">
-                <SparklesIcon className="size-2.5 text-sky-500" />
-                #{latestTask.id} · {latestTask.status}
+                <SparklesIcon className="size-2.5 text-sky-500" />#{latestTask.id} · {stateName(taskState(latestTask))}
               </Badge>
             )}
           </div>
@@ -384,9 +392,7 @@ export function ProjectOverview({
               </span>
             )}
             {openTodoCount > 0 && (
-              <span className="inline-flex items-center gap-1">
-                {t("To-dos: {count}", { count: openTodoCount })}
-              </span>
+              <span className="inline-flex items-center gap-1">{t("To-dos: {count}", { count: openTodoCount })}</span>
             )}
           </div>
         </div>
@@ -409,6 +415,7 @@ export function ProjectOverview({
         boundDevice={boundDevice}
         hosts={hosts}
         tasks={tasks}
+        taskStatus={taskStatus}
         research={research}
         graph={graphSignals}
         onOpenSub={onOpenSub}
@@ -537,15 +544,20 @@ export function ProjectOverview({
             <SparklesIcon className="size-3.5 text-sky-500" />
             {t("Linked ARTEX tasks")}
           </span>
-          <span className="text-lg font-semibold tabular-nums">{t("{count} tasks", { count: tasks.length })}</span>
-          <span className="text-[11px] text-muted-foreground">
-            {project.active_task_id
-              ? t("Latest task #{id} ({status})", {
-                  id: project.active_task_id,
-                  status: project.active_task_status ?? t("Recorded"),
-                })
-              : t("No automated task launched yet")}
+          <span className="text-lg font-semibold tabular-nums">
+            {taskStatus === "error"
+              ? t("Read failed")
+              : taskStatus === "loading"
+                ? t("Loading…")
+                : t("{count} tasks", { count: tasks.length })}
           </span>
+          {taskStatus === "ready" && (
+            <span className="text-[11px] text-muted-foreground">
+              {latestTask
+                ? t("Latest task #{id} ({status})", { id: latestTask.id, status: stateName(taskState(latestTask)) })
+                : t("No linked tasks in this scope")}
+            </span>
+          )}
         </button>
 
         <button
@@ -780,7 +792,9 @@ export function ProjectOverview({
                       </Badge>
                     ))
                   ) : (
-                    <span className="text-muted-foreground">{t("Static analysis available; probe host for debuggers")}</span>
+                    <span className="text-muted-foreground">
+                      {t("Static analysis available; probe host for debuggers")}
+                    </span>
                   )}
                 </dd>
               </dl>
@@ -883,7 +897,12 @@ export function ProjectOverview({
                 </Link>
               </Button>
             ) : (
-              <Button size="sm" variant="outline" className="h-7 justify-start text-xs" onClick={() => onOpenSub("graph")}>
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-7 justify-start text-xs"
+                onClick={() => onOpenSub("graph")}
+              >
                 <WaypointsIcon className="size-3" />
                 {t("Call graph")}
               </Button>

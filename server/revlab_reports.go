@@ -976,7 +976,33 @@ func renderIntegrityManifestMarkdown(manifest ReportIntegrityManifest) string {
 	return b.String()
 }
 
-// GET /api/revlab/targets/{id}/export-report?audience=rd|security|executive|ci
+// A clean technical assessment alone does not establish that the ledger in
+// this report has been reviewed. Check the same snapshot used by the renderer.
+func revlabReportDeliveryReady(targetID, projectID string, data revlabReportData, assessment revlabReportAssessment) bool {
+	if !assessment.CleanVerified || !assessment.Manifest.SnapshotConsistent || assessment.Manifest.Completeness != "complete" ||
+		len(data.FailedSources) != 0 || data.Graph == nil || len(data.Entries) == 0 {
+		return false
+	}
+	lines := make(map[string]bool, len(data.Lines))
+	for _, line := range data.Lines {
+		if line.ID == "" || line.TargetID != targetID || line.ProjectID != projectID || lines[line.ID] {
+			return false
+		}
+		lines[line.ID] = true
+	}
+	hasFact := false
+	for _, e := range data.Entries {
+		if !lines[e.LineID] || e.TargetID != targetID || (e.ApplicableTargetID != "" && e.ApplicableTargetID != targetID) ||
+			(e.Kind != "fact" && e.Kind != "checkpoint") || revlabstore.DeriveLedgerStatus(e) != revlabstore.LedgerStatusReviewed ||
+			(strings.TrimSpace(e.Title) == "" && strings.TrimSpace(e.Body) == "") || len(revlabAnalysisNodes(data.Graph, e)) == 0 {
+			return false
+		}
+		hasFact = hasFact || e.Kind == "fact"
+	}
+	return hasFact
+}
+
+// GET /api/revlab/targets/{id}/export-report?audience=rd|security|executive|ci&delivery=preview|formal
 func (s *Server) revlabExportReport(w http.ResponseWriter, r *http.Request) {
 	t, ok := s.revlabLoadTargetOr404(w, r)
 	if !ok {
@@ -999,7 +1025,16 @@ func (s *Server) revlabExportReport(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
-	allowPartial := r.URL.Query().Get("allow_partial") == "1" || strings.EqualFold(r.URL.Query().Get("allow_partial"), "true")
+	q := r.URL.Query()
+	delivery := q.Get("delivery")
+	if len(q["delivery"]) > 1 || len(q["project_id"]) > 1 || len(q["audience"]) > 1 || (delivery != "" && delivery != "preview" && delivery != "formal") {
+		writeErr(w, http.StatusBadRequest, "invalid or ambiguous report scope or delivery mode")
+		return
+	}
+	formal := delivery == "formal"
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Revlab-Report-Delivery", "preview")
+	allowPartial := !formal && (q.Get("allow_partial") == "1" || strings.EqualFold(q.Get("allow_partial"), "true"))
 	data := loadRevlabReportData(ctx, s.revlabReportStore(), t.ID, projectID)
 	// P1-02: Use authoritative target metadata captured inside the exact same
 	// atomic snapshot so SHA256, IsPacked, and Label cannot skew across reads.
@@ -1007,6 +1042,10 @@ func (s *Server) revlabExportReport(w http.ResponseWriter, r *http.Request) {
 		t = *data.Target
 	}
 
+	audit, auditErr := s.runtimeAudit(ctx, recoveryScope{t.ID, projectID, t.SHA256})
+	if auditErr != nil {
+		data.FailedSources = append(data.FailedSources, "runtime_archive")
+	}
 	// P0-01: Never silently turn data-source read failures into a clean report.
 	if len(data.FailedSources) > 0 && !allowPartial {
 		w.Header().Set("X-Revlab-Report-Integrity-Status", "failed:blocked")
@@ -1032,14 +1071,28 @@ func (s *Server) revlabExportReport(w http.ResponseWriter, r *http.Request) {
 	proj := callgraph.ProjectTopicGraphWithOptions(data.Graph, callgraph.LensSecurityAudit, revlabTargetTopicOptions(t, true, reviewedMap))
 	ensureTargetPackedGap(t, label, data.Graph, proj)
 	assess := evaluateReportAssessment(t, proj, data)
+	if audit.Conflicts > 0 || audit.Gaps > 0 || auditErr != nil {
+		assess.CleanVerified = false
+		assess.Manifest.EvaluationStatus = "inconclusive"
+		assess.Conclusion = "Runtime evidence requires review"
+	}
 	manifest := assess.Manifest
 
 	w.Header().Set("X-Revlab-Report-Integrity-Status", fmt.Sprintf("%s:%s", manifest.Completeness, manifest.EvaluationStatus))
+	deliveryReady := revlabReportDeliveryReady(t.ID, projectID, data, assess)
+	if formal {
+		if !deliveryReady {
+			writeErr(w, http.StatusConflict, "formal delivery requires a complete verified snapshot and reviewed research evidence")
+			return
+		}
+		w.Header().Set("X-Revlab-Report-Delivery", "formal")
+	}
 	rawDownload := r.URL.Query().Get("raw") == "1" || strings.EqualFold(r.URL.Query().Get("raw"), "true")
 
 	switch audience {
 	case "rd":
 		md := renderRDMarkdownReport(t, label, data.Graph, data.Flows, proj, data.Structs, data.Plans, data.Lines, data.Entries, assess)
+		md += audit.markdown()
 		if manifest.Completeness != "complete" {
 			md = fmt.Sprintf("> **WARNING: PARTIAL REPORT** — Failed data sources: %s\n\n", strings.Join(manifest.FailedSources, "; ")) + md
 		}
@@ -1082,11 +1135,14 @@ func (s *Server) revlabExportReport(w http.ResponseWriter, r *http.Request) {
 			"flows_count":    len(data.Flows),
 		}
 		secPayload := map[string]any{
-			"audience":      "security",
-			"generated_at":  manifest.GeneratedAt,
-			"target_id":     t.ID,
-			"target_sha256": t.SHA256,
-			"integrity":     manifest,
+			"runtime_audit":  audit,
+			"project_id":     projectID,
+			"delivery_ready": deliveryReady,
+			"audience":       "security",
+			"generated_at":   manifest.GeneratedAt,
+			"target_id":      t.ID,
+			"target_sha256":  t.SHA256,
+			"integrity":      manifest,
 			"assessment": map[string]any{
 				"completeness":           manifest.Completeness,
 				"evaluation_status":      manifest.EvaluationStatus,
@@ -1125,7 +1181,7 @@ func (s *Server) revlabExportReport(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, secPayload)
 
 	case "executive":
-		rawBody := renderExecutiveMarkdownBody(t, label, proj, assess)
+		rawBody := renderExecutiveMarkdownBody(t, label, proj, assess) + audit.markdown()
 		redactedBody, redactedCount := revlabRedactEgressText(rawBody)
 		execManifest := manifest
 		if len(manifest.FailedSources) > 0 {

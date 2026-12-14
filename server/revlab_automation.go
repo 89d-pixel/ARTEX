@@ -1015,6 +1015,25 @@ func (s *Server) revlabApplyDynamicTraceHits(ctx context.Context, targetID, devi
 		return nil, 0, false, "", err
 	}
 
+	out, totalHits := revlabMapDynamicTraceHits(g, deviceID, taskID, intentID, hits, jniRegs...)
+	if err := svc.store.SaveCallGraph(ctx, targetID, g); err != nil {
+		return nil, 0, false, "", err
+	}
+	crossFlowUpdated := false
+	crossFlowID := ""
+	if updated, flowErr := revlabUpsertDynamicCrossFlow(ctx, svc, targetID, g, out); flowErr != nil {
+		log.Printf("[revlab] target %s: upsert dynamic cross-verification flow failed: %v", targetID, flowErr)
+	} else if updated {
+		crossFlowUpdated = true
+		crossFlowID = revlabDynamicCrossFlowID
+	}
+
+	return out, totalHits, crossFlowUpdated, crossFlowID, nil
+}
+
+// Map only supplied trace data; callers choose a per-observation graph or the
+// historical projection. No persistence or verification decision happens here.
+func revlabMapDynamicTraceHits(g *callgraph.Graph, deviceID string, taskID, intentID int64, hits []revlabHostdTraceHit, jniRegs ...revlabHostdJNIRegistration) ([]revlabDynamicTraceHitOut, int64) {
 	// Build fallback lookup by (pkg, name), name, and addr for hits/frames/JNI registrations.
 	byPkgName := make(map[string]string)
 	byName := make(map[string]string)
@@ -1456,7 +1475,7 @@ func (s *Server) revlabApplyDynamicTraceHits(ctx context.Context, targetID, devi
 	}
 
 	if len(working) == 0 && len(dynamicEdges) == 0 {
-		return []revlabDynamicTraceHitOut{}, 0, false, "", nil
+		return []revlabDynamicTraceHitOut{}, 0
 	}
 
 	toMerge := make([]callgraph.Node, 0, len(working))
@@ -1464,9 +1483,6 @@ func (s *Server) revlabApplyDynamicTraceHits(ctx context.Context, targetID, devi
 		toMerge = append(toMerge, n)
 	}
 	g.Merge(toMerge, dynamicEdges)
-	if err := svc.store.SaveCallGraph(ctx, targetID, g); err != nil {
-		return nil, 0, false, "", err
-	}
 
 	out := make([]revlabDynamicTraceHitOut, 0, len(hitSummary))
 	for _, item := range hitSummary {
@@ -1479,16 +1495,7 @@ func (s *Server) revlabApplyDynamicTraceHits(ctx context.Context, targetID, devi
 		return out[i].NodeID < out[j].NodeID
 	})
 
-	crossFlowUpdated := false
-	crossFlowID := ""
-	if updated, flowErr := revlabUpsertDynamicCrossFlow(ctx, svc, targetID, g, out); flowErr != nil {
-		log.Printf("[revlab] target %s: upsert dynamic cross-verification flow failed: %v", targetID, flowErr)
-	} else if updated {
-		crossFlowUpdated = true
-		crossFlowID = revlabDynamicCrossFlowID
-	}
-
-	return out, totalHits, crossFlowUpdated, crossFlowID, nil
+	return out, totalHits
 }
 
 // revlabUpsertDynamicCrossFlow builds and idempotently persists the

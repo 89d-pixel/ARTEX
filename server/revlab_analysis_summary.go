@@ -38,11 +38,19 @@ type revlabAnalysisConclusion struct {
 
 type revlabAnalysisTask struct {
 	ID           string     `json:"id"`
+	Mode         string     `json:"analysis_mode"`
+	LineID       string     `json:"research_line_id"`
 	Name         string     `json:"name"`
 	Status       string     `json:"status"`
 	UpdatedAt    *time.Time `json:"updated_at"`
 	LastResultAt *time.Time `json:"last_result_at"`
 	Blocker      string     `json:"blocker"`
+}
+
+type revlabPendingCheck struct {
+	ID     string `json:"id"`
+	LineID string `json:"line_id"`
+	Title  string `json:"title"`
 }
 
 type revlabAnalysisSummaryDTO struct {
@@ -57,6 +65,7 @@ type revlabAnalysisSummaryDTO struct {
 	Counts         revlabAnalysisCounts       `json:"counts"`
 	Conclusions    []revlabAnalysisConclusion `json:"conclusions"`
 	Tasks          []revlabAnalysisTask       `json:"tasks"`
+	PendingChecks  []revlabPendingCheck       `json:"pending_checks"`
 	ScopeNodeIDs   []string                   `json:"scope_node_ids"`
 	Warnings       []string                   `json:"warnings"`
 }
@@ -130,6 +139,7 @@ func (s *Server) revlabAnalysisSummary(w http.ResponseWriter, r *http.Request) {
 		TargetID: target.ID, ProjectID: scope.ProjectID, Mode: scope.Mode, LineID: scope.LineID,
 		Question: ws.ResearchGoal, Conclusions: []revlabAnalysisConclusion{}, Tasks: []revlabAnalysisTask{},
 		ScopeNodeIDs: []string{}, Warnings: []string{},
+		PendingChecks: []revlabPendingCheck{},
 	}
 	lines := make([]revlabResearchLineDTO, 0, len(ws.Lines))
 	var graph *callgraph.Graph
@@ -226,6 +236,9 @@ func (out *revlabAnalysisSummaryDTO) collectEntries(lines []revlabResearchLineDT
 				out.Counts.Hypotheses++
 			case e.Kind == "todo":
 				out.Counts.Todos++
+				out.PendingChecks = append(out.PendingChecks, revlabPendingCheck{
+					ID: e.ID, LineID: line.ID, Title: firstNonEmpty(e.Title, e.Body),
+				})
 				continue
 			case e.Kind == "fact" || e.Kind == "checkpoint":
 				if len(ids) == 0 || status == revlabstore.LedgerStatusStale {
@@ -266,6 +279,9 @@ func (out *revlabAnalysisSummaryDTO) collectEntries(lines []revlabResearchLineDT
 	out.State = "not_started"
 	if c != (revlabAnalysisCounts{}) {
 		out.State = "partial"
+		if c.Todos > 0 && c.Reviewed+c.Unreviewed+c.Hypotheses+c.Conflicts == 0 {
+			out.State = "unknown"
+		}
 		if covered == len(lines) && c.Unreviewed+c.Hypotheses+c.Conflicts+c.Todos == 0 && (out.Mode == "feature" || c.Reviewed > 1) {
 			out.State = "reviewed"
 		}
@@ -275,10 +291,11 @@ func (out *revlabAnalysisSummaryDTO) collectEntries(lines []revlabResearchLineDT
 
 // Task descriptions and client-editable entry.task_id alone do not confer
 // access to a task. Require a matching stored target association as well.
-func (out *revlabAnalysisSummaryDTO) collectTasks(backend revlabTaskBackend, original int64, links []revlabstore.EntityRecord, results map[string]*time.Time) {
-	ids := map[string]bool{}
+func (out *revlabAnalysisSummaryDTO) scopedTaskLinks(original int64, links []revlabstore.EntityRecord) map[string]revlabAnalysisTask {
+	ids := map[string]revlabAnalysisTask{}
 	if original > 0 && out.ProjectID == "" && out.Mode == "full" {
-		ids[strconv.FormatInt(original, 10)] = true
+		id := strconv.FormatInt(original, 10)
+		ids[id] = revlabAnalysisTask{ID: id, Status: "unknown", Mode: "unknown"}
 	}
 	for _, link := range links {
 		if link.TargetID != out.TargetID || link.Kind != revlabstore.ProjectTaskEntityKind || link.Name == "" {
@@ -290,24 +307,29 @@ func (out *revlabAnalysisSummaryDTO) collectTasks(backend revlabTaskBackend, ori
 			delete(ids, link.Name)
 			continue
 		}
-		ids[link.Name] = true
+		mode, _ := link.Attrs["analysis_mode"].(string)
+		if (mode != "feature" || line == "") && (mode != "full" || line != "") {
+			mode = "unknown"
+		}
+		ids[link.Name] = revlabAnalysisTask{ID: link.Name, Status: "unknown", Mode: mode, LineID: line}
 	}
+	return ids
+}
+
+func (out *revlabAnalysisSummaryDTO) collectTasks(backend revlabTaskBackend, original int64, links []revlabstore.EntityRecord, results map[string]*time.Time) {
+	ids := out.scopedTaskLinks(original, links)
 	if len(ids) == 0 {
 		return
 	}
 	list, available := backend.list()
 	if available {
 		for _, d := range list {
-			if !ids[d.ID] {
+			t, ok := ids[d.ID]
+			if !ok {
 				continue
 			}
 			delete(ids, d.ID)
-			t := revlabAnalysisTask{ID: d.ID, Name: d.Name, Status: firstNonEmpty(d.Status, "unknown"), LastResultAt: results[d.ID]}
-			if d.Paused {
-				t.Status = "paused"
-			} else if d.Queued {
-				t.Status = "queued"
-			}
+			t.Name, t.Status, t.LastResultAt = d.Name, firstNonEmpty(revlabTaskDisplayStatus(&d), "unknown"), results[d.ID]
 			if d.Planning != nil && (t.Status == "failed" || t.Status == "paused" || t.Status == "blocked") {
 				t.Blocker = strings.TrimSpace(d.Planning.Reason)
 			}
@@ -322,8 +344,9 @@ func (out *revlabAnalysisSummaryDTO) collectTasks(backend revlabTaskBackend, ori
 	if len(ids) > 0 {
 		out.Warnings = append(out.Warnings, "task_status_unavailable")
 	}
-	for id := range ids {
-		out.Tasks = append(out.Tasks, revlabAnalysisTask{ID: id, Status: "unknown", UpdatedAt: results[id], LastResultAt: results[id]})
+	for id, task := range ids {
+		task.LastResultAt = results[id]
+		out.Tasks = append(out.Tasks, task)
 	}
 	sort.Slice(out.Tasks, func(i, j int) bool {
 		a, b := out.Tasks[i], out.Tasks[j]
@@ -338,19 +361,23 @@ func (out *revlabAnalysisSummaryDTO) collectTasks(backend revlabTaskBackend, ori
 }
 
 func (out *revlabAnalysisSummaryDTO) resolveState() {
-	for _, t := range out.Tasks {
-		if t.Status == "running" {
-			out.State = "running"
-			return
-		}
-	}
 	if len(out.Tasks) == 0 {
 		return
 	}
-	switch status := out.Tasks[0].Status; status {
-	case "paused", "blocked", "failed":
+	status := out.Tasks[0].Status
+	for _, task := range out.Tasks[1:] {
+		if revlabTaskDisplayRank(task.Status) < revlabTaskDisplayRank(status) {
+			status = task.Status
+		}
+	}
+	switch status {
+	case "running", "paused", "blocked", "failed":
 		out.State = status
 	case "queued", "created":
+		// Previously reviewed evidence does not certify pending work.
+		if out.State == "not_started" || out.State == "reviewed" {
+			out.State = "unknown"
+		}
 	case "done", "completed":
 		if out.State == "not_started" {
 			out.State = "unknown"

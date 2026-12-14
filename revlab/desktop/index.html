@@ -326,6 +326,19 @@
         padding: 62px 0 34px;
       }
 
+      #workbench-button[hidden], #startup-retry[hidden] { display: none; }
+      .startup { margin: 0 0 24px; padding: 14px 0; border-block: 1px solid var(--line); }
+      .startup-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 18px; font-size: 13px; color: var(--muted); }
+      #startup-message { color: var(--text); font-weight: 600; }
+      #startup-message.slow { color: var(--warning); }
+      #startup-clock { margin-inline-start: auto; font-variant-numeric: tabular-nums; }
+      #startup-progress { display: block; width: 100%; height: 6px; margin: 12px 0; border: 0;
+        border-radius: 4px; overflow: hidden; appearance: none; -webkit-appearance: none; background: var(--line); }
+      #startup-progress::-webkit-progress-bar { background: var(--line); }
+      #startup-progress::-webkit-progress-value { background: var(--accent-strong); }
+      #startup-progress::-moz-progress-bar { background: var(--accent-strong); }
+      .startup-row .passed { color: var(--accent); }
+      #startup-retry { min-height: 28px; padding: 4px 10px; font-size: 12px; }
       .hero {
         display: grid;
         grid-template-columns: minmax(0, 1fr) auto;
@@ -1268,7 +1281,7 @@
       <section class="hero" aria-labelledby="page-title">
         <div>
           <p class="eyebrow">Local reverse engineering control</p>
-          <h1 id="page-title">本机逆向环境，<span>一键就绪。</span></h1>
+          <h1 id="page-title">ARTEX RevLab <span>启动检查</span></h1>
           <p class="hero-copy">
             统一管理内嵌 revlab-hostd，实时探测 IDA Pro、NeverD CLI、Ghidra、Frida 与移动设备。
             连接 ARTEX Server 后，即可进入跨主机联合逆向工作台。
@@ -1282,12 +1295,26 @@
             </svg>
             <span id="restart-button-text">重启本机 hostd</span>
           </button>
-          <button id="workbench-button" class="button primary" type="button">
+          <button id="workbench-button" class="button primary" type="button" hidden disabled>
             <span>进入 ARTEX RevLab 工作台</span>
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M5 12h14M13 6l6 6-6 6" />
             </svg>
           </button>
+        </div>
+      </section>
+
+      <section class="startup" aria-label="工作台启动状态">
+        <div class="startup-row">
+          <strong id="startup-message" role="status">正在读取连接配置…</strong>
+          <span id="startup-clock">0 / 3 · 0 秒</span>
+          <button type="button" class="button" id="startup-retry" hidden>重新检查</button>
+        </div>
+        <progress id="startup-progress" max="3" value="0" aria-label="已通过的启动检查"></progress>
+        <div class="startup-row">
+          <span id="startup-host">本机代理 · 检查中</span>
+          <span id="startup-api">工作台服务 · 检查中</span>
+          <span id="startup-page">工作台页面 · 等待服务</span>
         </div>
       </section>
 
@@ -1663,7 +1690,7 @@
     <footer>
       <div class="footer-notes">
         <span>访问令牌仅安全保存于本机 0600 配置文件，绝不在此页面明文回显。</span>
-        <span>关闭窗口将最小化至系统托盘继续提供本地代理服务；彻底退出请通过托盘菜单或 Cmd+Q</span>
+        <span>关闭主窗口、Cmd+Q 或托盘「退出」都会停止本机代理和本应用管理的服务；数据保留。退出期间请等待服务停止。</span>
       </div>
       <span class="footer-mono">TAURI v2 · REVLAB HOSTD</span>
     </footer>
@@ -1769,7 +1796,80 @@
           });
         }
 
+        const startup = {
+          epoch: 0, started: performance.now(), readyAt: null, savedUrl: "",
+          host: false, hostEpoch: 0, api: false, page: false, pending: false, error: "", timer: null,
+        };
+
+        function renderStartup() {
+          const dirty = !startup.savedUrl || byId("server-url").value.trim() !== startup.savedUrl;
+          const host = startup.host && !state.restarting && !state.savingHostdConfig;
+          const api = !dirty && startup.api;
+          const page = api && startup.page;
+          const passed = Number(host) + Number(api) + Number(page);
+          const ready = passed === 3;
+          const now = performance.now();
+          if (!ready && startup.readyAt !== null) startup.started = now;
+          startup.readyAt = ready ? (startup.readyAt ?? now) : null;
+          const elapsed = Math.max(0, Math.floor(((startup.readyAt ?? now) - startup.started) / 1000));
+          const slow = !ready && !dirty && elapsed >= 30;
+          const enter = byId("workbench-button");
+          enter.hidden = !ready;
+          enter.disabled = !ready || state.opening;
+          byId("startup-progress").value = passed;
+          text("startup-clock", `${passed} / 3 · ${elapsed} 秒`);
+          for (const [id, name, ok, pending] of [
+            ["host", "本机代理", host, "等待响应"], ["api", "工作台服务", api, dirty ? "等待配置" : "等待响应"],
+            ["page", "工作台页面", page, api ? "检查中" : "等待服务"],
+          ]) {
+            text("startup-" + id, name + " · " + (ok ? "已就绪" : pending));
+            byId("startup-" + id).classList.toggle("passed", ok);
+          }
+          const waiting = !api ? "工作台服务" : !page ? "工作台页面" : "本机代理";
+          const message = state.opening ? "正在复核连接…" : ready ? "工作台已就绪" :
+            dirty ? "请先保存工作台地址" : startup.error || (slow ? waiting + "仍未就绪，正在自动重试" : "正在等待" + waiting + "…");
+          if (byId("startup-message").textContent !== message) text("startup-message", message);
+          byId("startup-message").classList.toggle("slow", slow || !!startup.error);
+          byId("startup-retry").hidden = ready || dirty || !(slow || startup.error);
+        }
+
+        function invalidateStartup() {
+          startup.epoch++;
+          startup.pending = startup.api = startup.page = false;
+          startup.error = "";
+          startup.started = performance.now();
+          clearTimeout(startup.timer);
+          renderStartup();
+        }
+
+        async function checkWorkbench() {
+          if (startup.pending || state.opening || document.hidden || !startup.savedUrl ||
+              byId("server-url").value.trim() !== startup.savedUrl) return;
+          const epoch = startup.epoch;
+          startup.pending = true;
+          try {
+            const result = await invoke("workbench_readiness");
+            if (epoch !== startup.epoch) return;
+            startup.error = result.server_url !== startup.savedUrl ? "工作台地址已变化，请重新保存" : "";
+            startup.api = !startup.error && result.api_ready === true;
+            startup.page = startup.api && result.page_ready === true;
+          } catch (err) {
+            if (epoch !== startup.epoch) return;
+            startup.api = startup.page = false;
+            startup.error = "连接检查失败：" + errorMessage(err);
+          } finally {
+            if (epoch === startup.epoch) {
+              startup.pending = false;
+              renderStartup();
+              clearTimeout(startup.timer);
+              startup.timer = setTimeout(checkWorkbench, startup.readyAt === null ? 1200 : 5000);
+            }
+          }
+        }
+
         function renderStatus(status) {
+          startup.host = status?.healthy === true && status?.process_running === true;
+          renderStartup();
           if (!status || typeof status !== "object") return;
 
           const healthy = Boolean(status.healthy);
@@ -1931,6 +2031,9 @@
           const toolEnv = collectToolEnv();
 
           state.savingHostdConfig = true;
+          startup.hostEpoch++;
+          startup.host = false;
+          renderStartup();
           byId("save-hostd-config-button").disabled = true;
           byId("restart-button").disabled = true;
           text("save-hostd-config-text", "正在保存并重启 hostd…");
@@ -1980,16 +2083,21 @@
         async function refreshStatus(options = {}) {
           if (state.refreshing || state.restarting || state.savingHostdConfig) return;
           state.refreshing = true;
+          const epoch = startup.hostEpoch;
           renderRefreshState();
           try {
             const status = await invoke("get_hostd_status");
-            renderStatus(status);
+            if (epoch !== startup.hostEpoch) return;
+            if (!state.restarting && !state.savingHostdConfig) renderStatus(status);
           } catch (error) {
+            if (epoch !== startup.hostEpoch) return;
             if (!options.silent) showToast(`状态刷新失败：${errorMessage(error)}`, true);
             const pill = byId("hostd-pill");
             pill.classList.remove("online", "starting");
             pill.classList.add("offline");
             text("hostd-pill-text", "状态不可用");
+            startup.host = false;
+            renderStartup();
           } finally {
             state.refreshing = false;
             renderRefreshState();
@@ -2004,9 +2112,12 @@
             throw new Error("请输入 ARTEX Server URL。");
           }
           byId("save-button").disabled = true;
+          input.readOnly = true;
+          invalidateStartup();
           try {
             const normalized = await invoke("set_server_url", { url });
             input.value = normalized;
+            startup.savedUrl = normalized;
             const hint = byId("config-hint");
             hint.textContent = `已保存 · ${normalized}`;
             hint.classList.add("saved");
@@ -2016,13 +2127,18 @@
             showToast(`配置保存失败：${errorMessage(error)}`, true);
             throw error;
           } finally {
+            input.readOnly = false;
             byId("save-button").disabled = false;
+            void checkWorkbench();
           }
         }
 
         async function restartHostd() {
           if (state.restarting) return;
           state.restarting = true;
+          startup.hostEpoch++;
+          startup.host = false;
+          renderStartup();
           byId("restart-button").disabled = true;
           text("restart-button-text", "正在重启 hostd…");
           renderRefreshState();
@@ -2057,25 +2173,28 @@
         }
 
         async function openWorkbench() {
-          if (state.opening) return;
+          if (state.opening || startup.readyAt === null || byId("workbench-button").disabled) return;
           state.opening = true;
           byId("workbench-button").disabled = true;
           try {
-            await saveServerUrl({ quiet: true });
+            renderStartup();
             const targetPath = `${WORKBENCH_PATH}?theme=${encodeURIComponent(state.theme)}`;
             await invoke("open_artex_ui", { path: targetPath });
           } catch (error) {
+            invalidateStartup();
             showToast(`无法进入工作台：${errorMessage(error)}`, true);
           } finally {
             state.opening = false;
-            byId("workbench-button").disabled = false;
+            renderStartup();
+            void checkWorkbench();
           }
         }
 
         async function loadServerUrl() {
           try {
             const url = await invoke("get_server_url");
-            byId("server-url").value = url || DEFAULT_SERVER_URL;
+            startup.savedUrl = url || DEFAULT_SERVER_URL;
+            byId("server-url").value = startup.savedUrl;
           } catch (error) {
             byId("server-url").value = DEFAULT_SERVER_URL;
             showToast(`读取配置失败，已使用默认地址：${errorMessage(error)}`, true);
@@ -2086,7 +2205,12 @@
           const eventApi = window.__TAURI__ && window.__TAURI__.event;
           if (!eventApi || typeof eventApi.listen !== "function") return;
           eventApi.listen("revlab:hostd-restarted", (event) => renderStatus(event.payload)).catch(() => {});
-          eventApi.listen("revlab:hostd-exited", () => refreshStatus({ silent: true })).catch(() => {});
+          eventApi.listen("revlab:hostd-exited", () => {
+            startup.hostEpoch++;
+            startup.host = false;
+            renderStartup();
+            void refreshStatus({ silent: true });
+          }).catch(() => {});
           eventApi.listen("revlab:navigation-error", (event) => showToast(errorMessage(event.payload), true)).catch(() => {});
           eventApi.listen("revlab:show-probe-status", () => refreshStatus({ silent: true })).catch(() => {});
         }
@@ -2098,7 +2222,9 @@
           });
           byId("server-url").addEventListener("input", () => {
             const hint = byId("config-hint");
-            hint.textContent = "修改后点击保存；进入工作台前也会自动保存。";
+            invalidateStartup();
+            void checkWorkbench();
+            hint.textContent = "保存后将重新检查连接。";
             hint.classList.remove("saved");
           });
           byId("hostd-config-form").addEventListener("submit", (event) => {
@@ -2130,7 +2256,13 @@
             hint.textContent = "已清空自动注册地址，点击「保存并重启 hostd」生效。";
             hint.classList.remove("saved");
           });
-          byId("refresh-button").addEventListener("click", () => refreshStatus());
+          const retryChecks = () => {
+            invalidateStartup();
+            void checkWorkbench();
+            void refreshStatus();
+          };
+          byId("startup-retry").addEventListener("click", retryChecks);
+          byId("refresh-button").addEventListener("click", retryChecks);
           byId("theme-toggle-button").addEventListener("click", () => {
             applyTheme(state.theme === "dark" ? "light" : "dark");
           });
@@ -2145,11 +2277,20 @@
           });
           byId("workbench-button").addEventListener("click", openWorkbench);
           document.addEventListener("visibilitychange", () => {
-            if (!document.hidden) refreshStatus({ silent: true });
+            startup.hostEpoch++;
+            startup.host = false;
+            invalidateStartup();
+            if (!document.hidden) {
+              void checkWorkbench();
+              void refreshStatus({ silent: true });
+            }
           });
 
           listenToDesktopEvents();
-          Promise.all([loadServerUrl(), loadHostdConfig()]).finally(() => refreshStatus({ silent: true }));
+          void loadServerUrl().finally(() => { renderStartup(); void checkWorkbench(); });
+          void loadHostdConfig();
+          void refreshStatus({ silent: true });
+          window.setInterval(() => { if (!document.hidden && startup.readyAt === null) renderStartup(); }, 1000);
           state.pollTimer = window.setInterval(() => {
             if (!document.hidden) refreshStatus({ silent: true });
           }, POLL_INTERVAL_MS);

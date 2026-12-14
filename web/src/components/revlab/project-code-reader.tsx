@@ -35,8 +35,8 @@ import {
   XIcon,
 } from "lucide-react";
 import { toast } from "sonner";
-import { ReviewWorkbench } from "@/components/text-review/review-workbench";
 
+import { ReviewWorkbench } from "@/components/text-review/review-workbench";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -47,6 +47,7 @@ import { t } from "@/i18n";
 import { cn, copyText } from "@/lib/utils";
 
 import { getCodeFile, getCodeTree, inheritSymbols, upsertSymbol } from "./api";
+import { CodeRecoveryPanel } from "./code-recovery-panel";
 import { present, targetLabel } from "./device-meta";
 import type { LaunchTaskRequest } from "./launch-task-dialog";
 import type {
@@ -64,6 +65,7 @@ import type {
 
 export interface ProjectCodeReaderProps {
   project: RevlabTarget;
+  businessProjectId?: string;
   siblingTargets?: RevlabTarget[];
   compact?: boolean;
   onJumpToCallGraph: (nodeId?: string) => void;
@@ -507,6 +509,7 @@ function XrefList({ title, items, direction, emptyText, onOpenSymbol }: XrefList
 
 export function ProjectCodeReader({
   project,
+  businessProjectId,
   siblingTargets,
   compact = false,
   onJumpToCallGraph,
@@ -1171,10 +1174,26 @@ export function ProjectCodeReader({
         <span className="truncate text-xs text-muted-foreground">{activeTab?.title ?? targetLabel(project)}</span>
         <ReviewWorkbench
           scope={JSON.stringify(["reader", project.id, project.sha256])}
-          initial={activeTab?.content && !activeTab.loading && !activeTab.error && !activeTab.content.truncated && !activeTab.content.is_binary && !activeTab.content.is_synthetic
-            ? { title: activeTab.path ?? activeTab.title, before: activeTab.content.content } : undefined}
+          initial={
+            activeTab?.content &&
+            !activeTab.loading &&
+            !activeTab.error &&
+            !activeTab.content.truncated &&
+            !activeTab.content.is_binary &&
+            !activeTab.content.is_synthetic
+              ? { title: activeTab.path ?? activeTab.title, before: activeTab.content.content }
+              : undefined
+          }
         />
       </div>
+      <CodeRecoveryPanel
+        key={JSON.stringify([project.id, project.sha256, businessProjectId])}
+        target={project.id}
+        project={businessProjectId}
+        tree={tree?.target_id === project.id ? tree : null}
+        active={activeTab}
+        onNode={onJumpToCallGraph}
+      />
       {treeError && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-destructive/40 bg-destructive/5 px-3 py-2 text-destructive text-xs">
           <span className="min-w-0 break-all">
@@ -1189,11 +1208,7 @@ export function ProjectCodeReader({
       {/* Compact mode drawer toggles to open Symbol Tree or XRefs on demand without crushing editor width */}
       {compact && (
         <div className="flex min-w-0 flex-wrap items-center gap-1.5 rounded-lg border bg-muted/20 px-2.5 py-1.5">
-          <Button
-            size="xs"
-            variant={showLeftTree ? "secondary" : "outline"}
-            onClick={() => setShowLeftTree((v) => !v)}
-          >
+          <Button size="xs" variant={showLeftTree ? "secondary" : "outline"} onClick={() => setShowLeftTree((v) => !v)}>
             <LayersIcon className="size-3" />
             {t("Symbols and files overview")} ({stats.symbol_count})
           </Button>
@@ -1219,373 +1234,373 @@ export function ProjectCodeReader({
       >
         {/* ======================== LEFT COLUMN: DUAL-VIEW TREE ======================== */}
         {(!compact || showLeftTree) && (
-        <aside
-          aria-label={t("Symbol and file tree")}
-          className={cn(
-            "flex min-w-0 flex-col overflow-hidden rounded-xl border bg-card",
-            compact ? "max-h-[300px] min-h-[200px]" : "max-h-[520px] min-h-[380px] lg:max-h-none",
-          )}
-        >
-          {/* Stats strip + refresh */}
-          <div className="shrink-0 border-b bg-muted/20 p-2.5">
-            <div className="mb-2 flex items-center justify-between gap-2">
-              <div className="flex min-w-0 items-center gap-1.5">
-                <LayersIcon className="size-3.5 shrink-0 text-indigo-500" />
-                <span className="truncate font-semibold text-xs">{t("Symbols and files overview")}</span>
-              </div>
-              <Button
-                size="icon-xs"
-                variant="ghost"
-                disabled={treeLoading}
-                onClick={() => void loadTree(project.id)}
-                title={t("Refresh symbol and file tree")}
-                aria-label={t("Refresh symbol and file tree")}
-              >
-                <RefreshCwIcon className={cn(treeLoading && "animate-spin")} />
-              </Button>
-            </div>
-            <div className="grid grid-cols-4 gap-1.5">
-              <div className="rounded-lg border bg-background/80 px-2 py-1 text-center">
-                <div className="font-mono font-semibold text-xs tabular-nums">{stats.file_count}</div>
-                <div className="text-[10px] text-muted-foreground">{t("Files")}</div>
-              </div>
-              <div className="rounded-lg border bg-background/80 px-2 py-1 text-center">
-                <div className="font-mono font-semibold text-xs tabular-nums">{stats.symbol_count}</div>
-                <div className="text-[10px] text-muted-foreground">{t("Symbols")}</div>
-              </div>
-              <div className="rounded-lg border bg-background/80 px-2 py-1 text-center">
-                <div className="font-mono font-semibold text-indigo-600 text-xs tabular-nums dark:text-indigo-400">
-                  {stats.pseudocode_count}
+          <aside
+            aria-label={t("Symbol and file tree")}
+            className={cn(
+              "flex min-w-0 flex-col overflow-hidden rounded-xl border bg-card",
+              compact ? "max-h-[300px] min-h-[200px]" : "max-h-[520px] min-h-[380px] lg:max-h-none",
+            )}
+          >
+            {/* Stats strip + refresh */}
+            <div className="shrink-0 border-b bg-muted/20 p-2.5">
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <LayersIcon className="size-3.5 shrink-0 text-indigo-500" />
+                  <span className="truncate font-semibold text-xs">{t("Symbols and files overview")}</span>
                 </div>
-                <div className="text-[10px] text-muted-foreground">{t("Pseudocode")}</div>
+                <Button
+                  size="icon-xs"
+                  variant="ghost"
+                  disabled={treeLoading}
+                  onClick={() => void loadTree(project.id)}
+                  title={t("Refresh symbol and file tree")}
+                  aria-label={t("Refresh symbol and file tree")}
+                >
+                  <RefreshCwIcon className={cn(treeLoading && "animate-spin")} />
+                </Button>
               </div>
-              <div className="rounded-lg border bg-background/80 px-2 py-1 text-center">
-                <div className="font-mono font-semibold text-emerald-600 text-xs tabular-nums dark:text-emerald-400">
-                  {stats.reviewed_count}
+              <div className="grid grid-cols-4 gap-1.5">
+                <div className="rounded-lg border bg-background/80 px-2 py-1 text-center">
+                  <div className="font-mono font-semibold text-xs tabular-nums">{stats.file_count}</div>
+                  <div className="text-[10px] text-muted-foreground">{t("Files")}</div>
                 </div>
-                <div className="text-[10px] text-muted-foreground">{t("Reviewed")}</div>
+                <div className="rounded-lg border bg-background/80 px-2 py-1 text-center">
+                  <div className="font-mono font-semibold text-xs tabular-nums">{stats.symbol_count}</div>
+                  <div className="text-[10px] text-muted-foreground">{t("Symbols")}</div>
+                </div>
+                <div className="rounded-lg border bg-background/80 px-2 py-1 text-center">
+                  <div className="font-mono font-semibold text-indigo-600 text-xs tabular-nums dark:text-indigo-400">
+                    {stats.pseudocode_count}
+                  </div>
+                  <div className="text-[10px] text-muted-foreground">{t("Pseudocode")}</div>
+                </div>
+                <div className="rounded-lg border bg-background/80 px-2 py-1 text-center">
+                  <div className="font-mono font-semibold text-emerald-600 text-xs tabular-nums dark:text-emerald-400">
+                    {stats.reviewed_count}
+                  </div>
+                  <div className="text-[10px] text-muted-foreground">{t("Reviewed")}</div>
+                </div>
               </div>
-            </div>
-          </div>
-
-          {/* View switcher + Search + Filter */}
-          <div className="flex shrink-0 flex-col gap-2 border-b p-2.5">
-            <div className="grid grid-cols-2 gap-1 rounded-lg bg-muted/60 p-0.5">
-              <button
-                type="button"
-                onClick={() => setLeftView("symbols")}
-                className={cn(
-                  "truncate rounded-md px-2 py-1 font-medium text-[11.5px] transition-colors",
-                  leftView === "symbols"
-                    ? "bg-background text-foreground shadow-xs"
-                    : "text-muted-foreground hover:text-foreground",
-                )}
-              >
-                {t("Symbols ({count})", { count: stats.symbol_count })}
-              </button>
-              <button
-                type="button"
-                onClick={() => setLeftView("files")}
-                className={cn(
-                  "truncate rounded-md px-2 py-1 font-medium text-[11.5px] transition-colors",
-                  leftView === "files"
-                    ? "bg-background text-foreground shadow-xs"
-                    : "text-muted-foreground hover:text-foreground",
-                )}
-              >
-                {t("Archive and decompiled files ({count})", { count: stats.file_count })}
-              </button>
             </div>
 
-            <div className="relative">
-              <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
-              <Input
-                value={treeSearch}
-                onChange={(e) => setTreeSearch(e.target.value)}
-                placeholder={
-                  leftView === "symbols"
-                    ? t("Search symbol names, semantic names or addresses…")
-                    : t("Search file names, paths or categories…")
-                }
-                className="h-7 pr-7 pl-8 text-xs"
-              />
-              {treeSearch && (
+            {/* View switcher + Search + Filter */}
+            <div className="flex shrink-0 flex-col gap-2 border-b p-2.5">
+              <div className="grid grid-cols-2 gap-1 rounded-lg bg-muted/60 p-0.5">
                 <button
                   type="button"
-                  onClick={() => setTreeSearch("")}
-                  aria-label={t("Clear search field")}
-                  className="absolute top-1/2 right-2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                  onClick={() => setLeftView("symbols")}
+                  className={cn(
+                    "truncate rounded-md px-2 py-1 font-medium text-[11.5px] transition-colors",
+                    leftView === "symbols"
+                      ? "bg-background text-foreground shadow-xs"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
                 >
-                  <XIcon className="size-3.5" />
+                  {t("Symbols ({count})", { count: stats.symbol_count })}
                 </button>
+                <button
+                  type="button"
+                  onClick={() => setLeftView("files")}
+                  className={cn(
+                    "truncate rounded-md px-2 py-1 font-medium text-[11.5px] transition-colors",
+                    leftView === "files"
+                      ? "bg-background text-foreground shadow-xs"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  {t("Archive and decompiled files ({count})", { count: stats.file_count })}
+                </button>
+              </div>
+
+              <div className="relative">
+                <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                <Input
+                  value={treeSearch}
+                  onChange={(e) => setTreeSearch(e.target.value)}
+                  placeholder={
+                    leftView === "symbols"
+                      ? t("Search symbol names, semantic names or addresses…")
+                      : t("Search file names, paths or categories…")
+                  }
+                  className="h-7 pr-7 pl-8 text-xs"
+                />
+                {treeSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setTreeSearch("")}
+                    aria-label={t("Clear search field")}
+                    className="absolute top-1/2 right-2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                  >
+                    <XIcon className="size-3.5" />
+                  </button>
+                )}
+              </div>
+
+              {leftView === "symbols" && (
+                <div className="flex flex-wrap gap-1">
+                  {symbolFilterItems.map((flt) => {
+                    const active = symbolFilter === flt.id;
+                    return (
+                      <button
+                        key={flt.id}
+                        type="button"
+                        onClick={() => setSymbolFilter(flt.id)}
+                        className={cn(
+                          "rounded-md border px-2 py-0.5 text-[11px] transition-colors",
+                          active
+                            ? "border-primary/40 bg-primary/10 font-medium text-primary"
+                            : "border-transparent bg-muted/50 text-muted-foreground hover:bg-muted hover:text-foreground",
+                        )}
+                      >
+                        {flt.label}
+                      </button>
+                    );
+                  })}
+                </div>
               )}
             </div>
 
-            {leftView === "symbols" && (
-              <div className="flex flex-wrap gap-1">
-                {symbolFilterItems.map((flt) => {
-                  const active = symbolFilter === flt.id;
+            {/* Scrollable tree body */}
+            <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
+              {(() => {
+                if (treeLoading && !tree) {
                   return (
-                    <button
-                      key={flt.id}
-                      type="button"
-                      onClick={() => setSymbolFilter(flt.id)}
-                      className={cn(
-                        "rounded-md border px-2 py-0.5 text-[11px] transition-colors",
-                        active
-                          ? "border-primary/40 bg-primary/10 font-medium text-primary"
-                          : "border-transparent bg-muted/50 text-muted-foreground hover:bg-muted hover:text-foreground",
-                      )}
-                    >
-                      {flt.label}
-                    </button>
+                    <div className="flex h-40 items-center justify-center gap-2 text-muted-foreground text-xs">
+                      <Loader2Icon className="size-4 animate-spin" />
+                      {t("Loading code and symbol index…")}
+                    </div>
                   );
-                })}
-              </div>
-            )}
-          </div>
+                }
+                if (leftView === "symbols") {
+                  if (filteredSymbols.length === 0) {
+                    return (
+                      <div className="flex flex-col items-center gap-2 px-3 py-10 text-center">
+                        <Code2Icon className="size-6 text-muted-foreground/50" />
+                        <p className="text-muted-foreground text-xs leading-relaxed">
+                          {(tree?.symbols.length ?? 0) === 0
+                            ? t(
+                                "No symbols for this sample yet. Run static analysis in the call graph or start an AI decompilation task.",
+                              )
+                            : t("No symbols match the current search or filters.")}
+                        </p>
+                        {(treeSearch || symbolFilter !== "all") && (
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            onClick={() => {
+                              setTreeSearch("");
+                              setSymbolFilter("all");
+                            }}
+                          >
+                            {t("Reset filters")}
+                          </Button>
+                        )}
+                      </div>
+                    );
+                  }
+                  return (
+                    <ul className="flex flex-col gap-1">
+                      {filteredSymbols.map((sym) => {
+                        const tabKey = makeSymbolTabKey(sym.id);
+                        const isActive = activeTabKey === tabKey;
+                        const sem = present(sym.semantic_name);
+                        const layerInfo = layerBadgeInfo(sym.layer);
+                        const behaviorInfo = behaviorBadgeInfo(sym.behavior);
+                        return (
+                          <li key={sym.id} className="min-w-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                openSymbolTab(sym.id, sem ?? sym.original_name);
+                                if (compact) setShowLeftTree(false);
+                              }}
+                              className={cn(
+                                "flex w-full min-w-0 flex-col gap-1 rounded-lg border px-2.5 py-2 text-left transition-colors",
+                                isActive
+                                  ? "border-primary/40 bg-primary/10"
+                                  : "border-transparent hover:border-border/70 hover:bg-muted/50",
+                              )}
+                            >
+                              <div className="flex min-w-0 items-start justify-between gap-1.5">
+                                <div className="min-w-0 flex-1">
+                                  {sem ? (
+                                    <>
+                                      <div className="truncate font-medium text-foreground text-xs" title={sem}>
+                                        {sem}
+                                      </div>
+                                      <div
+                                        className="truncate font-mono text-[10.5px] text-muted-foreground"
+                                        title={sym.original_name}
+                                      >
+                                        {sym.original_name}
+                                      </div>
+                                    </>
+                                  ) : (
+                                    <div
+                                      className="truncate font-medium font-mono text-[11.5px] text-foreground"
+                                      title={sym.original_name}
+                                    >
+                                      {sym.original_name}
+                                    </div>
+                                  )}
+                                </div>
+                                {sym.reviewed && (
+                                  <span
+                                    title={t("Manually reviewed")}
+                                    className="mt-0.5 shrink-0 text-emerald-600 dark:text-emerald-400"
+                                  >
+                                    <CheckCircle2Icon className="size-3.5" />
+                                  </span>
+                                )}
+                              </div>
 
-          {/* Scrollable tree body */}
-          <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
-            {(() => {
-              if (treeLoading && !tree) {
-                return (
-                  <div className="flex h-40 items-center justify-center gap-2 text-muted-foreground text-xs">
-                    <Loader2Icon className="size-4 animate-spin" />
-                    {t("Loading code and symbol index…")}
-                  </div>
-                );
-              }
-              if (leftView === "symbols") {
-                if (filteredSymbols.length === 0) {
+                              <div className="flex min-w-0 flex-wrap items-center gap-1">
+                                {layerInfo && (
+                                  <span
+                                    className={cn(
+                                      "inline-flex h-4 items-center rounded border px-1 text-[10px] leading-none",
+                                      layerInfo.chip,
+                                    )}
+                                  >
+                                    {layerInfo.label}
+                                  </span>
+                                )}
+                                {behaviorInfo && (
+                                  <span
+                                    className={cn(
+                                      "inline-flex h-4 items-center rounded border px-1 text-[10px] leading-none",
+                                      behaviorInfo.chip,
+                                    )}
+                                  >
+                                    {behaviorInfo.label}
+                                  </span>
+                                )}
+                                {sym.has_pseudocode && (
+                                  <span className="inline-flex h-4 items-center rounded border border-indigo-500/30 bg-indigo-500/10 px-1 text-[10px] text-indigo-700 leading-none dark:text-indigo-300">
+                                    {t("Pseudocode")}
+                                  </span>
+                                )}
+                                {present(sym.addr) && (
+                                  <span
+                                    className="max-w-full truncate font-mono text-[10px] text-muted-foreground"
+                                    title={sym.addr}
+                                  >
+                                    {sym.addr}
+                                  </span>
+                                )}
+                              </div>
+                            </button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  );
+                }
+                if (groupedFiles.length === 0) {
                   return (
                     <div className="flex flex-col items-center gap-2 px-3 py-10 text-center">
-                      <Code2Icon className="size-6 text-muted-foreground/50" />
+                      <FolderArchiveIcon className="size-6 text-muted-foreground/50" />
                       <p className="text-muted-foreground text-xs leading-relaxed">
-                        {(tree?.symbols.length ?? 0) === 0
-                          ? t(
-                              "No symbols for this sample yet. Run static analysis in the call graph or start an AI decompilation task.",
-                            )
-                          : t("No symbols match the current search or filters.")}
+                        {(tree?.files.length ?? 0) === 0
+                          ? t("No archive or decompiled files are available for this sample.")
+                          : t("No files match this keyword.")}
                       </p>
-                      {(treeSearch || symbolFilter !== "all") && (
-                        <Button
-                          size="xs"
-                          variant="outline"
-                          onClick={() => {
-                            setTreeSearch("");
-                            setSymbolFilter("all");
-                          }}
-                        >
-                          {t("Reset filters")}
+                      {treeSearch && (
+                        <Button size="xs" variant="outline" onClick={() => setTreeSearch("")}>
+                          {t("Clear search field")}
                         </Button>
                       )}
                     </div>
                   );
                 }
                 return (
-                  <ul className="flex flex-col gap-1">
-                    {filteredSymbols.map((sym) => {
-                      const tabKey = makeSymbolTabKey(sym.id);
-                      const isActive = activeTabKey === tabKey;
-                      const sem = present(sym.semantic_name);
-                      const layerInfo = layerBadgeInfo(sym.layer);
-                      const behaviorInfo = behaviorBadgeInfo(sym.behavior);
+                  <div className="flex flex-col gap-1.5">
+                    {tree?.files_truncated && (
+                      <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-200">
+                        {t("Only the first indexed files are shown. Search by keyword to narrow the list.")}
+                      </div>
+                    )}
+                    {groupedFiles.map((group) => {
+                      const meta = fileCategoryMeta(group.category);
+                      const CatIcon = meta.icon;
+                      const collapsed = Boolean(collapsedCategories[group.category]);
                       return (
-                        <li key={sym.id} className="min-w-0">
+                        <div key={group.category} className="flex flex-col gap-0.5">
                           <button
                             type="button"
-                            onClick={() => {
-                              openSymbolTab(sym.id, sem ?? sym.original_name);
-                              if (compact) setShowLeftTree(false);
-                            }}
-                            className={cn(
-                              "flex w-full min-w-0 flex-col gap-1 rounded-lg border px-2.5 py-2 text-left transition-colors",
-                              isActive
-                                ? "border-primary/40 bg-primary/10"
-                                : "border-transparent hover:border-border/70 hover:bg-muted/50",
-                            )}
+                            onClick={() => toggleCategory(group.category)}
+                            className="flex w-full items-center gap-1.5 rounded-md px-2 py-1 text-left font-medium text-[11px] text-muted-foreground hover:bg-muted/60 hover:text-foreground"
                           >
-                            <div className="flex min-w-0 items-start justify-between gap-1.5">
-                              <div className="min-w-0 flex-1">
-                                {sem ? (
-                                  <>
-                                    <div className="truncate font-medium text-foreground text-xs" title={sem}>
-                                      {sem}
-                                    </div>
-                                    <div
-                                      className="truncate font-mono text-[10.5px] text-muted-foreground"
-                                      title={sym.original_name}
-                                    >
-                                      {sym.original_name}
-                                    </div>
-                                  </>
-                                ) : (
-                                  <div
-                                    className="truncate font-medium font-mono text-[11.5px] text-foreground"
-                                    title={sym.original_name}
-                                  >
-                                    {sym.original_name}
-                                  </div>
-                                )}
-                              </div>
-                              {sym.reviewed && (
-                                <span
-                                  title={t("Manually reviewed")}
-                                  className="mt-0.5 shrink-0 text-emerald-600 dark:text-emerald-400"
-                                >
-                                  <CheckCircle2Icon className="size-3.5" />
-                                </span>
-                              )}
-                            </div>
-
-                            <div className="flex min-w-0 flex-wrap items-center gap-1">
-                              {layerInfo && (
-                                <span
-                                  className={cn(
-                                    "inline-flex h-4 items-center rounded border px-1 text-[10px] leading-none",
-                                    layerInfo.chip,
-                                  )}
-                                >
-                                  {layerInfo.label}
-                                </span>
-                              )}
-                              {behaviorInfo && (
-                                <span
-                                  className={cn(
-                                    "inline-flex h-4 items-center rounded border px-1 text-[10px] leading-none",
-                                    behaviorInfo.chip,
-                                  )}
-                                >
-                                  {behaviorInfo.label}
-                                </span>
-                              )}
-                              {sym.has_pseudocode && (
-                                <span className="inline-flex h-4 items-center rounded border border-indigo-500/30 bg-indigo-500/10 px-1 text-[10px] text-indigo-700 leading-none dark:text-indigo-300">
-                                  {t("Pseudocode")}
-                                </span>
-                              )}
-                              {present(sym.addr) && (
-                                <span
-                                  className="max-w-full truncate font-mono text-[10px] text-muted-foreground"
-                                  title={sym.addr}
-                                >
-                                  {sym.addr}
-                                </span>
-                              )}
-                            </div>
+                            {collapsed ? (
+                              <ChevronRightIcon className="size-3.5 shrink-0" />
+                            ) : (
+                              <ChevronDownIcon className="size-3.5 shrink-0" />
+                            )}
+                            <CatIcon className={cn("size-3.5 shrink-0", meta.tone)} />
+                            <span className="min-w-0 flex-1 truncate">{meta.label}</span>
+                            <span className="shrink-0 font-mono text-[10px]">{group.items.length}</span>
                           </button>
-                        </li>
+
+                          {!collapsed && (
+                            <ul className="flex flex-col gap-0.5 pl-2">
+                              {group.items.map((file) => {
+                                const key = makeFileTabKey(file.kind, file.path);
+                                const isActive = activeTabKey === key;
+                                const dir = parentDir(file.path, file.name);
+                                return (
+                                  <li key={key} className="min-w-0">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        openFileTab(file);
+                                        if (compact) setShowLeftTree(false);
+                                      }}
+                                      title={file.path}
+                                      className={cn(
+                                        "flex w-full min-w-0 items-start gap-2 rounded-lg border px-2 py-1.5 text-left transition-colors",
+                                        isActive
+                                          ? "border-primary/40 bg-primary/10"
+                                          : "border-transparent hover:border-border/70 hover:bg-muted/50",
+                                      )}
+                                    >
+                                      <FileIcon className={cn("mt-0.5 size-3.5 shrink-0", meta.tone)} />
+                                      <div className="min-w-0 flex-1">
+                                        <div className="truncate font-medium text-foreground text-xs">{file.name}</div>
+                                        {dir && (
+                                          <div className="truncate font-mono text-[10px] text-muted-foreground">
+                                            {dir}
+                                          </div>
+                                        )}
+                                        <div className="mt-1 flex items-center gap-1.5">
+                                          <span
+                                            className={cn(
+                                              "inline-flex h-4 items-center rounded border px-1 text-[9.5px] leading-none",
+                                              file.kind === "archive"
+                                                ? "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+                                                : "border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300",
+                                            )}
+                                          >
+                                            {file.kind === "archive" ? t("Archive") : t("Sample workspace")}
+                                          </span>
+                                          <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
+                                            {formatBytes(file.size)}
+                                          </span>
+                                        </div>
+                                      </div>
+                                    </button>
+                                  </li>
+                                );
+                              })}
+                            </ul>
+                          )}
+                        </div>
                       );
                     })}
-                  </ul>
-                );
-              }
-              if (groupedFiles.length === 0) {
-                return (
-                  <div className="flex flex-col items-center gap-2 px-3 py-10 text-center">
-                    <FolderArchiveIcon className="size-6 text-muted-foreground/50" />
-                    <p className="text-muted-foreground text-xs leading-relaxed">
-                      {(tree?.files.length ?? 0) === 0
-                        ? t("No archive or decompiled files are available for this sample.")
-                        : t("No files match this keyword.")}
-                    </p>
-                    {treeSearch && (
-                      <Button size="xs" variant="outline" onClick={() => setTreeSearch("")}>
-                        {t("Clear search field")}
-                      </Button>
-                    )}
                   </div>
                 );
-              }
-              return (
-                <div className="flex flex-col gap-1.5">
-                  {tree?.files_truncated && (
-                    <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-200">
-                      {t("Only the first indexed files are shown. Search by keyword to narrow the list.")}
-                    </div>
-                  )}
-                  {groupedFiles.map((group) => {
-                    const meta = fileCategoryMeta(group.category);
-                    const CatIcon = meta.icon;
-                    const collapsed = Boolean(collapsedCategories[group.category]);
-                    return (
-                      <div key={group.category} className="flex flex-col gap-0.5">
-                        <button
-                          type="button"
-                          onClick={() => toggleCategory(group.category)}
-                          className="flex w-full items-center gap-1.5 rounded-md px-2 py-1 text-left font-medium text-[11px] text-muted-foreground hover:bg-muted/60 hover:text-foreground"
-                        >
-                          {collapsed ? (
-                            <ChevronRightIcon className="size-3.5 shrink-0" />
-                          ) : (
-                            <ChevronDownIcon className="size-3.5 shrink-0" />
-                          )}
-                          <CatIcon className={cn("size-3.5 shrink-0", meta.tone)} />
-                          <span className="min-w-0 flex-1 truncate">{meta.label}</span>
-                          <span className="shrink-0 font-mono text-[10px]">{group.items.length}</span>
-                        </button>
-
-                        {!collapsed && (
-                          <ul className="flex flex-col gap-0.5 pl-2">
-                            {group.items.map((file) => {
-                              const key = makeFileTabKey(file.kind, file.path);
-                              const isActive = activeTabKey === key;
-                              const dir = parentDir(file.path, file.name);
-                              return (
-                                <li key={key} className="min-w-0">
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      openFileTab(file);
-                                      if (compact) setShowLeftTree(false);
-                                    }}
-                                    title={file.path}
-                                    className={cn(
-                                      "flex w-full min-w-0 items-start gap-2 rounded-lg border px-2 py-1.5 text-left transition-colors",
-                                      isActive
-                                        ? "border-primary/40 bg-primary/10"
-                                        : "border-transparent hover:border-border/70 hover:bg-muted/50",
-                                    )}
-                                  >
-                                    <FileIcon className={cn("mt-0.5 size-3.5 shrink-0", meta.tone)} />
-                                    <div className="min-w-0 flex-1">
-                                      <div className="truncate font-medium text-foreground text-xs">{file.name}</div>
-                                      {dir && (
-                                        <div className="truncate font-mono text-[10px] text-muted-foreground">
-                                          {dir}
-                                        </div>
-                                      )}
-                                      <div className="mt-1 flex items-center gap-1.5">
-                                        <span
-                                          className={cn(
-                                            "inline-flex h-4 items-center rounded border px-1 text-[9.5px] leading-none",
-                                            file.kind === "archive"
-                                              ? "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300"
-                                              : "border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300",
-                                          )}
-                                        >
-                                          {file.kind === "archive" ? t("Archive") : t("Sample workspace")}
-                                        </span>
-                                        <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
-                                          {formatBytes(file.size)}
-                                        </span>
-                                      </div>
-                                    </div>
-                                  </button>
-                                </li>
-                              );
-                            })}
-                          </ul>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              );
-            })()}
-          </div>
-        </aside>
+              })()}
+            </div>
+          </aside>
         )}
 
         {/* ======================== MIDDLE COLUMN: IDE MULTI-TAB READER ======================== */}
@@ -1933,267 +1948,269 @@ export function ProjectCodeReader({
 
         {/* ======================== RIGHT COLUMN: SYMBOL REVIEW, XREFS & INHERIT ======================== */}
         {(!compact || showRightInspector) && (
-        <aside
-          aria-label={t("Symbol review and inheritance across versions")}
-          className={cn(
-            "flex min-w-0 flex-col overflow-hidden rounded-xl border bg-card",
-            compact ? "max-h-[340px] min-h-[220px]" : "max-h-[640px] min-h-[380px] lg:max-h-none",
-          )}
-        >
-          {/* Inspector Header */}
-          <div className="flex h-10 shrink-0 items-center justify-between border-b bg-muted/20 px-3">
-            <span className="truncate font-semibold text-xs">{inspectorHeading(activeTab)}</span>
-            {activeTab?.kind === "symbol" && (
-              <div className="flex shrink-0 items-center gap-1">
-                {(() => {
-                  const srcInfo = sourceBadgeInfo(activeMapping?.source ?? activeSymbolItem?.mapping_source);
-                  if (!srcInfo) return null;
-                  return (
-                    <span
-                      className={cn(
-                        "inline-flex h-4 items-center rounded border px-1.5 text-[10px] leading-none",
-                        srcInfo.chip,
-                      )}
-                    >
-                      {srcInfo.label}
-                    </span>
-                  );
-                })()}
-                {reviewed && (
-                  <span className="inline-flex h-4 items-center gap-0.5 rounded border border-emerald-500/30 bg-emerald-500/15 px-1.5 text-[10px] text-emerald-700 leading-none dark:text-emerald-300">
-                    <CheckCircle2Icon className="size-2.5" />
-                    {t("Reviewed")}
-                  </span>
-                )}
-              </div>
+          <aside
+            aria-label={t("Symbol review and inheritance across versions")}
+            className={cn(
+              "flex min-w-0 flex-col overflow-hidden rounded-xl border bg-card",
+              compact ? "max-h-[340px] min-h-[220px]" : "max-h-[640px] min-h-[380px] lg:max-h-none",
             )}
-          </div>
-
-          {/* Scrollable Inspector Body */}
-          <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-3">
-            {(() => {
-              if (activeTab?.kind === "symbol") {
-                return (
-                  <>
-                    {/* Original Symbol Name (Read-only) */}
-                    <div className="flex flex-col gap-1.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-medium text-muted-foreground text-xs">
-                          {t("Original symbol name (read-only)")}
-                        </span>
-                        <Button
-                          size="xs"
-                          variant="ghost"
-                          disabled={!activeOriginalName}
-                          onClick={() => void handleCopyOriginalSymbol(activeOriginalName)}
-                          className="h-5 px-1.5 text-[11px]"
-                        >
-                          {copiedSymbol ? <CheckIcon className="text-emerald-500" /> : <CopyIcon />}
-                          {t("Copy")}
-                        </Button>
-                      </div>
-                      <div
-                        className="select-all break-all rounded-lg border bg-muted/35 px-2.5 py-2 font-mono text-[11.5px] leading-snug"
-                        title={activeOriginalName}
-                      >
-                        {activeOriginalName || "—"}
-                      </div>
-                      {(present(activeSymbolItem?.pkg) ??
-                        present(activeSymbolItem?.addr) ??
-                        present(activeSymbolItem?.lang)) && (
-                        <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
-                          {present(activeSymbolItem?.lang) && (
-                            <Badge variant="outline" className="h-4 px-1.5 font-mono text-[10px]">
-                              {activeSymbolItem?.lang}
-                            </Badge>
-                          )}
-                          {present(activeSymbolItem?.addr) && (
-                            <span className="font-mono text-[10.5px]">{activeSymbolItem?.addr}</span>
-                          )}
-                          {present(activeSymbolItem?.pkg) && (
-                            <span className="min-w-0 truncate font-mono text-[10.5px]" title={activeSymbolItem?.pkg}>
-                              {activeSymbolItem?.pkg}
-                            </span>
-                          )}
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Semantic Rename & Review Form */}
-                    <form
-                      className="flex flex-col gap-2.5 rounded-xl border bg-muted/15 p-2.5"
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        void handleSaveSymbol();
-                      }}
-                    >
-                      <label htmlFor={`${uid}-sem-name`} className="flex flex-col gap-1 font-medium text-xs">
-                        <span>{t("Semantic name in Chinese")}</span>
-                        <Input
-                          id={`${uid}-sem-name`}
-                          value={semanticName}
-                          onChange={(e) => setSemanticName(e.target.value)}
-                          placeholder={t("e.g. Login request HMAC-SHA256 signature")}
-                          className="h-8 bg-background text-xs"
-                        />
-                      </label>
-
-                      <label htmlFor={`${uid}-comment`} className="flex flex-col gap-1 font-medium text-xs">
-                        <span>{t("Analysis notes")}</span>
-                        <Textarea
-                          id={`${uid}-comment`}
-                          value={comment}
-                          onChange={(e) => setComment(e.target.value)}
-                          rows={4}
-                          placeholder={t(
-                            "Document parameter meanings, algorithm logic, key origins or reverse engineering findings…",
-                          )}
-                          className="bg-background text-xs leading-relaxed"
-                        />
-                      </label>
-
-                      <div className="flex items-start gap-2 rounded-lg border bg-background/70 px-2.5 py-2">
-                        <Checkbox
-                          id={`${uid}-reviewed`}
-                          checked={reviewed}
-                          onCheckedChange={(checked) => setReviewed(checked === true)}
-                          className="mt-0.5"
-                        />
-                        <label
-                          htmlFor={`${uid}-reviewed`}
-                          className="cursor-pointer select-none text-[11.5px] leading-snug"
-                        >
-                          {t("Manually reviewed (protected from overwrites during inheritance)")}
-                        </label>
-                      </div>
-
-                      <div className="flex flex-col gap-1.5 pt-0.5">
-                        <Button type="submit" size="sm" disabled={savingSymbol} className="w-full">
-                          {savingSymbol ? <Loader2Icon className="animate-spin" /> : <SaveIcon />}
-                          {t("Save and sync to call graph")}
-                        </Button>
-                        <div className="flex items-center justify-between text-[10.5px] text-muted-foreground">
-                          <span>{isFormDirty ? t("Unsaved edits") : t("Matches saved record")}</span>
-                          {updatedAt && <span>{t("Updated at {time}", { time: updatedAt })}</span>}
-                        </div>
-                      </div>
-                    </form>
-
-                    {/* Cross-references: Callers & Callees */}
-                    <div className="flex flex-col gap-3 border-t pt-3">
-                      <XrefList
-                        title={t("Calling functions")}
-                        items={activeCallers}
-                        direction="caller"
-                        emptyText={t("No known callers")}
-                        onOpenSymbol={(id, title) => openSymbolTab(id, title)}
-                      />
-                      <XrefList
-                        title={t("Called functions")}
-                        items={activeCallees}
-                        direction="callee"
-                        emptyText={t("No known callees")}
-                        onOpenSymbol={(id, title) => openSymbolTab(id, title)}
-                      />
-                    </div>
-                  </>
-                );
-              }
-              if (activeTab) {
-                return (
-                  <div className="flex flex-col gap-3">
-                    <div className="rounded-xl border bg-muted/20 p-3 text-xs">
-                      <div className="mb-2 font-medium text-foreground">{t("Current file details")}</div>
-                      <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1.5 text-[11.5px]">
-                        <dt className="text-muted-foreground">{t("Name")}</dt>
-                        <dd className="truncate font-medium" title={activeTab.title}>
-                          {activeTab.title}
-                        </dd>
-                        <dt className="text-muted-foreground">{t("Path")}</dt>
-                        <dd className="break-all font-mono text-[11px]">{activeTab.path ?? "—"}</dd>
-                        <dt className="text-muted-foreground">{t("Source")}</dt>
-                        <dd>
-                          {activeTab.kind === "archive"
-                            ? t("File in archive (APK/IPA)")
-                            : t("Decompiled workspace file")}
-                        </dd>
-                        {activeFileItem && (
-                          <>
-                            <dt className="text-muted-foreground">{t("Category")}</dt>
-                            <dd>{FILE_CATEGORY_META[activeFileItem.category]?.label ?? activeFileItem.category}</dd>
-                          </>
+          >
+            {/* Inspector Header */}
+            <div className="flex h-10 shrink-0 items-center justify-between border-b bg-muted/20 px-3">
+              <span className="truncate font-semibold text-xs">{inspectorHeading(activeTab)}</span>
+              {activeTab?.kind === "symbol" && (
+                <div className="flex shrink-0 items-center gap-1">
+                  {(() => {
+                    const srcInfo = sourceBadgeInfo(activeMapping?.source ?? activeSymbolItem?.mapping_source);
+                    if (!srcInfo) return null;
+                    return (
+                      <span
+                        className={cn(
+                          "inline-flex h-4 items-center rounded border px-1.5 text-[10px] leading-none",
+                          srcInfo.chip,
                         )}
-                        <dt className="text-muted-foreground">{t("Language")}</dt>
-                        <dd className="font-mono">{present(activeTab.content?.language) ?? "—"}</dd>
-                        <dt className="text-muted-foreground">{t("Size")}</dt>
-                        <dd className="font-mono">{formatBytes(activeTab.content?.size ?? activeFileItem?.size)}</dd>
-                        <dt className="text-muted-foreground">{t("Format")}</dt>
-                        <dd>{activeTab.content?.is_binary ? t("Binary (read-only hex)") : t("Text / Source code")}</dd>
-                      </dl>
+                      >
+                        {srcInfo.label}
+                      </span>
+                    );
+                  })()}
+                  {reviewed && (
+                    <span className="inline-flex h-4 items-center gap-0.5 rounded border border-emerald-500/30 bg-emerald-500/15 px-1.5 text-[10px] text-emerald-700 leading-none dark:text-emerald-300">
+                      <CheckCircle2Icon className="size-2.5" />
+                      {t("Reviewed")}
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Scrollable Inspector Body */}
+            <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-3">
+              {(() => {
+                if (activeTab?.kind === "symbol") {
+                  return (
+                    <>
+                      {/* Original Symbol Name (Read-only) */}
+                      <div className="flex flex-col gap-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-medium text-muted-foreground text-xs">
+                            {t("Original symbol name (read-only)")}
+                          </span>
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            disabled={!activeOriginalName}
+                            onClick={() => void handleCopyOriginalSymbol(activeOriginalName)}
+                            className="h-5 px-1.5 text-[11px]"
+                          >
+                            {copiedSymbol ? <CheckIcon className="text-emerald-500" /> : <CopyIcon />}
+                            {t("Copy")}
+                          </Button>
+                        </div>
+                        <div
+                          className="select-all break-all rounded-lg border bg-muted/35 px-2.5 py-2 font-mono text-[11.5px] leading-snug"
+                          title={activeOriginalName}
+                        >
+                          {activeOriginalName || "—"}
+                        </div>
+                        {(present(activeSymbolItem?.pkg) ??
+                          present(activeSymbolItem?.addr) ??
+                          present(activeSymbolItem?.lang)) && (
+                          <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+                            {present(activeSymbolItem?.lang) && (
+                              <Badge variant="outline" className="h-4 px-1.5 font-mono text-[10px]">
+                                {activeSymbolItem?.lang}
+                              </Badge>
+                            )}
+                            {present(activeSymbolItem?.addr) && (
+                              <span className="font-mono text-[10.5px]">{activeSymbolItem?.addr}</span>
+                            )}
+                            {present(activeSymbolItem?.pkg) && (
+                              <span className="min-w-0 truncate font-mono text-[10.5px]" title={activeSymbolItem?.pkg}>
+                                {activeSymbolItem?.pkg}
+                              </span>
+                            )}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Semantic Rename & Review Form */}
+                      <form
+                        className="flex flex-col gap-2.5 rounded-xl border bg-muted/15 p-2.5"
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          void handleSaveSymbol();
+                        }}
+                      >
+                        <label htmlFor={`${uid}-sem-name`} className="flex flex-col gap-1 font-medium text-xs">
+                          <span>{t("Semantic name in Chinese")}</span>
+                          <Input
+                            id={`${uid}-sem-name`}
+                            value={semanticName}
+                            onChange={(e) => setSemanticName(e.target.value)}
+                            placeholder={t("e.g. Login request HMAC-SHA256 signature")}
+                            className="h-8 bg-background text-xs"
+                          />
+                        </label>
+
+                        <label htmlFor={`${uid}-comment`} className="flex flex-col gap-1 font-medium text-xs">
+                          <span>{t("Analysis notes")}</span>
+                          <Textarea
+                            id={`${uid}-comment`}
+                            value={comment}
+                            onChange={(e) => setComment(e.target.value)}
+                            rows={4}
+                            placeholder={t(
+                              "Document parameter meanings, algorithm logic, key origins or reverse engineering findings…",
+                            )}
+                            className="bg-background text-xs leading-relaxed"
+                          />
+                        </label>
+
+                        <div className="flex items-start gap-2 rounded-lg border bg-background/70 px-2.5 py-2">
+                          <Checkbox
+                            id={`${uid}-reviewed`}
+                            checked={reviewed}
+                            onCheckedChange={(checked) => setReviewed(checked === true)}
+                            className="mt-0.5"
+                          />
+                          <label
+                            htmlFor={`${uid}-reviewed`}
+                            className="cursor-pointer select-none text-[11.5px] leading-snug"
+                          >
+                            {t("Manually reviewed (protected from overwrites during inheritance)")}
+                          </label>
+                        </div>
+
+                        <div className="flex flex-col gap-1.5 pt-0.5">
+                          <Button type="submit" size="sm" disabled={savingSymbol} className="w-full">
+                            {savingSymbol ? <Loader2Icon className="animate-spin" /> : <SaveIcon />}
+                            {t("Save and sync to call graph")}
+                          </Button>
+                          <div className="flex items-center justify-between text-[10.5px] text-muted-foreground">
+                            <span>{isFormDirty ? t("Unsaved edits") : t("Matches saved record")}</span>
+                            {updatedAt && <span>{t("Updated at {time}", { time: updatedAt })}</span>}
+                          </div>
+                        </div>
+                      </form>
+
+                      {/* Cross-references: Callers & Callees */}
+                      <div className="flex flex-col gap-3 border-t pt-3">
+                        <XrefList
+                          title={t("Calling functions")}
+                          items={activeCallers}
+                          direction="caller"
+                          emptyText={t("No known callers")}
+                          onOpenSymbol={(id, title) => openSymbolTab(id, title)}
+                        />
+                        <XrefList
+                          title={t("Called functions")}
+                          items={activeCallees}
+                          direction="callee"
+                          emptyText={t("No known callees")}
+                          onOpenSymbol={(id, title) => openSymbolTab(id, title)}
+                        />
+                      </div>
+                    </>
+                  );
+                }
+                if (activeTab) {
+                  return (
+                    <div className="flex flex-col gap-3">
+                      <div className="rounded-xl border bg-muted/20 p-3 text-xs">
+                        <div className="mb-2 font-medium text-foreground">{t("Current file details")}</div>
+                        <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1.5 text-[11.5px]">
+                          <dt className="text-muted-foreground">{t("Name")}</dt>
+                          <dd className="truncate font-medium" title={activeTab.title}>
+                            {activeTab.title}
+                          </dd>
+                          <dt className="text-muted-foreground">{t("Path")}</dt>
+                          <dd className="break-all font-mono text-[11px]">{activeTab.path ?? "—"}</dd>
+                          <dt className="text-muted-foreground">{t("Source")}</dt>
+                          <dd>
+                            {activeTab.kind === "archive"
+                              ? t("File in archive (APK/IPA)")
+                              : t("Decompiled workspace file")}
+                          </dd>
+                          {activeFileItem && (
+                            <>
+                              <dt className="text-muted-foreground">{t("Category")}</dt>
+                              <dd>{FILE_CATEGORY_META[activeFileItem.category]?.label ?? activeFileItem.category}</dd>
+                            </>
+                          )}
+                          <dt className="text-muted-foreground">{t("Language")}</dt>
+                          <dd className="font-mono">{present(activeTab.content?.language) ?? "—"}</dd>
+                          <dt className="text-muted-foreground">{t("Size")}</dt>
+                          <dd className="font-mono">{formatBytes(activeTab.content?.size ?? activeFileItem?.size)}</dd>
+                          <dt className="text-muted-foreground">{t("Format")}</dt>
+                          <dd>
+                            {activeTab.content?.is_binary ? t("Binary (read-only hex)") : t("Text / Source code")}
+                          </dd>
+                        </dl>
+                      </div>
+                      <p className="text-[11.5px] text-muted-foreground leading-relaxed">
+                        {t(
+                          "Open a function in Symbols on the left to assign a Chinese semantic name, confirm manual review and follow caller and callee cross-references here.",
+                        )}
+                      </p>
                     </div>
-                    <p className="text-[11.5px] text-muted-foreground leading-relaxed">
+                  );
+                }
+                return (
+                  <div className="flex flex-1 flex-col items-center justify-center gap-2 py-8 text-center">
+                    <Code2Icon className="size-6 text-muted-foreground/50" />
+                    <p className="max-w-[240px] text-muted-foreground text-xs leading-relaxed">
                       {t(
-                        "Open a function in Symbols on the left to assign a Chinese semantic name, confirm manual review and follow caller and callee cross-references here.",
+                        "Open a symbol on the left to view its read-only original name, add a Chinese semantic name and notes, mark it as manually reviewed and follow cross-references.",
                       )}
                     </p>
                   </div>
                 );
-              }
-              return (
-                <div className="flex flex-1 flex-col items-center justify-center gap-2 py-8 text-center">
-                  <Code2Icon className="size-6 text-muted-foreground/50" />
-                  <p className="max-w-[240px] text-muted-foreground text-xs leading-relaxed">
-                    {t(
-                      "Open a symbol on the left to view its read-only original name, add a Chinese semantic name and notes, mark it as manually reviewed and follow cross-references.",
-                    )}
-                  </p>
-                </div>
-              );
-            })()}
-          </div>
-
-          {/* Bottom Panel: Cross-version Symbol Inheritance (R08) */}
-          {inheritSources.length > 0 && (
-            <div className="shrink-0 border-t bg-muted/20 p-3">
-              <div className="mb-1.5 flex items-center gap-1.5 font-semibold text-xs">
-                <GitMergeIcon className="size-3.5 text-indigo-500" />
-                <span>{t("Inherit symbol mappings from an older version")}</span>
-              </div>
-              <p className="mb-2 text-[11px] text-muted-foreground leading-snug">
-                {t(
-                  "Transfer semantic names from the source sample to this version. Symbols marked as manually reviewed will not be overwritten.",
-                )}
-              </p>
-              <div className="flex flex-col gap-2">
-                <Select value={inheritFromId} onValueChange={setInheritFromId}>
-                  <SelectTrigger size="sm" className="w-full bg-background text-xs">
-                    <SelectValue placeholder={t("Choose source sample…")} />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {inheritSources.map((src) => (
-                      <SelectItem key={src.id} value={src.id} className="text-xs">
-                        <span className="truncate">{targetLabel(src)}</span>
-                        <span className="ml-1 font-mono text-[10px] text-muted-foreground">
-                          {src.kind} · {src.sha256.slice(0, 8)}
-                        </span>
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  disabled={!inheritFromId || inheriting}
-                  onClick={() => void handleInheritSymbols()}
-                  className="w-full text-xs"
-                >
-                  {inheriting ? <Loader2Icon className="animate-spin" /> : <GitMergeIcon />}
-                  {t("Inherit symbol mappings")}
-                </Button>
-              </div>
+              })()}
             </div>
-          )}
-        </aside>
+
+            {/* Bottom Panel: Cross-version Symbol Inheritance (R08) */}
+            {inheritSources.length > 0 && (
+              <div className="shrink-0 border-t bg-muted/20 p-3">
+                <div className="mb-1.5 flex items-center gap-1.5 font-semibold text-xs">
+                  <GitMergeIcon className="size-3.5 text-indigo-500" />
+                  <span>{t("Inherit symbol mappings from an older version")}</span>
+                </div>
+                <p className="mb-2 text-[11px] text-muted-foreground leading-snug">
+                  {t(
+                    "Transfer semantic names from the source sample to this version. Symbols marked as manually reviewed will not be overwritten.",
+                  )}
+                </p>
+                <div className="flex flex-col gap-2">
+                  <Select value={inheritFromId} onValueChange={setInheritFromId}>
+                    <SelectTrigger size="sm" className="w-full bg-background text-xs">
+                      <SelectValue placeholder={t("Choose source sample…")} />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {inheritSources.map((src) => (
+                        <SelectItem key={src.id} value={src.id} className="text-xs">
+                          <span className="truncate">{targetLabel(src)}</span>
+                          <span className="ml-1 font-mono text-[10px] text-muted-foreground">
+                            {src.kind} · {src.sha256.slice(0, 8)}
+                          </span>
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={!inheritFromId || inheriting}
+                    onClick={() => void handleInheritSymbols()}
+                    className="w-full text-xs"
+                  >
+                    {inheriting ? <Loader2Icon className="animate-spin" /> : <GitMergeIcon />}
+                    {t("Inherit symbol mappings")}
+                  </Button>
+                </div>
+              </div>
+            )}
+          </aside>
         )}
       </div>
     </div>

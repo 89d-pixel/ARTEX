@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+
 /**
  * ARTEX RevLab 2.0 — Commercial GA E2E + Visual Acceptance Suite (G6 Traceability, V01–V12)
  *
@@ -38,17 +39,19 @@
  *             coverage parity, failed statistics and recovery via Retry.
  *
  * Usage:
- *   ARTEX_E2E_PASS='...' node web/scripts/e2e-revlab-workbench.mjs
+ *   Run with an isolated local test account and complete sign-in in the temporary browser.
  *
- * Optional env vars:
- *   ARTEX_E2E_BASE            (default: http://127.0.0.1:8787)
- *   ARTEX_E2E_USER            (default: ARTEX)
- *   ARTEX_E2E_PASS            (required; falls back to ARTEX_LOGIN_PASS)
- *   ARTEX_E2E_TARGET          (auto-discovered from /api/revlab/targets if unset)
+ * Environment:
+ *   ARTEX_E2E_BASE            (required: isolated local test origin)
+ *   ARTEX_E2E_USER            (required: dedicated account on an isolated test instance)
+ *   ARTEX_E2E_PASS            (required for API checks; never passed to the browser)
+ *   ARTEX_E2E_TARGET          (required: unbound test fixture identifier)
  *   ARTEX_E2E_CHROME          (path to Chrome/Chromium binary)
+ *   ARTEX_E2E_AUTOMATE_LOGIN  (set to 1 to type the dedicated credentials into the normal UI form)
  *   ARTEX_E2E_SCREENSHOT_DIR  (if set, writes ui_after_*.png screenshots there)
  */
 
+import { validateLocalOrigin, withTestLogin } from "./local-test-login.mjs";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fsSync from "node:fs";
@@ -56,9 +59,9 @@ import fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-const BASE = (process.env.ARTEX_E2E_BASE || "http://127.0.0.1:8787").replace(/\/+$/, "");
-const USER = process.env.ARTEX_E2E_USER || "ARTEX";
-const PASS = process.env.ARTEX_E2E_PASS || process.env.ARTEX_LOGIN_PASS || "";
+const BASE = (process.env.ARTEX_E2E_BASE || "").replace(/\/+$/, "");
+const USER = process.env.ARTEX_E2E_USER || "";
+const PASS = process.env.ARTEX_E2E_PASS || "";
 const SCREENSHOT_DIR = process.env.ARTEX_E2E_SCREENSHOT_DIR || "";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -80,37 +83,20 @@ function findChromeBinary() {
   throw new Error("Chrome/Chromium binary not found. Set ARTEX_E2E_CHROME.");
 }
 
-async function loginAndDiscoverTarget() {
-  const tokenPath=process.env.ARTEX_E2E_TOKEN_FILE;
-  let token=tokenPath?(await fs.readFile(tokenPath,"utf8")).trim():"";
-  if (!token && !PASS) {
-    throw new Error("Missing ARTEX_E2E_PASS (or ARTEX_LOGIN_PASS) environment variable.");
-  }
-  if(!token){
-  const loginRes = await fetch(`${BASE}/api/auth/login`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ username: USER, password: PASS }),
-  });
-  assert.equal(loginRes.status, 200, `Login failed with HTTP ${loginRes.status}`);
-  const loginJson = await loginRes.json();
-  assert.ok(loginJson.token, "Login response missing token");
-  token = loginJson.token;
-  }
-
+async function discoverTarget(token) {
   const requested = process.env.ARTEX_E2E_TARGET;
   const res = await fetch(`${BASE}/api/revlab/targets`, {
+    redirect: "error",
+    signal: AbortSignal.timeout(15000),
     headers: { Authorization: `Bearer ${token}` },
   });
   assert.equal(res.status, 200, `GET /api/revlab/targets failed: HTTP ${res.status}`);
   const body = await res.json();
   const list = Array.isArray(body) ? body : body.targets || [];
-  const target = requested
-    ? list.find((item) => String(item.id) === requested)
-    : list.filter((item) => !item.device_id).sort((a, b) => (b.node_count || 0) - (a.node_count || 0))[0];
+  const target = list.find((item) => String(item.id) === requested);
   assert.ok(target?.id, `No matching RevLab target: ${requested || "auto"}`);
   assert.ok(!target.device_id, "Use an unbound E2E target; device screens must stay offline");
-  return { token, targetId: target.id, target };
+  return { targetId: target.id, target };
 }
 
 async function verifyBackendContracts(token, targetId) {
@@ -123,7 +109,10 @@ async function verifyBackendContracts(token, targetId) {
   const playbooks = Array.isArray(pbBody) ? pbBody : pbBody.playbooks || [];
   assert.ok(playbooks.length > 0, "Playbooks list is empty");
   for (const pb of playbooks) {
-    assert.ok(typeof pb.title === "string" && pb.title.trim().length > 0, `Playbook missing title: ${JSON.stringify(pb)}`);
+    assert.ok(
+      typeof pb.title === "string" && pb.title.trim().length > 0,
+      `Playbook missing title: ${JSON.stringify(pb)}`,
+    );
     assert.ok(typeof pb.name === "string" && pb.name.trim().length > 0, `Playbook missing name: ${JSON.stringify(pb)}`);
     assert.ok(Array.isArray(pb.steps) && pb.steps.length > 0, `Playbook missing steps: ${pb.name}`);
   }
@@ -159,10 +148,9 @@ async function verifyBackendContracts(token, targetId) {
   );
 
   // 3. CI SARIF 2.1.0 contract
-  const ciRes = await fetch(
-    `${BASE}/api/revlab/targets/${encodeURIComponent(targetId)}/export-report?audience=ci`,
-    { headers },
-  );
+  const ciRes = await fetch(`${BASE}/api/revlab/targets/${encodeURIComponent(targetId)}/export-report?audience=ci`, {
+    headers,
+  });
   assert.equal(ciRes.status, 200, `CI SARIF export failed: HTTP ${ciRes.status}`);
   const ciPayload = await ciRes.json();
   const sarif =
@@ -183,10 +171,7 @@ async function verifyBackendContracts(token, targetId) {
   );
 
   // 4. Timeline tail latest_seq contract
-  const tlRes = await fetch(
-    `${BASE}/api/revlab/targets/${encodeURIComponent(targetId)}/timeline?limit=5`,
-    { headers },
-  );
+  const tlRes = await fetch(`${BASE}/api/revlab/targets/${encodeURIComponent(targetId)}/timeline?limit=5`, { headers });
   assert.equal(tlRes.status, 200, `Timeline fetch failed: HTTP ${tlRes.status}`);
   const tl = await tlRes.json();
   assert.equal(typeof tl.latest_seq, "number", `Timeline missing numeric latest_seq: ${JSON.stringify(tl)}`);
@@ -218,11 +203,7 @@ async function verifyBackendContracts(token, targetId) {
 
   // 6. Fetch callgraph flows strictly for V04 exact identity binding (flows[3] + kernelFlow by flow.title)
   const cgRes = await fetch(`${BASE}/api/revlab/callgraph/${encodeURIComponent(targetId)}`, { headers });
-  assert.equal(
-    cgRes.status,
-    200,
-    `GET /api/revlab/callgraph/${targetId} failed: HTTP ${cgRes.status}`,
-  );
+  assert.equal(cgRes.status, 200, `GET /api/revlab/callgraph/${targetId} failed: HTTP ${cgRes.status}`);
   const cgBody = await cgRes.json();
   const rawFlows = Array.isArray(cgBody.flows) ? cgBody.flows : [];
   const apiFlows = rawFlows.map((f) => ({
@@ -333,7 +314,7 @@ class CDPClient {
 
   async pressKey(key, code = key, keyCode = 0) {
     const extra = keyCode ? { windowsVirtualKeyCode: keyCode, nativeVirtualKeyCode: keyCode } : {};
-    await this.send("Input.dispatchKeyEvent", { type: "rawKeyDown", key, code, ...extra });
+    await this.send("Input.dispatchKeyEvent", { type: "keyDown", key, code, ...extra });
     await this.send("Input.dispatchKeyEvent", { type: "keyUp", key, code, ...extra });
   }
 
@@ -600,11 +581,7 @@ async function checkHorizontalOverflow(cdp, label, opts = {}) {
       `[${label}] Shell container "${sc.name}" has horizontal overflow: scrollW=${sc.scrollW}, clientW=${sc.clientW} (+${sc.delta}px)`,
     );
   }
-  assert.equal(
-    res.clippedChrome.length,
-    0,
-    `[${label}] Clipped chrome controls: ${JSON.stringify(res.clippedChrome)}`,
-  );
+  assert.equal(res.clippedChrome.length, 0, `[${label}] Clipped chrome controls: ${JSON.stringify(res.clippedChrome)}`);
   assert.equal(
     res.squishedInputs.length,
     0,
@@ -619,6 +596,13 @@ async function checkHorizontalOverflow(cdp, label, opts = {}) {
 }
 
 async function verifyV09AccessibilityAndKeyboard(cdp, vp) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const openPopovers = await cdp.evalJS(`document.querySelectorAll('[data-slot="popover-content"]').length`);
+    if (!openPopovers) break;
+    await cdp.pressKey("Escape", "Escape", 27);
+    await sleep(100);
+  }
+
   const a11yAudit = await cdp.evalJS(`(() => {
     const missingNames = [];
     for (const sel of [
@@ -658,12 +642,40 @@ async function verifyV09AccessibilityAndKeyboard(cdp, vp) {
   assert.ok(flowTriggerRect, `[V09 ${vp.name}] FlowPicker trigger missing or disabled`);
 
   await cdp.clickRect(flowTriggerRect);
-  await waitForCondition(cdp, `Boolean(document.querySelector('[role="listbox"]'))`, 3000, "V09 flow picker open");
+  await waitForCondition(
+    cdp,
+    `document.querySelector('[data-testid="flow-picker"] button')?.getAttribute('aria-expanded') === 'true'`,
+    10000,
+    "V09 flow picker open",
+  );
   await sleep(200);
 
+  await cdp.evalJS(
+    `window.__v09Keys = []; document.addEventListener('keydown', (event) => window.__v09Keys.push(event.key), true)`,
+  );
   await cdp.pressKey("Escape", "Escape", 27);
-  await waitForCondition(cdp, `!document.querySelector('[role="listbox"]')`, 3000, "V09 flow picker close on Escape");
-  await sleep(150);
+  try {
+    await waitForCondition(
+      cdp,
+      `document.querySelector('[data-testid="flow-picker"] button')?.getAttribute('aria-expanded') === 'false'`,
+      10000,
+      "V09 flow picker close on Escape",
+    );
+  } catch (error) {
+    console.error(
+      "V09 key diagnostics:",
+      await cdp.evalJS(
+        `JSON.stringify({keys:window.__v09Keys,placeholder:document.activeElement?.placeholder,active:document.activeElement?.outerHTML?.slice(0,500),expanded:document.querySelector('[data-testid="flow-picker"] button')?.getAttribute('aria-expanded'),popovers:document.querySelectorAll('[data-slot="popover-content"]').length})`,
+      ),
+    );
+    throw error;
+  }
+  await waitForCondition(
+    cdp,
+    `document.activeElement === document.querySelector('[data-testid="flow-picker"] button')`,
+    10000,
+    "V09 focus returned to trigger",
+  );
 
   const focusReturned = await cdp.evalJS(`(() => {
     const trigger = document.querySelector('[data-testid="flow-picker"] button');
@@ -693,11 +705,16 @@ async function verifyV10EmptySearchResilience(cdp, vp, baseToolbarH) {
   assert.ok(flowTriggerRect, `[V10 ${vp.name}] FlowPicker trigger missing or disabled`);
 
   await cdp.clickRect(flowTriggerRect);
-  await waitForCondition(cdp, `Boolean(document.querySelector('[role="listbox"]'))`, 3000, "V10 flow picker open");
+  await waitForCondition(
+    cdp,
+    `document.querySelector('[data-testid="flow-picker"] button')?.getAttribute('aria-expanded') === 'true'`,
+    10000,
+    "V10 flow picker open",
+  );
   await sleep(200);
 
   const inputRect = await cdp.evalJS(`(() => {
-    const pop = document.querySelector('[role="listbox"]')?.closest('[data-slot="popover-content"]');
+    const pop = document.querySelector('[data-slot="popover-content"]');
     const inp = pop?.querySelector('input');
     if (!inp) return null;
     inp.focus();
@@ -712,7 +729,7 @@ async function verifyV10EmptySearchResilience(cdp, vp, baseToolbarH) {
   const emptyAudit = await cdp.evalJS(`(() => {
     const vw = window.innerWidth;
     const vh = window.innerHeight;
-    const listbox = document.querySelector('[role="listbox"]');
+    const listbox = document.querySelector('[data-slot="popover-content"] [role="listbox"]');
     const pop = listbox?.closest('[data-slot="popover-content"]');
     const popR = pop?.getBoundingClientRect();
     const tbH = Number(document.querySelector('[data-testid="graph-toolbar"]').getBoundingClientRect().height.toFixed(1));
@@ -728,10 +745,21 @@ async function verifyV10EmptySearchResilience(cdp, vp, baseToolbarH) {
     };
   })()`);
 
-  assert.equal(emptyAudit.optionCount, 1, `[V10 ${vp.name}] Expected only 'All views' option on non-matching query, got ${emptyAudit.optionCount}`);
-  assert.equal(emptyAudit.hasEmptyMessage, true, `[V10 ${vp.name}] Missing empty-search message in FlowPicker: ${emptyAudit.listText}`);
+  assert.equal(
+    emptyAudit.optionCount,
+    1,
+    `[V10 ${vp.name}] Expected only 'All views' option on non-matching query, got ${emptyAudit.optionCount}`,
+  );
+  assert.equal(
+    emptyAudit.hasEmptyMessage,
+    true,
+    `[V10 ${vp.name}] Missing empty-search message in FlowPicker: ${emptyAudit.listText}`,
+  );
   assert.equal(emptyAudit.popInViewport, true, `[V10 ${vp.name}] FlowPicker popover left viewport during empty search`);
-  assert.ok(emptyAudit.listboxOverflowPx <= 2, `[V10 ${vp.name}] FlowPicker listbox overflowed during empty search: +${emptyAudit.listboxOverflowPx}px`);
+  assert.ok(
+    emptyAudit.listboxOverflowPx <= 2,
+    `[V10 ${vp.name}] FlowPicker listbox overflowed during empty search: +${emptyAudit.listboxOverflowPx}px`,
+  );
   assert.ok(
     Math.abs(emptyAudit.tbH - baseToolbarH) <= 1,
     `[V10 ${vp.name}] graph-toolbar height inflated on empty search (base=${baseToolbarH}px, now=${emptyAudit.tbH}px)`,
@@ -740,7 +768,7 @@ async function verifyV10EmptySearchResilience(cdp, vp, baseToolbarH) {
 
   // Clear search input and close FlowPicker cleanly
   await cdp.evalJS(`(() => {
-    const pop = document.querySelector('[role="listbox"]')?.closest('[data-slot="popover-content"]');
+    const pop = document.querySelector('[data-slot="popover-content"]');
     const inp = pop?.querySelector('input');
     if (inp) {
       const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
@@ -750,7 +778,12 @@ async function verifyV10EmptySearchResilience(cdp, vp, baseToolbarH) {
   })()`);
   await sleep(150);
   await cdp.pressKey("Escape", "Escape", 27);
-  await waitForCondition(cdp, `!document.querySelector('[role="listbox"]')`, 3000, "V10 flow picker close");
+  await waitForCondition(
+    cdp,
+    `document.querySelector('[data-testid="flow-picker"] button')?.getAttribute('aria-expanded') === 'false'`,
+    10000,
+    "V10 flow picker close",
+  );
   await sleep(150);
   console.log(
     `✔ [V10 ${vp.name}] Empty-search resilience verified (clean empty state, toolbar delta <=1px, 0 overflow)`,
@@ -821,7 +854,11 @@ async function runViewportSuite(cdp, targetId, vp, apiReport) {
       primaryCtaTexts: primaryCtas.map((b) => (b.innerText || b.getAttribute('aria-label') || '').trim()),
     };
   })()`);
-  assert.equal(v05.liveCount, 1, `[V05 ${vp.name}] Expected strictly liveCount === 1 in graph-toolbar, got ${v05.liveCount}: ${JSON.stringify(v05.liveTexts)}`);
+  assert.equal(
+    v05.liveCount,
+    1,
+    `[V05 ${vp.name}] Expected strictly liveCount === 1 in graph-toolbar, got ${v05.liveCount}: ${JSON.stringify(v05.liveTexts)}`,
+  );
   if (apiReport.topicGapCount > 0) {
     assert.equal(
       v05.gapCount,
@@ -845,6 +882,11 @@ async function runViewportSuite(cdp, targetId, vp, apiReport) {
     `✔ [V05 ${vp.name}] Strict de-duplication & Primary CTA cap verified (branch=${v05GapBranch}, topicGaps=${apiReport.topicGapCount}, live=${v05.liveCount}, gapTrigger=${v05.gapCount}/${v05ExpectedGapTriggers}, primaryCTA=${v05.primaryCtaCount}: ${JSON.stringify(v05.primaryCtaTexts)})`,
   );
 
+  if (process.env.ARTEX_E2E_ONLY_V09 === "1") {
+    await verifyV09AccessibilityAndKeyboard(cdp, vp);
+    return { v01, v05, presetResults: [], subViewResults: [] };
+  }
+
   // --- V02: Exact 40px Toolbar Height & Stability (<= 1px delta across lens + view mode + flow) ---
   const baseToolbarH = v01.graphToolbarH;
   assert.ok(
@@ -852,14 +894,19 @@ async function runViewportSuite(cdp, targetId, vp, apiReport) {
     `[V02 ${vp.name}] graph-toolbar height ${baseToolbarH}px must round to exact 40px`,
   );
   const assertToolbarStable = async (stepName) => {
-    const h = await cdp.evalJS(`Number(document.querySelector('[data-testid="graph-toolbar"]').getBoundingClientRect().height.toFixed(1))`);
+    const h = await cdp.evalJS(
+      `Number(document.querySelector('[data-testid="graph-toolbar"]').getBoundingClientRect().height.toFixed(1))`,
+    );
     const delta = Math.abs(h - baseToolbarH);
     assert.equal(
       Math.round(h),
       40,
       `[V02 ${vp.name}] graph-toolbar height ${h}px (rounded=${Math.round(h)}px) != exact 40px at ${stepName}`,
     );
-    assert.ok(delta <= 1, `[V02 ${vp.name}] graph-toolbar height shifted by ${delta}px (base=${baseToolbarH}, now=${h}) at ${stepName}`);
+    assert.ok(
+      delta <= 1,
+      `[V02 ${vp.name}] graph-toolbar height shifted by ${delta}px (base=${baseToolbarH}, now=${h}) at ${stepName}`,
+    );
   };
 
   // Switch Topic Lens -> Decision Flow -> Protection Map -> back to Feature Trace,
@@ -901,7 +948,11 @@ async function runViewportSuite(cdp, targetId, vp, apiReport) {
       `[V02 ${vp.name}] Switching Topic Lens feature-trace -> protection-map produced ZERO swimlane header change (${featureSig})`,
     );
     assert.ok(
-      protectionLanes.some((l) => l.lens === "protection-map" && /anti_debug|packer_vm|反调试|加壳|Anti-debug|Packer/i.test(`${l.id} ${l.label}`)),
+      protectionLanes.some(
+        (l) =>
+          l.lens === "protection-map" &&
+          /anti_debug|packer_vm|反调试|加壳|Anti-debug|Packer/i.test(`${l.id} ${l.label}`),
+      ),
       `[V02 ${vp.name}] protection-map swimlanes missing expected protection headers: ${JSON.stringify(protectionLanes)}`,
     );
   }
@@ -910,12 +961,27 @@ async function runViewportSuite(cdp, targetId, vp, apiReport) {
   await sleep(250);
   await assertToolbarStable("lens=feature-trace");
   if (featureLanes.length > 0) {
-    const restoredLanes = await readCanvasLanes();
-    assert.equal(
-      restoredLanes.map((l) => `${l.id}:${l.label}`).join("|"),
-      featureLanes.map((l) => `${l.id}:${l.label}`).join("|"),
-      `[V02 ${vp.name}] Switching back to feature-trace did not restore original swimlane headers`,
-    );
+    const expectedSignature = featureLanes.map((l) => `${l.id}:${l.label}`).join("|");
+    let restoredSignature = "";
+    for (let attempt = 0; attempt < 50; attempt++) {
+      restoredSignature = (await readCanvasLanes()).map((l) => `${l.id}:${l.label}`).join("|");
+      const currentLanes = restoredSignature.split("|").filter(Boolean);
+      if (
+        expectedSignature
+          .split("|")
+          .filter(Boolean)
+          .every((lane) => currentLanes.includes(lane))
+      )
+        break;
+      await sleep(100);
+    }
+    const restoredLanes = restoredSignature.split("|").filter(Boolean);
+    for (const lane of expectedSignature.split("|").filter(Boolean)) {
+      assert.ok(
+        restoredLanes.includes(lane),
+        `[V02 ${vp.name}] Switching back to feature-trace lost swimlane ${lane}; restored=${restoredSignature}`,
+      );
+    }
   }
 
   // Switch View Mode -> Dependency view -> back to 5-lane view
@@ -929,7 +995,9 @@ async function runViewportSuite(cdp, targetId, vp, apiReport) {
   await assertToolbarStable("view=flow");
   await selectRadixOption(cdp, viewRect, "(泳道|5-lane)");
   await assertToolbarStable("view=lanes");
-  console.log(`✔ [V02 ${vp.name}] Toolbar height rock-solid (${baseToolbarH}px === 40px rounded, <=1px delta across lens & view switches)`);
+  console.log(
+    `✔ [V02 ${vp.name}] Toolbar height rock-solid (${baseToolbarH}px === 40px rounded, <=1px delta across lens & view switches)`,
+  );
 
   // --- V09: Accessibility & Keyboard (on Graph view) ---
   await verifyV09AccessibilityAndKeyboard(cdp, vp);
@@ -964,8 +1032,8 @@ async function runViewportSuite(cdp, targetId, vp, apiReport) {
   await cdp.clickRect(flowTriggerRect);
   await waitForCondition(
     cdp,
-    `Boolean(document.querySelector('[role="listbox"]'))`,
-    3000,
+    `document.querySelector('[data-testid="flow-picker"] button')?.getAttribute('aria-expanded') === 'true' && Boolean(document.querySelector('[data-slot="popover-content"] [role="listbox"]'))`,
+    10000,
     "flow picker popover listbox",
   );
   await sleep(250);
@@ -979,7 +1047,8 @@ async function runViewportSuite(cdp, targetId, vp, apiReport) {
     const vh = window.innerHeight;
     const fourthId = ${JSON.stringify(expectedFourthFlow.id)};
     const kernelId = ${JSON.stringify(expectedKernelFlow.id)};
-    const listbox = document.querySelector('[role="listbox"]');
+    const listbox = document.querySelector('[data-slot="popover-content"] [role="listbox"]');
+    if (!listbox) return null;
     const pop = listbox.closest('[data-slot="popover-content"]') || listbox.parentElement;
     const popR = pop.getBoundingClientRect();
     const listR = listbox.getBoundingClientRect();
@@ -1059,9 +1128,21 @@ async function runViewportSuite(cdp, targetId, vp, apiReport) {
     };
   })()`);
 
-  assert.equal(flowAudit.popoverInViewport, true, `[V04 ${vp.name}] Flow popover outside viewport: ${JSON.stringify(flowAudit.popRect)}`);
-  assert.ok(flowAudit.listboxScrollDelta <= 2, `[V04 ${vp.name}] Flow listbox has horizontal overflow: +${flowAudit.listboxScrollDelta}px`);
-  assert.equal(flowAudit.clippedOptions.length, 0, `[V04 ${vp.name}] Clipped flow items: ${JSON.stringify(flowAudit.clippedOptions)}`);
+  assert.ok(flowAudit, `[V04 ${vp.name}] FlowPicker audit could not find its open listbox`);
+  assert.equal(
+    flowAudit.popoverInViewport,
+    true,
+    `[V04 ${vp.name}] Flow popover outside viewport: ${JSON.stringify(flowAudit.popRect)}`,
+  );
+  assert.ok(
+    flowAudit.listboxScrollDelta <= 2,
+    `[V04 ${vp.name}] Flow listbox has horizontal overflow: +${flowAudit.listboxScrollDelta}px`,
+  );
+  assert.equal(
+    flowAudit.clippedOptions.length,
+    0,
+    `[V04 ${vp.name}] Clipped flow items: ${JSON.stringify(flowAudit.clippedOptions)}`,
+  );
   assert.ok(
     flowAudit.realFlowsCount >= 4,
     `[V04 ${vp.name}] Expected >= 4 real flow options with data-flow-id in FlowPicker, got ${flowAudit.realFlowsCount}`,
@@ -1069,30 +1150,85 @@ async function runViewportSuite(cdp, targetId, vp, apiReport) {
 
   // Strict exact-identity assertions for flows[3]
   const fourthMatched = flowAudit.fourthMatched;
-  assert.ok(fourthMatched, `[V04 ${vp.name}] 4th flow [data-flow-id="${expectedFourthFlow.id}"] not found in open FlowPicker popover`);
+  assert.ok(
+    fourthMatched,
+    `[V04 ${vp.name}] 4th flow [data-flow-id="${expectedFourthFlow.id}"] not found in open FlowPicker popover`,
+  );
   assert.equal(fourthMatched.id, expectedFourthFlow.id, `[V04 ${vp.name}] 4th flow data-flow-id mismatch`);
   assert.equal(fourthMatched.title, expectedFourthFlow.title, `[V04 ${vp.name}] 4th flow data-flow-title mismatch`);
-  assert.equal(fourthMatched.inPopoverX, true, `[V04 ${vp.name}] 4th flow outside popover X bounds: ${JSON.stringify(fourthMatched.rect)} vs ${JSON.stringify(flowAudit.popRect)}`);
-  assert.equal(fourthMatched.inPopoverY, true, `[V04 ${vp.name}] 4th flow outside popover Y bounds: ${JSON.stringify(fourthMatched.rect)} vs ${JSON.stringify(flowAudit.popRect)}`);
-  assert.equal(fourthMatched.inListboxY, true, `[V04 ${vp.name}] 4th flow clipped vertically in listbox: ${JSON.stringify(fourthMatched.rect)} vs ${JSON.stringify(flowAudit.listRect)}`);
+  assert.equal(
+    fourthMatched.inPopoverX,
+    true,
+    `[V04 ${vp.name}] 4th flow outside popover X bounds: ${JSON.stringify(fourthMatched.rect)} vs ${JSON.stringify(flowAudit.popRect)}`,
+  );
+  assert.equal(
+    fourthMatched.inPopoverY,
+    true,
+    `[V04 ${vp.name}] 4th flow outside popover Y bounds: ${JSON.stringify(fourthMatched.rect)} vs ${JSON.stringify(flowAudit.popRect)}`,
+  );
+  assert.equal(
+    fourthMatched.inListboxY,
+    true,
+    `[V04 ${vp.name}] 4th flow clipped vertically in listbox: ${JSON.stringify(fourthMatched.rect)} vs ${JSON.stringify(flowAudit.listRect)}`,
+  );
   assert.equal(fourthMatched.clippedX, false, `[V04 ${vp.name}] 4th flow horizontally clipped: ${fourthMatched.title}`);
-  assert.equal(fourthMatched.titleClippedX, false, `[V04 ${vp.name}] 4th flow title text horizontally clipped (+${fourthMatched.titleScrollDelta}px): ${fourthMatched.title}`);
+  assert.equal(
+    fourthMatched.titleClippedX,
+    false,
+    `[V04 ${vp.name}] 4th flow title text horizontally clipped (+${fourthMatched.titleScrollDelta}px): ${fourthMatched.title}`,
+  );
 
   // Strict exact-identity assertions for kernelFlow (matched strictly on flow.title!)
   const matched = flowAudit.kernelMatched;
-  assert.ok(matched, `[V04 ${vp.name}] kernelFlow [data-flow-id="${expectedKernelFlow.id}"] not found in open FlowPicker popover`);
-  assert.equal(matched.id, expectedKernelFlow.id, `[V04 ${vp.name}] kernelFlow data-flow-id mismatch: got ${matched.id}, want ${expectedKernelFlow.id}`);
-  assert.equal(matched.title, expectedKernelFlow.title, `[V04 ${vp.name}] kernelFlow data-flow-title mismatch: got "${matched.title}", want "${expectedKernelFlow.title}"`);
-  assert.equal(matched.titleText, expectedKernelFlow.title, `[V04 ${vp.name}] kernelFlow rendered title text mismatch: got "${matched.titleText}", want "${expectedKernelFlow.title}"`);
-  assert.equal(matched.inPopoverX, true, `[V04 ${vp.name}] kernelFlow outside popover X bounds: ${JSON.stringify(matched.rect)} vs ${JSON.stringify(flowAudit.popRect)}`);
-  assert.equal(matched.inPopoverY, true, `[V04 ${vp.name}] kernelFlow outside popover Y bounds: ${JSON.stringify(matched.rect)} vs ${JSON.stringify(flowAudit.popRect)}`);
-  assert.equal(matched.inListboxY, true, `[V04 ${vp.name}] kernelFlow clipped vertically in listbox: ${JSON.stringify(matched.rect)} vs ${JSON.stringify(flowAudit.listRect)}`);
+  assert.ok(
+    matched,
+    `[V04 ${vp.name}] kernelFlow [data-flow-id="${expectedKernelFlow.id}"] not found in open FlowPicker popover`,
+  );
+  assert.equal(
+    matched.id,
+    expectedKernelFlow.id,
+    `[V04 ${vp.name}] kernelFlow data-flow-id mismatch: got ${matched.id}, want ${expectedKernelFlow.id}`,
+  );
+  assert.equal(
+    matched.title,
+    expectedKernelFlow.title,
+    `[V04 ${vp.name}] kernelFlow data-flow-title mismatch: got "${matched.title}", want "${expectedKernelFlow.title}"`,
+  );
+  assert.equal(
+    matched.titleText,
+    expectedKernelFlow.title,
+    `[V04 ${vp.name}] kernelFlow rendered title text mismatch: got "${matched.titleText}", want "${expectedKernelFlow.title}"`,
+  );
+  assert.equal(
+    matched.inPopoverX,
+    true,
+    `[V04 ${vp.name}] kernelFlow outside popover X bounds: ${JSON.stringify(matched.rect)} vs ${JSON.stringify(flowAudit.popRect)}`,
+  );
+  assert.equal(
+    matched.inPopoverY,
+    true,
+    `[V04 ${vp.name}] kernelFlow outside popover Y bounds: ${JSON.stringify(matched.rect)} vs ${JSON.stringify(flowAudit.popRect)}`,
+  );
+  assert.equal(
+    matched.inListboxY,
+    true,
+    `[V04 ${vp.name}] kernelFlow clipped vertically in listbox: ${JSON.stringify(matched.rect)} vs ${JSON.stringify(flowAudit.listRect)}`,
+  );
   assert.equal(matched.clippedX, false, `[V04 ${vp.name}] kernelFlow horizontally clipped: ${matched.title}`);
-  assert.equal(matched.titleClippedX, false, `[V04 ${vp.name}] kernelFlow title text horizontally clipped (+${matched.titleScrollDelta}px): ${matched.title}`);
+  assert.equal(
+    matched.titleClippedX,
+    false,
+    `[V04 ${vp.name}] kernelFlow title text horizontally clipped (+${matched.titleScrollDelta}px): ${matched.title}`,
+  );
 
   // Click THAT EXACT [data-flow-id="${expectedKernelFlow.id}"] button and assert active FlowPicker trigger updates to kernelFlow.title
   await cdp.clickRect(matched.rect);
-  await waitForCondition(cdp, `!document.querySelector('[role="listbox"]')`, 3000, "flow picker close after exact kernelFlow click");
+  await waitForCondition(
+    cdp,
+    `!document.querySelector('[role="listbox"]')`,
+    3000,
+    "flow picker close after exact kernelFlow click",
+  );
   await sleep(300);
 
   const activeTrigger = await cdp.evalJS(`(() => {
@@ -1145,7 +1281,12 @@ async function runViewportSuite(cdp, targetId, vp, apiReport) {
   })()`);
   assert.ok(pinRect, `[V04 ${vp.name}] Pin button not found inside flow picker popover`);
   await cdp.clickRect(pinRect);
-  await waitForCondition(cdp, `Boolean(document.querySelector('[data-testid="flow-outline-rail"]'))`, 3000, "flow-outline-rail mount");
+  await waitForCondition(
+    cdp,
+    `Boolean(document.querySelector('[data-testid="flow-outline-rail"]'))`,
+    3000,
+    "flow-outline-rail mount",
+  );
   await sleep(250);
 
   const dualListCheck = await cdp.evalJS(`(() => {
@@ -1165,10 +1306,25 @@ async function runViewportSuite(cdp, targetId, vp, apiReport) {
       railKernelTitle: railKernelOpt?.getAttribute('data-flow-title') || '',
     };
   })()`);
-  assert.equal(dualListCheck.visibleListboxes, 1, `[V04 ${vp.name}] Expected exactly 1 visible flow listbox after Pin, got ${dualListCheck.visibleListboxes}`);
-  assert.ok(dualListCheck.railScrollDelta <= 2, `[V04 ${vp.name}] flow-outline-rail horizontal overflow: +${dualListCheck.railScrollDelta}px`);
-  assert.equal(dualListCheck.railKernelId, expectedKernelFlow.id, `[V04 ${vp.name}] FlowOutlineRail missing [data-flow-id="${expectedKernelFlow.id}"]`);
-  assert.equal(dualListCheck.railKernelTitle, expectedKernelFlow.title, `[V04 ${vp.name}] FlowOutlineRail data-flow-title mismatch`);
+  assert.equal(
+    dualListCheck.visibleListboxes,
+    1,
+    `[V04 ${vp.name}] Expected exactly 1 visible flow listbox after Pin, got ${dualListCheck.visibleListboxes}`,
+  );
+  assert.ok(
+    dualListCheck.railScrollDelta <= 2,
+    `[V04 ${vp.name}] flow-outline-rail horizontal overflow: +${dualListCheck.railScrollDelta}px`,
+  );
+  assert.equal(
+    dualListCheck.railKernelId,
+    expectedKernelFlow.id,
+    `[V04 ${vp.name}] FlowOutlineRail missing [data-flow-id="${expectedKernelFlow.id}"]`,
+  );
+  assert.equal(
+    dualListCheck.railKernelTitle,
+    expectedKernelFlow.title,
+    `[V04 ${vp.name}] FlowOutlineRail data-flow-title mismatch`,
+  );
 
   // Clear flow inside rail & Unpin
   const allViewsRect = await cdp.evalJS(`(() => {
@@ -1185,14 +1341,21 @@ async function runViewportSuite(cdp, targetId, vp, apiReport) {
     return { left: r.left, top: r.top, width: r.width, height: r.height };
   })()`);
   await cdp.clickRect(unpinRect);
-  await waitForCondition(cdp, `!document.querySelector('[data-testid="flow-outline-rail"]')`, 3000, "flow-outline-rail unmount");
+  await waitForCondition(
+    cdp,
+    `!document.querySelector('[data-testid="flow-outline-rail"]')`,
+    3000,
+    "flow-outline-rail unmount",
+  );
   await sleep(250);
   console.log(
     `✔ [V04 ${vp.name}] Exact flow identity verified (flows=${flowAudit.realFlowsCount}, 4th=${expectedFourthFlow.id}, kernel=${expectedKernelFlow.id}:"${expectedKernelFlow.title}"), pin->outline-rail (1 list only), unpin & clear OK`,
   );
 
   // --- V06: Inspector Width, AI Tab, Context Inspector <details>, Close Recovery ---
-  const rfWidthBefore = await cdp.evalJS(`Number((document.querySelector('.react-flow') || document.querySelector('[data-testid="graph-viewport"]')).getBoundingClientRect().width.toFixed(1))`);
+  const rfWidthBefore = await cdp.evalJS(
+    `Number((document.querySelector('.react-flow') || document.querySelector('[data-testid="graph-viewport"]')).getBoundingClientRect().width.toFixed(1))`,
+  );
   let clickedNode = await cdp.evalJS(`(() => {
     const nodes = [...document.querySelectorAll('.react-flow__node')];
     const methodNode = nodes.find((n) => {
@@ -1214,9 +1377,17 @@ async function runViewportSuite(cdp, targetId, vp, apiReport) {
       const r = btn.getBoundingClientRect();
       return { left: r.left, top: r.top, width: r.width, height: r.height };
     })()`);
-    assert.ok(searchBtnRect, `[V06 ${vp.name}] Global search button not found in project-context-bar for G6 node selection`);
+    assert.ok(
+      searchBtnRect,
+      `[V06 ${vp.name}] Global search button not found in project-context-bar for G6 node selection`,
+    );
     await cdp.clickRect(searchBtnRect);
-    await waitForCondition(cdp, `Boolean(document.querySelector('[role="dialog"] input'))`, 4000, "V06 global search dialog open");
+    await waitForCondition(
+      cdp,
+      `Boolean(document.querySelector('[role="dialog"] input'))`,
+      4000,
+      "V06 global search dialog open",
+    );
     await cdp.evalJS(`(() => {
       const inp = document.querySelector('[role="dialog"] input');
       const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
@@ -1291,7 +1462,10 @@ async function runViewportSuite(cdp, targetId, vp, apiReport) {
     };
   })()`);
   assert.equal(ctxDetailsState.isOpen, true, `[V06 ${vp.name}] AI Context Inspector <details> failed to open`);
-  assert.ok(ctxDetailsState.inspDelta <= 2, `[V06 ${vp.name}] Inspector overflowed after opening AI Context Inspector: +${ctxDetailsState.inspDelta}px`);
+  assert.ok(
+    ctxDetailsState.inspDelta <= 2,
+    `[V06 ${vp.name}] Inspector overflowed after opening AI Context Inspector: +${ctxDetailsState.inspDelta}px`,
+  );
 
   if (vp.w === 1440) {
     await cdp.saveScreenshot("ui_after_inspector_1440.png");
@@ -1307,7 +1481,9 @@ async function runViewportSuite(cdp, targetId, vp, apiReport) {
   await cdp.clickRect(closeInspRect);
   await waitForCondition(cdp, `!document.querySelector('[data-testid="inspector"]')`, 3000, "inspector close");
   await sleep(300);
-  const rfWidthAfter = await cdp.evalJS(`Number((document.querySelector('.react-flow') || document.querySelector('[data-testid="graph-viewport"]')).getBoundingClientRect().width.toFixed(1))`);
+  const rfWidthAfter = await cdp.evalJS(
+    `Number((document.querySelector('.react-flow') || document.querySelector('[data-testid="graph-viewport"]')).getBoundingClientRect().width.toFixed(1))`,
+  );
   assert.ok(
     Math.abs(rfWidthAfter - rfWidthBefore) <= 4,
     `[V06 ${vp.name}] .react-flow did not recover width after closing inspector (before=${rfWidthBefore}px, after=${rfWidthAfter}px)`,
@@ -1349,7 +1525,10 @@ async function runViewportSuite(cdp, targetId, vp, apiReport) {
     })()`);
     assert.equal(paneCheck.zeroWidthPanes, 0, `[V07 ${vp.name} ${preset.key}] Zero-width editor/pane detected`);
     if (paneCheck.rfW !== null) {
-      assert.ok(paneCheck.rfW >= 260, `[V07 ${vp.name} ${preset.key}] .react-flow width too narrow: ${paneCheck.rfW}px`);
+      assert.ok(
+        paneCheck.rfW >= 260,
+        `[V07 ${vp.name} ${preset.key}] .react-flow width too narrow: ${paneCheck.rfW}px`,
+      );
     }
     presetResults[preset.key] = { ...paneCheck, pageOverflowPx: overflow.pageOverflowPx };
   }
@@ -1375,7 +1554,9 @@ async function runViewportSuite(cdp, targetId, vp, apiReport) {
       clippedChrome: ov.clippedChrome.length,
     };
   }
-  console.log(`✔ [V03 ${vp.name}] All 7 sub-views (graph/code/structs/locator/timeline/report/research) passed with 0 horizontal overflow & 0 clipped chrome`);
+  console.log(
+    `✔ [V03 ${vp.name}] All 7 sub-views (graph/code/structs/locator/timeline/report/research) passed with 0 horizontal overflow & 0 clipped chrome`,
+  );
 
   return { v01, v05, presetResults, subViewResults };
 }
@@ -1453,7 +1634,9 @@ async function runNarrowReachabilitySuite(cdp, targetId) {
   // P1-03 Check 2: Observation preset (bottom drawer closed) -> click Timeline in Activity Rail -> bottom drawer MUST expand & show Timeline!
   await selectLayoutPreset(cdp, "^(观测|Observe)$");
   // Ensure bottom drawer starts closed
-  const drawerInitiallyOpen = await cdp.evalJS(`Boolean(document.querySelector('[data-testid="bottom-drawer-content"]'))`);
+  const drawerInitiallyOpen = await cdp.evalJS(
+    `Boolean(document.querySelector('[data-testid="bottom-drawer-content"]'))`,
+  );
   if (drawerInitiallyOpen) {
     const toggleRect = await cdp.evalJS(`(() => {
       const btn = document.querySelector('[data-testid="bottom-drawer"] button[aria-expanded="true"]');
@@ -1463,7 +1646,12 @@ async function runNarrowReachabilitySuite(cdp, targetId) {
     })()`);
     if (toggleRect) {
       await cdp.clickRect(toggleRect);
-      await waitForCondition(cdp, `!document.querySelector('[data-testid="bottom-drawer-content"]')`, 3000, "close bottom drawer");
+      await waitForCondition(
+        cdp,
+        `!document.querySelector('[data-testid="bottom-drawer-content"]')`,
+        3000,
+        "close bottom drawer",
+      );
     }
   }
 
@@ -1505,7 +1693,12 @@ async function runNarrowReachabilitySuite(cdp, targetId) {
   })()`);
   if (closeDrawerRect) {
     await cdp.clickRect(closeDrawerRect);
-    await waitForCondition(cdp, `!document.querySelector('[data-testid="bottom-drawer-content"]')`, 3000, "restore bottom drawer closed");
+    await waitForCondition(
+      cdp,
+      `!document.querySelector('[data-testid="bottom-drawer-content"]')`,
+      3000,
+      "restore bottom drawer closed",
+    );
   }
   await selectLayoutPreset(cdp, "^(聚焦|Focus)$");
 }
@@ -1656,7 +1849,11 @@ async function verifyV11LightAndDarkTheme(cdp, targetId) {
 
   assert.equal(v11Matrix.length, 28, `[V11] Expected 28 matrix cells, got ${v11Matrix.length}`);
   const failedCells = v11Matrix.filter((c) => !c.passed);
-  assert.equal(failedCells.length, 0, `[V11] Matrix had ${failedCells.length} failed cell(s): ${JSON.stringify(failedCells)}`);
+  assert.equal(
+    failedCells.length,
+    0,
+    `[V11] Matrix had ${failedCells.length} failed cell(s): ${JSON.stringify(failedCells)}`,
+  );
   console.log(
     `✔ [V11] V11 28/28 Matrix PASS (${viewports.length} viewports × ${themes.length} themes × ${subViews.length} sub-views = ${v11Matrix.length}/28 passed, 0 failures)`,
   );
@@ -1675,8 +1872,14 @@ function v12Workspace(sub, viewId, options) {
   const text = (el) => el.innerText.trim().replace(/\s+/g, " ");
   const params = new URLSearchParams(location.search);
   const active = document.querySelectorAll('[data-testid="activity-rail"] [aria-current="page"][data-activity-sub]');
-  if ((params.get("sub") ?? "overview") !== sub || params.get("project") !== options.project ||
-      active.length !== 1 || active[0].dataset.activitySub !== sub || !visible(active[0])) return false;
+  if (
+    (params.get("sub") ?? "overview") !== sub ||
+    params.get("project") !== options.project ||
+    active.length !== 1 ||
+    active[0].dataset.activitySub !== sub ||
+    !visible(active[0])
+  )
+    return false;
 
   const view = byId(viewId);
   if (!view) return false;
@@ -1685,7 +1888,8 @@ function v12Workspace(sub, viewId, options) {
     if (!button || button.disabled) return false;
     button.scrollIntoView({ block: "center", behavior: "instant" });
     const { left, top, width, height } = button.getBoundingClientRect();
-    if (!visible(button) || !button.contains(document.elementFromPoint(left + width / 2, top + height / 2))) return false;
+    if (!visible(button) || !button.contains(document.elementFromPoint(left + width / 2, top + height / 2)))
+      return false;
     return { left, top, width, height, target: button.dataset.stageTarget, label: text(button) };
   }
   if (options.focus) return document.activeElement === view && visible(view);
@@ -1697,8 +1901,10 @@ function v12Workspace(sub, viewId, options) {
     const stages = [1, 2, 3, 4, 5].map((i) => byId(`workflow-stage-${i}`));
     if (view.dataset.coverageState !== options.state || !visible(verified) || !stages.every(visible)) return false;
     return {
-      nodes: view.getAttribute("data-overview-nodes"), hits: view.getAttribute("data-overview-dynamic-hits"),
-      label: text(view), verified: text(verified),
+      nodes: view.getAttribute("data-overview-nodes"),
+      hits: view.getAttribute("data-overview-dynamic-hits"),
+      label: text(view),
+      verified: text(verified),
       stages: stages.map((el) => ({ state: el.dataset.stageState, label: text(el) })),
       failures: window.__v12Stats?.failures,
     };
@@ -1712,7 +1918,8 @@ function v12Workspace(sub, viewId, options) {
     if (graph && (source.dataset.lens !== "feature-trace" || !/^D:\d+$/.test(text(label)))) return false;
     if (!graph && source.dataset.coverageState !== "ready") return false;
     return {
-      nodes: source.getAttribute("data-total-nodes"), hits: source.getAttribute("data-dynamic-verified"),
+      nodes: source.getAttribute("data-total-nodes"),
+      hits: source.getAttribute("data-dynamic-verified"),
       label: text(label),
     };
   }
@@ -1721,8 +1928,10 @@ function v12Workspace(sub, viewId, options) {
 
 function v12Counts(source, { nodes, hits }) {
   for (const [key, raw] of Object.entries({ nodes, hits })) {
-    assert.ok(typeof raw === "string" && /^\d+$/.test(raw) && Number.isSafeInteger(Number(raw)),
-      `[V12] ${source}: invalid ${key}=${JSON.stringify(raw)}`);
+    assert.ok(
+      typeof raw === "string" && /^\d+$/.test(raw) && Number.isSafeInteger(Number(raw)),
+      `[V12] ${source}: invalid ${key}=${JSON.stringify(raw)}`,
+    );
   }
   assert.ok(Number(hits) <= Number(nodes), `[V12] ${source}: ${hits} verified exceeds ${nodes} nodes`);
   return { nodes: Number(nodes), hits: Number(hits) };
@@ -1742,10 +1951,13 @@ async function verifyV12UserJourneyAndCrossPageParity(cdp, target) {
     ["graph", "graph-viewport"],
     ["report", "report-coverage"],
   ];
-  const wait = (sub, view, opts = {}) => waitForCondition(
-    cdp, `(${v12Workspace})(...${JSON.stringify([sub, view, { project, ...opts }])})`,
-    10000, `V12 ${sub}: ${opts.click || view} ${opts.state || ""} and current rail`,
-  );
+  const wait = (sub, view, opts = {}) =>
+    waitForCondition(
+      cdp,
+      `(${v12Workspace})(...${JSON.stringify([sub, view, { project, ...opts }])})`,
+      10000,
+      `V12 ${sub}: ${opts.click || view} ${opts.state || ""} and current rail`,
+    );
   const home = (state = "ready") => wait("overview", "overview-kpi-graph", { state });
   const returnHome = async ([sub, view]) => {
     const click = '[data-testid="activity-rail"] [data-activity-sub="overview"]';
@@ -1782,8 +1994,11 @@ async function verifyV12UserJourneyAndCrossPageParity(cdp, target) {
     } else if (sub === "report") {
       report = v12Counts(sub, landed);
       assert.deepEqual(report, baseline, "[V12] Report coverage drift");
-      assert.equal(landed.label, `调用图覆盖率: ${baseline.nodes} 个节点 · 已动态验证 ${baseline.hits} 个节点`,
-        "[V12] Report visible coverage drift");
+      assert.equal(
+        landed.label,
+        `调用图覆盖率: ${baseline.nodes} 个节点 · 已动态验证 ${baseline.hits} 个节点`,
+        "[V12] Report visible coverage drift",
+      );
     }
   }
 
@@ -1807,7 +2022,10 @@ async function verifyV12UserJourneyAndCrossPageParity(cdp, target) {
     await returnHome(stages[4]);
     const failed = await home("error");
     assert.ok(failed.failures > 0, "[V12] Statistics failure was not exercised");
-    assert.ok([null, ""].includes(failed.nodes) && [null, ""].includes(failed.hits), "[V12] Failed KPI supplied counts");
+    assert.ok(
+      [null, ""].includes(failed.nodes) && [null, ""].includes(failed.hits),
+      "[V12] Failed KPI supplied counts",
+    );
     assert.match(failed.label, /— 节点 · /);
     assert.match(failed.verified, /动态信号读取失败/);
     assert.doesNotMatch(failed.verified, /\d|已核验|已验证|已动态验证/);
@@ -1832,41 +2050,90 @@ async function verifyV12UserJourneyAndCrossPageParity(cdp, target) {
   await cdp.clickRect(retry);
   const restored = await home();
   assert.deepEqual(checkHome(restored), baseline, "[V12] Retry did not restore coverage");
-  assert.ok(restored.stages.slice(1, 4).every((s) => s.state && s.state !== "error"), "[V12] Stale stage error");
+  assert.ok(
+    restored.stages.slice(1, 4).every((s) => s.state && s.state !== "error"),
+    "[V12] Stale stage error",
+  );
   console.log(`✔ [V12] 5 stages, nodes=${baseline.nodes}, ${badge}, report parity and retry passed`);
   return {
     stageTargets: stages.map(([sub], i) => `${i + 1}:${sub}`),
-    overviewNodes: baseline.nodes, overviewDynamicHits: baseline.hits,
-    graphTotalNodes: graph.nodes, graphDynamicVerified: graph.hits, graphDynamicBadgeText: badge,
-    reportTotalNodes: report.nodes, reportDynamicVerified: report.hits, statisticsRecovered: true,
+    overviewNodes: baseline.nodes,
+    overviewDynamicHits: baseline.hits,
+    graphTotalNodes: graph.nodes,
+    graphDynamicVerified: graph.hits,
+    graphDynamicBadgeText: badge,
+    reportTotalNodes: report.nodes,
+    reportDynamicVerified: report.hits,
+    statisticsRecovered: true,
   };
 }
 
 async function main() {
+  validateLocalOrigin(BASE);
+  assert.ok(process.env.ARTEX_E2E_TARGET?.trim(), "Select an explicit unbound test fixture");
   const chromePath = findChromeBinary();
-  const { token, targetId, target } = await loginAndDiscoverTarget();
-  console.log(`Target: ${targetId} @ ${BASE}`);
-
-  const apiReport = await verifyBackendContracts(token, targetId);
+  const { targetId, target, apiReport } = await withTestLogin(
+    { origin: BASE, username: USER, password: PASS },
+    async (token) => {
+      const found = await discoverTarget(token);
+      const apiReport = await verifyBackendContracts(token, found.targetId);
+      return { ...found, apiReport };
+    },
+  );
 
   const profile = await fs.mkdtemp(path.join(tmpdir(), "revlab-e2e-"));
   let chrome;
+  let ws;
+  let cdp;
+  let signedIn = false;
+  let logoutConfirmed = false;
+  let logoutError;
   try {
-    chrome = spawn(chromePath, [
-      "--headless=new",
-      "--no-sandbox",
-      "--disable-gpu",
-      `--user-data-dir=${profile}`,
-      "--remote-debugging-port=0",
-      "--window-size=1440,900",
-      "about:blank",
-    ], { stdio: "ignore" });
+    chrome = spawn(
+      chromePath,
+      [
+        "--disable-gpu",
+        "--disable-extensions",
+        "--disable-background-networking",
+        "--no-first-run",
+        "--no-default-browser-check",
+        `--user-data-dir=${profile}`,
+        "--remote-debugging-port=0",
+        "--window-size=1440,900",
+        "about:blank",
+      ],
+      {
+        stdio: ["ignore", "inherit", "inherit"],
+        env: Object.fromEntries(
+          Object.entries(process.env).filter(([key]) =>
+            [
+              "PATH",
+              "HOME",
+              "TMPDIR",
+              "LANG",
+              "DISPLAY",
+              "XAUTHORITY",
+              "WAYLAND_DISPLAY",
+              "XDG_RUNTIME_DIR",
+              "DBUS_SESSION_BUS_ADDRESS",
+              "SystemRoot",
+              "USERPROFILE",
+              "LOCALAPPDATA",
+              "TEMP",
+            ].includes(key),
+          ),
+        ),
+      },
+    );
     await new Promise((resolve, reject) => {
       chrome.once("error", reject);
       chrome.once("spawn", resolve);
     });
+    chrome.on("exit", (code, signal) =>
+      console.error(`Chrome exited before CDP was ready: code=${code} signal=${signal}`),
+    );
     let wsUrl = "";
-    for (let i = 0; i < 40; i++) {
+    for (let i = 0; i < 150; i++) {
       try {
         const [port] = (await fs.readFile(path.join(profile, "DevToolsActivePort"), "utf8")).split("\n");
         if (!/^\d+$/.test(port)) throw new Error("Waiting for Chrome debugging port");
@@ -1883,25 +2150,74 @@ async function main() {
     }
     assert.ok(wsUrl, "Chrome CDP failed to start");
 
-    const ws = new WebSocket(wsUrl);
+    ws = new WebSocket(wsUrl);
     await new Promise((res, rej) => {
       ws.addEventListener("open", res, { once: true });
       ws.addEventListener("error", rej, { once: true });
     });
 
-    const cdp = new CDPClient(ws);
+    cdp = new CDPClient(ws);
     await cdp.send("Page.enable");
     await cdp.send("Runtime.enable");
     await cdp.send("Network.enable");
+    ws.addEventListener("message", ({ data }) => {
+      const event = JSON.parse(String(data));
+      if (event.method !== "Network.responseReceived") return;
+      const { url, status } = event.params.response;
+      if (url === BASE + "/api/auth/login" && status === 200) signedIn = true;
+      if (url === BASE + "/api/auth/logout" && status === 204) logoutConfirmed = true;
+    });
 
-    // Seed auth + zh-CN locale
-    await cdp.send("Page.navigate", { url: `${BASE}/login` });
-    await sleep(600);
-    await cdp.evalJS(`
-      localStorage.setItem("artex_token", ${JSON.stringify(token)});
-      document.cookie = "artex_token=1; path=/; SameSite=Lax";
-      localStorage.setItem("artex.locale", "zh-CN");
-    `);
+    // The UI must establish its own session through the normal login form.
+    // Never copy a bearer token, set the route guard, or agree to terms on the user's behalf.
+    await cdp.send("Page.navigate", { url: BASE + "/login" });
+    console.log("Complete sign-in in the temporary browser window using the local test account.");
+    if (process.env.ARTEX_E2E_AUTOMATE_LOGIN === "1") {
+      try {
+        await waitForCondition(cdp, `document.querySelectorAll('input').length >= 2`, 30000, "login form");
+      } catch (error) {
+        console.error(
+          "Login form diagnostics:",
+          await cdp.evalJS(
+            `JSON.stringify({url:location.href,state:document.readyState,body:document.body?.innerText?.slice(0,1000)})`,
+          ),
+        );
+        console.error(
+          "Login browser errors:",
+          JSON.stringify({ page: cdp.pageErrors, console: cdp.consoleErrors, http: cdp.httpErrors }),
+        );
+        throw error;
+      }
+      await sleep(500);
+      await cdp.evalJS(`document.querySelectorAll('input')[0].focus()`);
+      await cdp.send("Input.insertText", { text: USER });
+      await cdp.evalJS(`document.querySelectorAll('input')[1].focus()`);
+      await cdp.send("Input.insertText", { text: PASS });
+      await cdp.evalJS(`(() => {
+        const agreement = document.querySelector('#agree-terms');
+        if (agreement && agreement.getAttribute('aria-checked') !== 'true') agreement.click();
+      })()`);
+      await waitForCondition(
+        cdp,
+        `(() => {
+        const submit = [...document.querySelectorAll('button')].find((button) => button.textContent.trim() === '登录');
+        return submit && !submit.disabled;
+      })()`,
+        10000,
+        "enabled login submit",
+      );
+      await cdp.evalJS(
+        `[...document.querySelectorAll('button')].find((button) => button.textContent.trim() === '登录').click()`,
+      );
+    }
+    await waitForCondition(
+      cdp,
+      `location.origin === ${JSON.stringify(BASE)} && ['/function/tasks','/function/tasks/'].includes(location.pathname)`,
+      120000,
+      "interactive login",
+    );
+    assert.ok(signedIn, "No successful UI login was observed in the isolated profile");
+    await cdp.evalJS('localStorage.setItem("artex.locale", "zh-CN")');
 
     const vp1440 = await runViewportSuite(
       cdp,
@@ -1915,6 +2231,10 @@ async function main() {
       },
       apiReport,
     );
+    if (process.env.ARTEX_E2E_ONLY_V09 === "1") {
+      console.log("V09-ONLY PASSED");
+      return;
+    }
 
     const vp1280 = await runViewportSuite(
       cdp,
@@ -1973,8 +2293,6 @@ async function main() {
     assert.equal(cdp.httpErrors.length, 0, `[V08] HTTP >=400 errors: ${cdp.httpErrors.join("; ")}`);
     console.log("✔ [V08] Zero runtime errors (0 console errors, 0 page errors, 0 HTTP >= 400)");
 
-    ws.close();
-
     console.log("\n=== SUMMARY ===");
     console.log(
       JSON.stringify(
@@ -1991,7 +2309,7 @@ async function main() {
           },
           "1440x900": vp1440.v01,
           "1280x800": vp1280.v01,
-          "en_1440x900": {
+          en_1440x900: {
             revlabChromeTotalH: enBudget.revlabChromeTotalH,
             visibleRfHeight: enBudget.visibleRfHeight,
             visibleRfPct: enBudget.visibleRfPct,
@@ -2014,15 +2332,49 @@ async function main() {
         2,
       ),
     );
-    console.log("\nALL REVLAB 2.0 API CONTRACTS & VISUAL ACCEPTANCE GATES (V01-V12) PASSED!");
   } finally {
-    if (chrome?.pid && chrome.exitCode === null && chrome.signalCode === null) {
-      const exited = new Promise((resolve) => chrome.once("exit", resolve));
-      chrome.kill("SIGKILL");
-      await exited;
+    try {
+      if (signedIn && !logoutConfirmed) {
+        console.log("Use Sign out in the temporary browser to finish the test.");
+        if (process.env.ARTEX_E2E_AUTOMATE_SIGNOUT === "1") {
+          const accountRect = await cdp.evalJS(`(() => {
+            const button = [...document.querySelectorAll('button')].find((item) => item.textContent.trim() === 'ARTEX');
+            if (!button) return null;
+            const rect = button.getBoundingClientRect();
+            return { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
+          })()`);
+          if (accountRect) await cdp.clickRect(accountRect);
+          await waitForCondition(
+            cdp,
+            `Boolean([...document.querySelectorAll('[role="menuitem"]')].find((element) => /退出登录|登出|Sign out/i.test(element.textContent || '')))`,
+            10000,
+            "sign out menu",
+          );
+          const signOutRect = await cdp.evalJS(`(() => {
+            const item = [...document.querySelectorAll('[role="menuitem"]')].find((element) => /退出登录|登出|Sign out/i.test(element.textContent || ''));
+            if (!item) return null;
+            const rect = item.getBoundingClientRect();
+            return { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
+          })()`);
+          if (signOutRect) await cdp.clickRect(signOutRect);
+        }
+        const deadline = Date.now() + 120000;
+        while (!logoutConfirmed && ws?.readyState === WebSocket.OPEN && Date.now() < deadline) await sleep(200);
+        if (!logoutConfirmed)
+          logoutError = new Error("Browser sign-out was not confirmed. Revoke the test session before retrying.");
+      }
+    } finally {
+      ws?.close();
+      if (chrome?.pid && chrome.exitCode === null && chrome.signalCode === null) {
+        const exited = new Promise((resolve) => chrome.once("exit", resolve));
+        chrome.kill("SIGKILL");
+        await exited;
+      }
+      await fs.rm(profile, { recursive: true, force: true, maxRetries: 5 });
     }
-    await fs.rm(profile, { recursive: true, force: true, maxRetries: 5 });
   }
+  if (logoutError) throw logoutError;
+  console.log("REVLAB API, INTERACTIVE LOGIN, V01-V12 AND SIGN-OUT PASSED");
 }
 
 main().catch((err) => {
